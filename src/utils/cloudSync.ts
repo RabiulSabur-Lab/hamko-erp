@@ -380,8 +380,13 @@ export async function pushAllLocalDataToSupabase(
       if (rc.name && rc.id) categoryMap.set(rc.name.trim().toLowerCase(), rc.id);
     });
 
+    const deletedCategoryIds = getDeletedIds(STORAGE_KEYS.DELETED_CATEGORIES);
     for (const cat of localCategories) {
       if (!cat || !cat.name) continue;
+      if (cat.id && deletedCategoryIds.has(String(cat.id))) continue;
+      // Only push genuinely offline/unsynced categories so deleted remote categories
+      // are never resurrected from a stale browser cache.
+      if (!isPendingOfflineRecord(cat)) continue;
       const cleanName = cat.name.trim();
       const lowerName = cleanName.toLowerCase();
       if (!categoryMap.has(lowerName)) {

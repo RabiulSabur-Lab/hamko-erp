@@ -155,6 +155,7 @@ export const STORAGE_KEYS = {
   DISMISSED_NOTIFICATIONS: 'sales_erp_local_dismissed_notifications',
   DELETED_ORDERS: 'sales_erp_local_deleted_orders',
   DELETED_PRODUCTS: 'sales_erp_local_deleted_products',
+  DELETED_CATEGORIES: 'sales_erp_local_deleted_categories',
   DELETED_NOTIFICATIONS: 'sales_erp_local_deleted_notifications',
   DELETED_COLLECTIONS: 'sales_erp_local_deleted_collections',
   DELETED_EXPENSES: 'sales_erp_local_deleted_expenses',
@@ -2333,9 +2334,14 @@ export function reconcileCategoriesWithRemote(
     return result;
   }
 
+  const deletedCategoryIds = getDeletedIds(STORAGE_KEYS.DELETED_CATEGORIES);
   const remoteIdSet = new Set(validRemote.map((c) => String(c.id)));
   const localNotOnRemote = (Array.isArray(currentLocal) ? currentLocal : []).filter(
-    (lc) => lc && isPendingOfflineRecord(lc) && !remoteIdSet.has(String(lc.id))
+    (lc) =>
+      lc &&
+      isPendingOfflineRecord(lc) &&
+      !remoteIdSet.has(String(lc.id)) &&
+      !deletedCategoryIds.has(String(lc.id)),
   );
   const reconciled = [...localNotOnRemote, ...validRemote].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
   if (options?.persist !== false) {

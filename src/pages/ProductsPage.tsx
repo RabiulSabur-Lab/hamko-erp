@@ -142,6 +142,7 @@ export function ProductsPage() {
   const [newCatName, setNewCatName] = useState("");
   const [editingCat, setEditingCat] = useState<Category | null>(null);
   const [savingCat, setSavingCat] = useState(false);
+  const [deletingCatId, setDeletingCatId] = useState<string | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -813,6 +814,23 @@ export function ProductsPage() {
 
   const remove = deleteProduct;
 
+  function formatCategoryDbError(err: any, fallbackAction: string): string {
+    if (!err) return fallbackAction;
+    const code = err.code ? `[${err.code}] ` : "";
+    const msg = String(err.message || fallbackAction).trim();
+    const extra = [err.details, err.hint].filter(Boolean).join(" — ");
+    if (err.code === "23503") {
+      return `${code}Foreign key constraint prevented deletion: products still reference this category. (${msg})`;
+    }
+    if (err.code === "42501") {
+      return `${code}Permission denied by Supabase RLS policy: ${msg}${extra ? ` (${extra})` : ""}`;
+    }
+    if (err.code === "23505") {
+      return `${code}A category with this name already exists in the database.`;
+    }
+    return `${code}${msg}${extra ? ` (${extra})` : ""}`;
+  }
+
   async function handleCreateCategory() {
     const catName = canonicalizeCategoryName(newCatName);
     if (!catName) {
@@ -835,24 +853,31 @@ export function ProductsPage() {
 
     setSavingCat(true);
     try {
-      const tempId = crypto.randomUUID ? crypto.randomUUID() : `cat-${Date.now()}`;
-      let createdCat: Category = {
-        id: tempId,
-        name: catName,
-        description: undefined,
-        created_at: new Date().toISOString(),
-      };
+      // 1. Insert directly into Supabase and require confirmed database row before updating UI
+      const { data, error } = await supabase
+        .from("categories")
+        .insert({ name: catName })
+        .select("id, name, description, created_at")
+        .single();
 
-      // 1. Save directly to database
-      const { data, error } = await supabase.from("categories").insert({ name: catName }).select().single();
-      if (!error && data) {
-        createdCat = data as Category;
-      } else if (error) {
-        console.warn("Supabase category insert notice:", error.message);
+      if (error) {
+        console.error("Supabase category insert failed:", error);
+        toast.error(formatCategoryDbError(error, `Failed to create category "${catName}"`));
+        return;
+      }
+      if (!data || !data.id) {
+        toast.error(
+          `Failed to create category "${catName}": database did not return the created row (check RLS INSERT policy).`,
+        );
+        return;
       }
 
-      // 2. Update local state & localStorage
-      const updatedCats = [...categories.filter((c: Category) => c.id !== createdCat.id), createdCat].sort((a: Category, b: Category) => a.name.localeCompare(b.name));
+      const createdCat = data as Category;
+
+      // 2. Update local state & localStorage ONLY after Supabase confirmation
+      const updatedCats = [...categories.filter((c: Category) => c.id !== createdCat.id), createdCat].sort(
+        (a: Category, b: Category) => a.name.localeCompare(b.name),
+      );
       setCategories(updatedCats);
       setLocalData(STORAGE_KEYS.CATEGORIES, updatedCats);
       window.dispatchEvent(new Event("sales_erp_storage_update"));
@@ -861,11 +886,12 @@ export function ProductsPage() {
       // 3. Set newly created category as active selection in product form
       setForm((prev: any) => ({ ...prev, category_id: createdCat.id }));
 
-      toast.success(`Category "${catName}" created`);
+      toast.success(`Category "${createdCat.name}" created`);
       setNewCatName("");
       setCatModalOpen(false);
     } catch (err: any) {
-      toast.error(err.message || "Failed to create category");
+      console.error("Category creation error:", err);
+      toast.error(formatCategoryDbError(err, "Failed to create category"));
     } finally {
       setSavingCat(false);
     }
@@ -891,15 +917,30 @@ export function ProductsPage() {
 
     setSavingCat(true);
     try {
-      // 1. Update in database
-      const { error } = await supabase.from("categories").update({ name: catName }).eq("id", editingCat.id);
+      // 1. Update in database and verify affected row (prevents silent 0-row RLS failure)
+      const { data: updatedRows, error } = await supabase
+        .from("categories")
+        .update({ name: catName })
+        .eq("id", editingCat.id)
+        .select("id, name, description, created_at");
+
       if (error) {
-        console.warn("Supabase category update notice:", error.message);
+        console.error("Supabase category update failed:", error);
+        toast.error(formatCategoryDbError(error, `Failed to update category "${editingCat.name}"`));
+        return;
+      }
+      if (!Array.isArray(updatedRows) || updatedRows.length === 0) {
+        toast.error(
+          `Update failed: database modified 0 rows for "${editingCat.name}". Check Supabase RLS UPDATE policy on categories.`,
+        );
+        return;
       }
 
-      // 2. Update categories state & storage
+      const confirmedCat = updatedRows[0] as Category;
+
+      // 2. Update categories state & storage ONLY after Supabase confirmation
       const updatedCats = categories
-        .map((c: Category) => (c.id === editingCat.id ? { ...c, name: catName } : c))
+        .map((c: Category) => (c.id === editingCat.id ? { ...c, ...confirmedCat, name: confirmedCat.name || catName } : c))
         .sort((a: Category, b: Category) => a.name.localeCompare(b.name));
       setCategories(updatedCats);
       setLocalData(STORAGE_KEYS.CATEGORIES, updatedCats);
@@ -908,7 +949,7 @@ export function ProductsPage() {
       setProducts((prev) => {
         const updated = prev.map((p: Product) =>
           (p.category_id === editingCat.id || (typeof p.category === "object" && (p.category as any)?.id === editingCat.id))
-            ? { ...p, category_id: editingCat.id, category: { ...(typeof p.category === "object" ? p.category : {}), id: editingCat.id, name: catName } }
+            ? { ...p, category_id: editingCat.id, category: { ...(typeof p.category === "object" ? p.category : {}), id: editingCat.id, name: confirmedCat.name || catName } }
             : p
         );
         setLocalData(STORAGE_KEYS.PRODUCTS, updated);
@@ -918,42 +959,127 @@ export function ProductsPage() {
       window.dispatchEvent(new Event("sales_erp_storage_update"));
       dispatchGlobalStateUpdate({ type: "category_updated", recordId: editingCat.id });
 
-      toast.success("Category updated");
+      toast.success(`Category updated to "${confirmedCat.name || catName}"`);
       setEditingCat(null);
       setNewCatName("");
     } catch (err: any) {
-      toast.error(err.message || "Failed to update category");
+      console.error("Category update error:", err);
+      toast.error(formatCategoryDbError(err, "Failed to update category"));
     } finally {
       setSavingCat(false);
     }
   }
 
   async function handleDeleteCategory(catId: string, catName: string) {
-    const linkedCount = products.filter((p: Product) => p.category_id === catId || (typeof p.category === "object" && (p.category as any)?.id === catId)).length;
-    if (linkedCount > 0) {
-      toast.warning(`Cannot delete "${catName}": ${linkedCount} product(s) are currently linked to this category. Please reassign their category first.`);
+    if (deletingCatId) return;
+
+    const localLinkedCount = products.filter(
+      (p: Product) => p.category_id === catId || (typeof p.category === "object" && (p.category as any)?.id === catId),
+    ).length;
+    if (localLinkedCount > 0) {
+      toast.warning(
+        `Cannot delete "${catName}": ${localLinkedCount} active product(s) are currently linked to this category. Please reassign their category first.`,
+      );
       return;
     }
     if (!confirm(`Are you sure you want to delete category "${catName}"?`)) return;
+
+    setDeletingCatId(catId);
     try {
-      const { error } = await supabase.from("categories").delete().eq("id", catId);
-      if (error) {
-        console.warn("Supabase category delete notice:", error.message);
+      // 1. Live database check for any active products linked to this category (covers other tabs/devices)
+      const { count: liveActiveCount, error: activeCheckErr } = await supabase
+        .from("products")
+        .select("id", { count: "exact", head: true })
+        .eq("category_id", catId)
+        .neq("is_active", false);
+
+      if (activeCheckErr) {
+        console.error("Supabase linked-product check error:", activeCheckErr);
+        toast.error(formatCategoryDbError(activeCheckErr, `Could not verify products linked to "${catName}"`));
+        return;
+      }
+      if ((liveActiveCount ?? 0) > 0) {
+        toast.warning(
+          `Cannot delete "${catName}": ${liveActiveCount} active product(s) in the database are linked to this category. Please reassign them first.`,
+        );
+        return;
       }
 
+      // 2. Unlink any hidden soft-deleted (is_active = false) products so legacy RESTRICT FKs never block deletion
+      const { error: unlinkSoftDeletedErr } = await supabase
+        .from("products")
+        .update({ category_id: null })
+        .eq("category_id", catId)
+        .eq("is_active", false);
+      if (unlinkSoftDeletedErr) {
+        console.warn("Soft-deleted product category unlink notice:", unlinkSoftDeletedErr.message);
+      }
+
+      // 3. Execute confirmed database delete with .select("id") to detect silent 0-row RLS blocks
+      const { data: deletedRows, error } = await supabase
+        .from("categories")
+        .delete()
+        .eq("id", catId)
+        .select("id");
+
+      if (error) {
+        console.error("Supabase category delete failed:", error);
+        toast.error(formatCategoryDbError(error, `Failed to delete category "${catName}"`));
+        return;
+      }
+
+      // 4. Verify at least 1 row was deleted; if 0 rows returned, check whether row still exists (RLS silent deny)
+      if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+        const { data: stillExists, error: verifyErr } = await supabase
+          .from("categories")
+          .select("id, name")
+          .eq("id", catId)
+          .maybeSingle();
+
+        if (verifyErr) {
+          console.error("Supabase category delete verification error:", verifyErr);
+          toast.error(formatCategoryDbError(verifyErr, `Failed to confirm deletion of "${catName}"`));
+          return;
+        }
+
+        if (stillExists) {
+          console.error("Supabase category delete blocked (0 rows deleted, row still exists):", {
+            catId,
+            catName,
+          });
+          toast.error(
+            `Delete failed: database rejected deleting "${catName}" (0 rows affected). Your account may lack Supabase RLS DELETE permission on the categories table.`,
+          );
+          return;
+        }
+      }
+
+      // 5. Database deletion is verified — now update local state, cache, and tombstones
+      saveDeletedId(STORAGE_KEYS.DELETED_CATEGORIES, catId);
       const updatedCats = categories.filter((c: Category) => c.id !== catId);
       setCategories(updatedCats);
       setLocalData(STORAGE_KEYS.CATEGORIES, updatedCats);
-      window.dispatchEvent(new Event("sales_erp_storage_update"));
-      dispatchGlobalStateUpdate({ type: "category_deleted", recordId: catId });
 
+      if (editingCat?.id === catId) {
+        setEditingCat(null);
+        setNewCatName("");
+      }
       if (form.category_id === catId) {
         setForm((prev: any) => ({ ...prev, category_id: null }));
       }
+      if (catFilter && catFilter === getCategoryNormalizationKey(catName)) {
+        setCatFilter("");
+      }
+
+      window.dispatchEvent(new Event("sales_erp_storage_update"));
+      dispatchGlobalStateUpdate({ type: "category_deleted", recordId: catId });
 
       toast.success(`Category "${catName}" deleted`);
     } catch (err: any) {
-      toast.error(err.message || "Failed to delete category");
+      console.error("Category delete exception:", err);
+      toast.error(formatCategoryDbError(err, `Failed to delete category "${catName}"`));
+    } finally {
+      setDeletingCatId(null);
     }
   }
 
@@ -1348,6 +1474,7 @@ export function ProductsPage() {
                         variant="ghost"
                         size="icon"
                         className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                        disabled={savingCat || deletingCatId !== null}
                         onClick={() => {
                           setEditingCat(c);
                           setNewCatName(c.name);
@@ -1361,10 +1488,15 @@ export function ProductsPage() {
                         variant="ghost"
                         size="icon"
                         className="h-7 w-7 text-destructive hover:bg-destructive/10"
+                        disabled={savingCat || deletingCatId !== null}
                         onClick={() => handleDeleteCategory(c.id, c.name)}
                         title="Delete category"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        {deletingCatId === c.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3.5 w-3.5" />
+                        )}
                       </Button>
                     </div>
                   </div>
