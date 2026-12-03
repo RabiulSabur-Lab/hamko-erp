@@ -1,7 +1,7 @@
 import { useEffect, useState, useMemo, useRef } from "react";
 import { supabase, SUPABASE_TABLE_SELECTS, type Product } from "@/lib/supabase";
 import { useI18n } from "@/lib/i18n";
-import { useAuth } from "@/lib/auth";
+import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -151,20 +151,8 @@ export function InventoryPage() {
   const { profile, user } = useAuth();
   const { query, navigate } = useRouter();
 
-  // Role-based access control (RBAC): Super Admin vs Sales Officer
-  const rawRole = (
-    profile?.role_name ||
-    (profile as any)?.role ||
-    (user as any)?.user_metadata?.role ||
-    (user as any)?.profile?.role ||
-    ((user as any)?.role && (user as any).role !== "authenticated" ? (user as any).role : "") ||
-    ""
-  ).toLowerCase().trim();
-
-  const isSuperAdmin =
-    rawRole.includes("admin") ||
-    rawRole === "super_admin" ||
-    (Boolean(user?.email?.toLowerCase().includes("admin")) && !rawRole.includes("officer"));
+  // Strict centralized RBAC bound to DB-verified profile
+  const { isSuperAdmin } = resolveVerifiedRole(profile, user);
 
   const [loading, setLoading] = useState(true);
   const [isOfflineMode, setIsOfflineMode] = useState<boolean>(() => typeof navigator !== "undefined" && !navigator.onLine);

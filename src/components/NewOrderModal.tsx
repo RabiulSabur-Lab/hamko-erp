@@ -15,7 +15,7 @@ import { useI18n } from "@/lib/i18n";
 import { SearchableSelect, type SearchableOption } from "@/components/SearchableSelect";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
-import { useAuth } from "@/lib/auth";
+import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import {
   getProductUnitPrice,
   getProductPriceTiers,
@@ -96,15 +96,7 @@ export function NewOrderModal({
   const { profile, user } = useAuth();
   const isEditing = Boolean(order && order.id);
 
-  const isAdmin = useMemo(() => {
-    const role = (
-      profile?.role_name ||
-      (profile as any)?.role ||
-      user?.user_metadata?.role ||
-      ""
-    ).toLowerCase().trim();
-    return role.includes("admin");
-  }, [profile, user]);
+  const { isSuperAdmin: isAdmin } = resolveVerifiedRole(profile, user);
 
   const [customerId, setCustomerId] = useState("");
   const [status, setStatus] = useState("Draft");

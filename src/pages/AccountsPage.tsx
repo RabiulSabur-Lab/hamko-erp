@@ -2,7 +2,7 @@ import { useEffect, useState, useMemo, useRef, useCallback } from "react";
 import { supabase, SUPABASE_TABLE_SELECTS, type Collection, type Expense, type Customer, type Order } from "@/lib/supabase";
 import { useAutoSync } from "@/hooks/useAutoSync";
 import { useI18n } from "@/lib/i18n";
-import { useAuth } from "@/lib/auth";
+import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import { useRouter } from "@/router";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -183,15 +183,7 @@ export function AccountsPage() {
   const { t, lang } = useI18n();
   const { profile, user } = useAuth();
 
-  const isManagerOrAdmin = useMemo(() => {
-    const role = (
-      profile?.role_name ||
-      (profile as any)?.role ||
-      user?.user_metadata?.role ||
-      ""
-    ).toLowerCase().trim();
-    return role.includes("admin") || role.includes("manager") || role.includes("accountant");
-  }, [profile, user]);
+  const { isFinancialAuditor: isManagerOrAdmin } = resolveVerifiedRole(profile, user);
 
   const currentUserId = profile?.id || user?.id;
 

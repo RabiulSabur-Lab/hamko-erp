@@ -11,7 +11,7 @@ import { Plus, Trash2, ArrowLeft, Loader2, DollarSign, Info, Sparkles, Mic, Help
 import { formatBDT, cn } from "@/lib/utils";
 import { useRouter } from "@/router";
 import { useI18n } from "@/lib/i18n";
-import { useAuth } from "@/lib/auth";
+import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import { SearchableSelect, type SearchableOption } from "@/components/SearchableSelect";
 import { SmartOrderAIModal } from "@/components/SmartOrderAIModal";
 import { useUsers } from "@/context/UsersContext";
@@ -217,15 +217,7 @@ export function OrderCreate() {
   const { profile, user } = useAuth();
   const { getUserName } = useUsers();
 
-  const isAdmin = useMemo(() => {
-    const role = (
-      profile?.role_name ||
-      (profile as any)?.role ||
-      user?.user_metadata?.role ||
-      ""
-    ).toLowerCase().trim();
-    return role.includes("admin");
-  }, [profile, user]);
+  const { isSuperAdmin: isAdmin } = resolveVerifiedRole(profile, user);
 
   const [customers, setCustomers] = useState<Customer[]>(() => getCustomers());
   const [products, setProducts] = useState<Product[]>(() =>

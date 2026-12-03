@@ -16,7 +16,7 @@ import {
   parseTierPercent,
 } from "@/utils/productUtils";
 import { toast } from "sonner";
-import { useAuth } from "@/lib/auth";
+import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import type { Product, Category } from "@/lib/supabase";
 
 export interface PriceTierItem {
@@ -129,33 +129,12 @@ export function ProductEditModal({
   const { t, lang } = useI18n();
   const { profile, user } = useAuth();
 
-  // Role protection: Sales Officer cannot edit or add products
-  const rawRoleString = (
-    profile?.role_name ||
-    (user as any)?.user_metadata?.role ||
-    (user as any)?.profile?.role ||
-    (user as any)?.role_name ||
-    ((user as any)?.role && (user as any).role !== "authenticated" ? (user as any).role : "") ||
-    ((user as any)?.email?.toLowerCase().includes("officer") ? "sales_officer" : "") ||
-    ""
-  );
-  const userRole = rawRoleString.toLowerCase().replace(/[\s_-]+/g, "");
+  // Strict centralized RBAC: only Administrators / Sales Managers may edit or add products
+  const { isManagerOrAdmin } = resolveVerifiedRole(profile, user);
+  const canManageProducts = isManagerOrAdmin;
 
-  const isSalesOfficer =
-    userRole === "sales_officer" ||
-    userRole === "salesofficer" ||
-    userRole === "so" ||
-    userRole.includes("officer") ||
-    (user as any)?.role === "sales_officer" ||
-    (user as any)?.user_metadata?.role === "sales_officer" ||
-    (user as any)?.email?.toLowerCase().includes("officer");
-
-  const isModalOpen = (open ?? isOpen ?? false) && !isSalesOfficer;
+  const isModalOpen = (open ?? isOpen ?? false) && canManageProducts;
   const activeProduct = selectedProduct ?? editing ?? product ?? null;
-
-  if (isSalesOfficer) {
-    return null;
-  }
 
   const [priceTiers, setPriceTiers] = useState<PriceTierItem[]>(() => padTierRows([], INITIAL_BLANK_TIER_ROWS));
 
@@ -626,6 +605,10 @@ export function ProductEditModal({
 
   const liveBaseDp = getCurrentBaseDp();
   const configuredTierCount = priceTiers.filter((t) => t.name.trim().length > 0).length;
+
+  if (!canManageProducts) {
+    return null;
+  }
 
   return (
     <Dialog

@@ -1,7 +1,7 @@
 import { useEffect, useState, useMemo, useRef } from "react";
 import { supabase, type Order, type OrderItem, type Customer, type Product, type StockTransaction, type Collection } from "@/lib/supabase";
 import { useI18n } from "@/lib/i18n";
-import { useAuth } from "@/lib/auth";
+import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -254,15 +254,7 @@ export function OrdersPage() {
   const { profile, user } = useAuth();
   const { query, navigate } = useRouter();
 
-  const isManagerOrAdmin = useMemo(() => {
-    const role = (
-      profile?.role_name ||
-      (profile as any)?.role ||
-      user?.user_metadata?.role ||
-      ""
-    ).toLowerCase().trim();
-    return role.includes("admin") || role.includes("manager");
-  }, [profile, user]);
+  const { isManagerOrAdmin } = resolveVerifiedRole(profile, user);
 
   const currentUserId = profile?.id || user?.id;
 

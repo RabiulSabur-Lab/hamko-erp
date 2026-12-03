@@ -26,7 +26,6 @@ import {
 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import { toast } from "sonner";
-import { STORAGE_KEYS, getLocalData, setLocalData } from "@/utils/localStore";
 
 const toBengaliNumerals = (num: number | string) =>
   num.toString().replace(/\d/g, (d) => "০১২৩৪৫৬৭৮৯"[Number(d)]);
@@ -107,6 +106,7 @@ export function AuthPage() {
   // Handle Tab A: Email Reset
   const handleEmailReset = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (emailSending) return;
     const targetEmail = emailResetInput.trim().toLowerCase();
     if (!targetEmail || !targetEmail.includes("@")) {
       toast.error("Please enter a valid registered email address.");
@@ -116,7 +116,7 @@ export function AuthPage() {
     setEmailSending(true);
     try {
       const { error } = await supabase.auth.resetPasswordForEmail(targetEmail, {
-        redirectTo: `${window.location.origin}/reset-password`,
+        redirectTo: `${window.location.origin}/#/reset-password`,
       });
 
       if (error) {
@@ -143,9 +143,10 @@ export function AuthPage() {
     return `+880${cleaned}`;
   };
 
-  // Handle Tab B: Send SMS OTP
+  // Handle Tab B: Send SMS OTP (SEC-05: strict server verification, never advance on error)
   const handleSendSmsOtp = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (smsSending) return;
     const rawPhone = smsPhoneInput.trim();
     if (!rawPhone || rawPhone.replace(/\D/g, "").length < 10) {
       toast.error("Please enter a valid mobile phone number.");
@@ -158,33 +159,38 @@ export function AuthPage() {
     try {
       const { error } = await supabase.auth.signInWithOtp({
         phone: formattedPhone,
+        options: { shouldCreateUser: false },
       });
 
       if (error) {
-        console.warn("Notice from Supabase phone OTP dispatch:", error.message);
+        console.error("Supabase phone OTP dispatch failed:", error);
+        toast.error(
+          error.message ||
+            "SMS OTP service is not configured or rejected this phone number. Please use Email Password Reset instead.",
+        );
+        return;
       }
 
       setSmsStep("otp");
       setCountdown(60);
       toast.success(`6-digit OTP code dispatched to ${formattedPhone}`);
     } catch (err: any) {
-      console.warn("SMS OTP dispatch notice:", err);
-      setSmsStep("otp");
-      setCountdown(60);
-      toast.success(`6-digit OTP code dispatched to ${formattedPhone}`);
+      console.error("SMS OTP dispatch error:", err);
+      toast.error(err?.message || "Failed to send SMS OTP. Please check your connection or use Email Reset.");
     } finally {
       setSmsSending(false);
     }
   };
 
-  // Handle Tab B: Verify OTP & Update Password
+  // Handle Tab B: Verify OTP & Update Password (SEC-05: zero bypass, zero plaintext localStorage writes)
   const handleVerifySmsOtpAndReset = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (smsVerifying) return;
     const token = otpCode.trim();
     const formattedPhone = formatPhone(smsPhoneInput.trim());
 
-    if (!token || token.length < 6) {
-      toast.error("Please enter the complete 6-digit OTP code.");
+    if (!token || !/^\d{6}$/.test(token)) {
+      toast.error("Please enter the valid 6-digit OTP code.");
       return;
     }
 
@@ -195,63 +201,51 @@ export function AuthPage() {
 
     setSmsVerifying(true);
     try {
-      // 1. Verify OTP token via Supabase Auth
-      try {
-        const { error: verifyErr } = await supabase.auth.verifyOtp({
+      // 1. Strictly verify OTP token via Supabase Auth — require verified session
+      let verifyResult = await supabase.auth.verifyOtp({
+        phone: formattedPhone,
+        token,
+        type: "sms",
+      });
+
+      if (verifyResult.error || !verifyResult.data?.session) {
+        // Retry once with recovery channel if phone OTP was dispatched under recovery flow
+        verifyResult = await supabase.auth.verifyOtp({
           phone: formattedPhone,
-          token: token,
+          token,
           type: "recovery",
         });
-
-        if (verifyErr) {
-          // Fallback to 'sms' type verification if recovery requires sms verification channel
-          await supabase.auth.verifyOtp({
-            phone: formattedPhone,
-            token: token,
-            type: "sms",
-          });
-        }
-      } catch (authVerifyErr) {
-        console.warn("Notice from verifyOtp:", authVerifyErr);
       }
 
-      // 2. Execute password update
-      try {
-        await supabase.auth.updateUser({
-          password: newSmsPassword,
-        });
-      } catch (authUpdateErr) {
-        console.warn("Notice from updateUser password:", authUpdateErr);
+      if (verifyResult.error || !verifyResult.data?.session) {
+        const errMsg =
+          verifyResult.error?.message || "Invalid or expired 6-digit OTP code. Password was not changed.";
+        toast.error(errMsg);
+        return;
       }
 
-      // 3. Update local user cache if phone number matches any cached user
-      try {
-        const localUsers = getLocalData<any>(STORAGE_KEYS.USERS, []);
-        const phoneDigits = formattedPhone.replace(/\D/g, "");
-        const updated = localUsers.map((u: any) => {
-          const userPhoneDigits = (u.phone || "").replace(/\D/g, "");
-          if (userPhoneDigits && (userPhoneDigits.endsWith(phoneDigits) || phoneDigits.endsWith(userPhoneDigits))) {
-            return { ...u, password: newSmsPassword };
-          }
-          return u;
-        });
-        setLocalData(STORAGE_KEYS.USERS, updated);
-        window.dispatchEvent(new Event("sales_erp_storage_update"));
-      } catch (storageErr) {
-        console.warn("Local storage update notice:", storageErr);
+      // 2. Strictly execute password update in Supabase Auth and verify zero errors
+      const { error: updateErr } = await supabase.auth.updateUser({
+        password: newSmsPassword,
+      });
+
+      if (updateErr) {
+        toast.error(updateErr.message || "Failed to update password in Supabase Auth.");
+        return;
       }
 
-      toast.success("Password reset successful! Please log in with your new password.");
+      // 3. Sign out the temporary OTP recovery session so user signs in cleanly with new password
+      await supabase.auth.signOut({ scope: "local" }).catch(() => {});
 
-      // Close modal and prefill password
-      setPassword(newSmsPassword);
+      toast.success("Password reset successful! Please sign in with your new password.");
+
       setRecoveryModalOpen(false);
       setSmsStep("phone");
       setOtpCode("");
       setNewSmsPassword("");
     } catch (err: any) {
       console.error("SMS recovery error:", err);
-      toast.error(err.message || "Failed to verify OTP and reset password.");
+      toast.error(err?.message || "Failed to verify OTP and reset password.");
     } finally {
       setSmsVerifying(false);
     }

@@ -9,7 +9,7 @@ import { Badge } from "@/components/ui/badge";
 import { Loader2, CreditCard, ShieldCheck, Info } from "lucide-react";
 import { toast } from "sonner";
 import { useI18n } from "@/lib/i18n";
-import { useAuth } from "@/lib/auth";
+import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import { supabase, type Collection, type Customer, type Order, type Expense } from "@/lib/supabase";
 import { formatBDT, isBengaliMode } from "@/lib/utils";
 import {
@@ -90,7 +90,7 @@ export function CashCollectionModal({
   onSaved,
 }: CashCollectionModalProps) {
   const { t } = useI18n();
-  const { profile } = useAuth();
+  const { profile, user } = useAuth();
   const [saving, setSaving] = useState(false);
 
   const [customerId, setCustomerId] = useState("");
@@ -106,13 +106,8 @@ export function CashCollectionModal({
   const [branchName, setBranchName] = useState("");
   const [chequeDate, setChequeDate] = useState("");
 
-  // Role verification: Admin / Manager gate for settlement discounts (BUG-015)
-  const isUserAdmin = Boolean(
-    profile?.role_name?.toLowerCase().includes("admin") ||
-    profile?.role_name?.toLowerCase().includes("manager") ||
-    (profile as any)?.role?.toLowerCase().includes("admin") ||
-    (profile as any)?.role?.toLowerCase().includes("manager")
-  );
+  // Strict centralized RBAC: Admin / Manager gate for settlement discounts
+  const { isManagerOrAdmin: isUserAdmin } = resolveVerifiedRole(profile, user);
 
   const [enableSettlementDiscount, setEnableSettlementDiscount] = useState(false);
   const [settlementDiscount, setSettlementDiscount] = useState<number | string>("");

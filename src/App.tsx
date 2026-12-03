@@ -198,7 +198,7 @@ export function App() {
   }, [session, loading, route, isRoot, navigate]);
 
   // Strict Role-based access control (RBAC) bound to verified Supabase auth UID & email
-  const { normalizedRole: userRole, isSalesOfficer, isSuperAdmin } = resolveVerifiedRole(profile, user);
+  const { normalizedRole: userRole, isSalesOfficer, isSuperAdmin, isFinancialAuditor } = resolveVerifiedRole(profile, user);
 
   const page = (() => {
     if (
@@ -213,7 +213,7 @@ export function App() {
     }
     if (cleanPath === "/procurement/new" || cleanPath === "/procurement/entry" || cleanPath === "/procurement-entry" || cleanPath === "/purchases/new" || cleanPath === "/purchase-invoice") {
       return (
-        <ProtectedRoute allowed={!isSalesOfficer} redirectTo="/">
+        <ProtectedRoute allowed={isFinancialAuditor} redirectTo="/">
           <PurchaseInvoice />
         </ProtectedRoute>
       );
@@ -230,7 +230,7 @@ export function App() {
       case "supplier-ledger":
       case "suppliers":
         return (
-          <ProtectedRoute allowed={!isSalesOfficer} redirectTo="/">
+          <ProtectedRoute allowed={isFinancialAuditor} redirectTo="/">
             <SupplierLedger />
           </ProtectedRoute>
         );

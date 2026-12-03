@@ -673,49 +673,39 @@ function broadcastUserDirectoryMutation(type: "user_created" | "user_updated" | 
 }
 
 /**
- * Retrieves the synchronized authentication credentials registry,
- * upgrading any legacy dummy placeholder IDs and auto-hashing any legacy plaintext passwords.
+ * Purges any legacy client-side credential store from browser/WebView localStorage.
+ * Authentication is handled strictly by Supabase Auth; passwords are never stored locally.
+ */
+export function purgeLegacyLocalCredentials(): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.removeItem(STORAGE_KEYS.AUTH_CREDENTIALS);
+    }
+  } catch {
+    // ignore storage removal errors
+  }
+}
+
+/**
+ * Legacy helper retained for API compatibility. Always returns an empty array and
+ * purges any stale credential store so passwords/hashes never remain in localStorage.
  */
 export function getStoredAuthCredentials(): StoredAuthCredential[] {
-  const cached = getLocalData<StoredAuthCredential[]>(STORAGE_KEYS.AUTH_CREDENTIALS, []);
-  let needsSave = false;
-
-  if (Array.isArray(cached) && cached.length > 0) {
-    const migrated = cached.map((c) => {
-      let updated = { ...c };
-      if (isPlaceholderUUID(updated.id)) {
-        needsSave = true;
-        updated.id = normalizeUserId(updated.id, updated.email);
-      }
-      // CRIT-001: Auto-hash any legacy plaintext passwords stored in browser
-      if (updated.password && !isHashedPassword(updated.password)) {
-        needsSave = true;
-        updated.password = hashPassword(updated.password);
-      }
-      return updated;
-    });
-    if (needsSave) {
-      setLocalData(STORAGE_KEYS.AUTH_CREDENTIALS, migrated, TTL.PERMANENT, true);
-    }
-    return migrated;
-  }
-  if (DEFAULT_AUTH_CREDENTIALS.length > 0) {
-    setLocalData(STORAGE_KEYS.AUTH_CREDENTIALS, DEFAULT_AUTH_CREDENTIALS, TTL.PERMANENT, true);
-  }
-  return DEFAULT_AUTH_CREDENTIALS;
+  purgeLegacyLocalCredentials();
+  return [];
 }
 
 /**
- * Persists updated authentication credentials into local store permanently.
+ * Legacy helper retained for API compatibility. Refuses to store passwords in localStorage.
  */
-export function saveStoredAuthCredentials(creds: StoredAuthCredential[]): void {
-  setLocalData(STORAGE_KEYS.AUTH_CREDENTIALS, creds, TTL.PERMANENT);
+export function saveStoredAuthCredentials(_creds: StoredAuthCredential[]): void {
+  purgeLegacyLocalCredentials();
 }
 
 /**
- * Synchronizes a user's login credentials in the local credentials database.
+ * Legacy helper retained for API compatibility. Never persists passwords or weak hashes in localStorage.
  */
-export function syncAuthCredential(cred: {
+export function syncAuthCredential(_cred: {
   id: string;
   email: string;
   password?: string;
@@ -725,114 +715,36 @@ export function syncAuthCredential(cred: {
   is_active: boolean;
   oldEmail?: string;
 }): void {
-  const list = getStoredAuthCredentials();
-  const cleanEmail = cred.email.trim().toLowerCase();
-  const cleanOldEmail = cred.oldEmail ? cred.oldEmail.trim().toLowerCase() : cleanEmail;
-
-  const idx = list.findIndex(
-    (c) =>
-      c.id === cred.id ||
-      c.email.toLowerCase() === cleanEmail ||
-      c.email.toLowerCase() === cleanOldEmail
-  );
-
-  const existingPassword = idx >= 0 ? list[idx].password : undefined;
-  let resolvedHashedPassword: string;
-
-  if (cred.password && cred.password.trim().length >= 6) {
-    resolvedHashedPassword = isHashedPassword(cred.password)
-      ? cred.password
-      : hashPassword(cred.password.trim());
-  } else if (existingPassword) {
-    resolvedHashedPassword = isHashedPassword(existingPassword)
-      ? existingPassword
-      : hashPassword(existingPassword);
-  } else {
-    resolvedHashedPassword = hashPassword("123456");
-  }
-
-  const updatedEntry: StoredAuthCredential = {
-    id: cred.id,
-    email: cleanEmail,
-    password: resolvedHashedPassword,
-    full_name: cred.full_name,
-    role: cred.role,
-    role_name: cred.role_name,
-    is_active: cred.is_active,
-    updated_at: new Date().toISOString(),
-  };
-
-  if (idx >= 0) {
-    list[idx] = updatedEntry;
-  } else {
-    list.push(updatedEntry);
-  }
-
-  saveStoredAuthCredentials(list);
+  purgeLegacyLocalCredentials();
 }
 
 /**
- * Removes credentials upon user deletion.
+ * Removes any legacy local credentials upon user deletion or sign-out.
  */
-export function removeAuthCredential(id: string, email?: string): void {
-  const list = getStoredAuthCredentials();
-  const cleanEmail = (email || "").trim().toLowerCase();
-  const remaining = list.filter(
-    (c) => c.id !== id && (!cleanEmail || c.email.toLowerCase() !== cleanEmail)
-  );
-  saveStoredAuthCredentials(remaining);
+export function removeAuthCredential(_id: string, _email?: string): void {
+  purgeLegacyLocalCredentials();
 }
 
 /**
- * Finds credential by email.
+ * Disabled for security: credentials are verified exclusively via Supabase Auth.
  */
-export function findAuthCredentialByEmail(email: string): StoredAuthCredential | undefined {
-  const cleanEmail = (email || "").trim().toLowerCase();
-  if (!cleanEmail) return undefined;
-  const list = getStoredAuthCredentials();
-  return list.find((c) => c.email.toLowerCase() === cleanEmail);
+export function findAuthCredentialByEmail(_email: string): StoredAuthCredential | undefined {
+  purgeLegacyLocalCredentials();
+  return undefined;
 }
 
 /**
- * Verifies credentials against the synchronized local auth credentials store.
- * Authenticates using salted SHA-256 hash comparison and returns a sanitized user profile.
+ * Disabled for security: local password authentication is not permitted.
  */
 export function verifyLocalCredential(
-  email: string,
-  password: string
+  _email: string,
+  _password: string
 ): { valid: boolean; user?: StoredAuthCredential; error?: string } {
-  const cleanEmail = email.trim().toLowerCase();
-  const cred = findAuthCredentialByEmail(cleanEmail);
-
-  if (!cred) {
-    return { valid: false, error: "Invalid login credentials" };
-  }
-
-  if (cred.is_active === false) {
-    return {
-      valid: false,
-      error: "Your account is currently inactive. Please contact Super Admin.",
-    };
-  }
-
-  if (cred.password && !verifyPassword(password.trim(), cred.password)) {
-    return { valid: false, error: "Invalid login credentials" };
-  }
-
-  // If password was legacy unhashed, upgrade it now to secure hash
-  if (cred.password && !isHashedPassword(cred.password)) {
-    try {
-      syncAuthCredential({
-        ...cred,
-        password: hashPassword(password.trim()),
-      });
-    } catch {}
-  }
-
-  // Return sanitized user object with password stripped
-  const sanitizedUser = sanitizeManagedUser(cred) as StoredAuthCredential;
-
-  return { valid: true, user: sanitizedUser };
+  purgeLegacyLocalCredentials();
+  return {
+    valid: false,
+    error: "Local credential authentication is disabled. Please sign in via Supabase Auth.",
+  };
 }
 
 /**
@@ -1062,7 +974,7 @@ export async function updateManagedUser(
   // 1. Supabase Auth Credentials Update (if password or email changed)
   const emailChanged = updates.email.toLowerCase() !== editingUser.email.toLowerCase();
   const passwordChanged = Boolean(updates.newPassword && updates.newPassword.trim().length >= 6);
-  const credentialsUpdated = emailChanged || passwordChanged;
+  let credentialsUpdated = emailChanged || passwordChanged;
 
   // Always sync local/mock auth credentials store so immediate login succeeds
   syncAuthCredential({
@@ -1097,38 +1009,16 @@ export async function updateManagedUser(
           }
         }
       } else {
-        const authAdmin = (supabase.auth as any).admin;
-        if (authAdmin && typeof authAdmin.updateUserById === "function") {
-          const payload: { email?: string; password?: string } = {};
-          if (passwordChanged) payload.password = updates.newPassword!.trim();
-          if (emailChanged) payload.email = updates.email;
-          const { error } = await authAdmin.updateUserById(targetId, payload);
-          if (error) {
-            console.warn("Supabase admin.updateUserById notice:", error.message);
-          }
-        }
-
-        // Also attempt secondary client sign-up if the user was never registered in Supabase Auth
-        if (passwordChanged) {
-          try {
-            const secondaryAuthClient = createSecondaryAuthClient();
-            await secondaryAuthClient.auth.signUp({
-              email: updates.email,
-              password: updates.newPassword!.trim(),
-              options: {
-                data: {
-                  full_name: updates.fullName,
-                  role: updates.role,
-                  role_name: roleLabel,
-                },
-              },
-            });
-          } catch (signUpErr) {
-            console.info("Notice syncing secondary auth sign-up:", signUpErr);
-          }
+        // Browser anon client cannot invoke auth.admin.updateUserById without a server-side service role key
+        if (passwordChanged || emailChanged) {
+          credentialsUpdated = false;
+          warning =
+            "Profile updated in database. To change another user's login password/email in Supabase Auth, use the password reset email link or Supabase Dashboard.";
         }
       }
     } catch (authErr: any) {
+      credentialsUpdated = false;
+      warning = `Auth update notice: ${authErr?.message || "unable to update auth credentials"}`;
       console.warn("Auth update exception (RLS / admin limit):", authErr?.message);
     }
   }
@@ -1190,13 +1080,14 @@ export async function updateManagedUser(
 }
 
 /**
- * Deletes a user record, records tombstones in DELETED_USERS to prevent zombie resurrection,
- * removes auth credentials, and updates local and Supabase stores immediately.
+ * Deletes (or strictly deactivates if referenced by historical records) a user in Supabase `public.users`.
+ * Requires confirmed database deletion/deactivation before updating local state or tombstones,
+ * preventing ghost logins or fake success messages on RLS/FK failures (DEL-04).
  */
 export async function deleteManagedUser(
   user: ManagedUser,
   currentAuthUser?: any
-): Promise<{ success: boolean }> {
+): Promise<{ success: boolean; mode?: "deleted" | "deactivated" }> {
   const isSelf =
     currentAuthUser?.email?.toLowerCase() === user.email.toLowerCase() ||
     currentAuthUser?.id === user.id;
@@ -1205,46 +1096,82 @@ export async function deleteManagedUser(
     throw new Error("Safety Guard: You cannot delete your own active Super Admin account.");
   }
 
-  // 1. Tombstone user ID and email to prevent re-query resurrection
-  saveDeletedId(STORAGE_KEYS.DELETED_USERS, user.id);
-  if (user.email) {
-    saveDeletedId(STORAGE_KEYS.DELETED_USERS, user.email.toLowerCase());
+  const cleanEmail = (user.email || "").trim().toLowerCase();
+  let mode: "deleted" | "deactivated" = "deleted";
+
+  // 1. Attempt confirmed hard-delete from Supabase `public.users` with `.select("id")`
+  const { data: deletedById, error: delIdErr } = await withQueryTimeout(
+    supabase.from("users").delete().eq("id", user.id).select("id"),
+    8500,
+    "Delete managed user",
+  );
+
+  let affectedCount = Array.isArray(deletedById) ? deletedById.length : 0;
+
+  // Secondary email cleanup if the user existed under a legacy UUID
+  if (cleanEmail && affectedCount === 0 && !delIdErr) {
+    const { data: deletedByEmail, error: delEmailErr } = await withQueryTimeout(
+      supabase.from("users").delete().ilike("email", cleanEmail).select("id"),
+      6000,
+      "Delete managed user by email",
+    );
+    if (!delEmailErr && Array.isArray(deletedByEmail)) {
+      affectedCount += deletedByEmail.length;
+    }
   }
 
-  // 2. Remove from auth credentials store
-  removeAuthCredential(user.id, user.email);
+  // 2. If hard delete failed (e.g. FK constraint) or affected 0 rows, check whether row still exists
+  //    and fall back to confirmed deactivation (`is_active = false`) so login is immediately blocked.
+  if (delIdErr || affectedCount === 0) {
+    const { data: existingRow, error: checkErr } = await withQueryTimeout(
+      supabase.from("users").select("id, is_active").eq("id", user.id).maybeSingle(),
+      6000,
+      "Verify user delete status",
+    );
 
-  // 3. Update local storage persistence immediately
+    if (checkErr) {
+      throw new Error(`Failed to verify user deletion in database: ${checkErr.message}`);
+    }
+
+    if (existingRow) {
+      // Attempt strict deactivation so RLS + auth.tsx immediately block the account
+      const { data: deactivatedRows, error: deactErr } = await withQueryTimeout(
+        supabase
+          .from("users")
+          .update({ is_active: false, updated_at: new Date().toISOString() })
+          .eq("id", user.id)
+          .select("id"),
+        6000,
+        "Deactivate managed user fallback",
+      );
+
+      if (deactErr || !Array.isArray(deactivatedRows) || deactivatedRows.length === 0) {
+        const reason =
+          delIdErr?.message ||
+          deactErr?.message ||
+          "Database rejected deleting/deactivating this user (0 rows affected — check Super Admin RLS policy on public.users).";
+        throw new Error(reason);
+      }
+      mode = "deactivated";
+    }
+  }
+
+  // 3. Database removal/deactivation confirmed — now persist tombstones and purge local cache
+  saveDeletedId(STORAGE_KEYS.DELETED_USERS, user.id);
+  if (cleanEmail) {
+    saveDeletedId(STORAGE_KEYS.DELETED_USERS, cleanEmail);
+  }
+  removeAuthCredential(user.id, cleanEmail);
+
   const currentList = getStoredUsers();
   const remaining = currentList.filter(
-    (u) => u.id !== user.id && u.email.toLowerCase() !== user.email.toLowerCase()
+    (u) => u.id !== user.id && (!cleanEmail || u.email.toLowerCase() !== cleanEmail),
   );
   saveStoredUsers(remaining);
 
-  // 4. Dual-Delete from Supabase `users` table (by ID and email fallback)
-  try {
-    const { error } = await withQueryTimeout(
-      supabase.from("users").delete().eq("id", user.id),
-      8500,
-      "Delete managed user",
-    );
-    if (error) {
-      console.warn("Supabase users delete notice (RLS):", error.message);
-    }
-    if (user.email) {
-      await withQueryTimeout(
-        supabase.from("users").delete().eq("email", user.email.toLowerCase()),
-        5000,
-        "Delete managed user by email",
-      ).catch(() => {});
-    }
-  } catch (err: any) {
-    console.warn("Users delete notice:", err?.message);
-  }
-
   broadcastUserDirectoryMutation("user_deleted", user.id, user);
 
-  return { success: true };
+  return { success: true, mode };
 }
 
 /**
@@ -1372,57 +1299,12 @@ export async function createManagedUser(formData: {
 }
 
 /**
- * Updates a user's password directly by email in the local authentication store.
- * Guarantees zero-cost, zero-configuration local/demo login support across any domain.
+ * Disabled for security: passwords are never written to or overridden in localStorage.
+ * Password changes must be completed through Supabase Auth verification.
  */
-export function updatePasswordByEmail(email: string, newPassword: string): boolean {
-  const cleanEmail = (email || "").trim().toLowerCase();
-  if (!cleanEmail || !newPassword || newPassword.trim().length < 6) return false;
-
-  const creds = getStoredAuthCredentials();
-  const existingIndex = creds.findIndex((c) => c.email.toLowerCase() === cleanEmail);
-  const hashedPassword = hashPassword(newPassword.trim());
-
-  if (existingIndex >= 0) {
-    creds[existingIndex].password = hashedPassword;
-    creds[existingIndex].updated_at = new Date().toISOString();
-    saveStoredAuthCredentials(creds);
-  } else {
-    // If not found in credentials list, look up user from stored users list
-    const users = getStoredUsers();
-    const matchedUser = users.find((u) => u.email.toLowerCase() === cleanEmail);
-
-    const newCred: StoredAuthCredential = {
-      id: matchedUser?.id || generateUUID(),
-      email: cleanEmail,
-      password: hashedPassword,
-      full_name: matchedUser?.full_name || "User",
-      role: matchedUser?.role || "super_admin",
-      role_name: matchedUser?.role_name || "Super Admin",
-      is_active: matchedUser?.is_active ?? true,
-      updated_at: new Date().toISOString(),
-    };
-    creds.push(newCred);
-    saveStoredAuthCredentials(creds);
-  }
-
-  // Also sanitize and update users list
-  try {
-    const users = getStoredUsers();
-    const updatedUsers = users.map((u) => {
-      const sanitized = sanitizeManagedUser(u) as ManagedUser;
-      return sanitized.email.toLowerCase() === cleanEmail
-        ? { ...sanitized, updated_at: new Date().toISOString() }
-        : sanitized;
-    });
-    saveStoredUsers(updatedUsers);
-  } catch {}
-
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new Event("sales_erp_storage_update"));
-  }
-
-  return true;
+export function updatePasswordByEmail(_email: string, _newPassword: string): boolean {
+  purgeLegacyLocalCredentials();
+  return false;
 }
 
 /**

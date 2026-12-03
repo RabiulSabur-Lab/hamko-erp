@@ -20,7 +20,7 @@ import {
   AlertCircle
 } from "lucide-react";
 import { toast } from "sonner";
-import { useAuth } from "@/lib/auth";
+import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import { supabase } from "@/lib/supabase";
 import { generateUuid, isValidUuid } from "@/lib/payloadSanitizer";
 import { printElementOrDocument } from "@/lib/export";
@@ -51,21 +51,42 @@ export function EveningHandoverModal({
   selectedUserId,
 }: EveningHandoverModalProps) {
   const { profile, user } = useAuth();
-  const [activeTab, setActiveTab] = useState<"officer" | "cashier">(mode);
+  const { isSuperAdmin, isFinancialAuditor } = resolveVerifiedRole(profile, user);
+  const canVerifyHandover = isFinancialAuditor;
+  const currentUserId = String(profile?.id || user?.id || "").trim();
+
+  const [activeTab, setActiveTab] = useState<"officer" | "cashier">(() =>
+    mode === "cashier" && canVerifyHandover ? "cashier" : "officer",
+  );
   const [verificationInputPin, setVerificationInputPin] = useState("");
+  const [selectedHandoverId, setSelectedHandoverId] = useState<string>("");
   const [verifying, setVerifying] = useState(false);
+  const [submittingSlip, setSubmittingSlip] = useState(false);
   const [generatedSlip, setGeneratedSlip] = useState<HandoverRecord | null>(null);
 
-  const targetOfficerId = String(selectedUserId || profile?.id || user?.id || "").trim();
-  const targetOfficerEmail = String(profile?.email || user?.email || "").toLowerCase().trim();
-  const targetOfficerName = String(profile?.full_name || (user as any)?.user_metadata?.full_name || "").toLowerCase().trim();
+  useEffect(() => {
+    if (!canVerifyHandover && activeTab === "cashier") {
+      setActiveTab("officer");
+    }
+  }, [canVerifyHandover, activeTab]);
 
-  // 1. Gather all collections from today strictly isolated to the target officer (BUG-009)
+  const targetOfficerId = String(
+    canVerifyHandover && selectedUserId ? selectedUserId : profile?.id || user?.id || "",
+  ).trim();
+  const targetOfficerEmail = String(profile?.email || user?.email || "").toLowerCase().trim();
+  const targetOfficerName = String(profile?.full_name || "").toLowerCase().trim();
+
+  // 1. Gather all un-handed-over collections from today strictly isolated to the target officer
   const myTodayCollections: Collection[] = useMemo(() => {
     const list = getCollections();
     const todayStr = new Date().toDateString();
 
     return list.filter((c: any) => {
+      // Exclude collections already locked into a pending or verified handover
+      if (c.handover_id || c.status === "PENDING_VERIFICATION" || c.status === "VERIFIED") {
+        return false;
+      }
+
       const colDate = c.collection_date || c.created_at;
       const isToday = colDate ? new Date(colDate).toDateString() === todayStr : false;
       if (!isToday) return false;
@@ -76,7 +97,7 @@ export function EveningHandoverModal({
         return colOfficerId === targetOfficerId;
       }
 
-      // Fallback matching by collector email or name if ID was unpopulated (e.g. mock/demo data)
+      // Fallback matching by collector email or name if ID was unpopulated
       const colOfficerEmail = String(c.collector?.email || (c as any).collected_by_email || "").toLowerCase().trim();
       if (targetOfficerEmail && colOfficerEmail && colOfficerEmail === targetOfficerEmail) {
         return true;
@@ -89,7 +110,7 @@ export function EveningHandoverModal({
 
       return !targetOfficerId;
     });
-  }, [open, targetOfficerId, targetOfficerEmail, targetOfficerName]);
+  }, [open, targetOfficerId, targetOfficerEmail, targetOfficerName, generatedSlip]);
 
   // Breakdown by payment method strictly from myTodayCollections
   const summary = useMemo(() => {
@@ -122,11 +143,14 @@ export function EveningHandoverModal({
   const [dbPendingHandovers, setDbPendingHandovers] = useState<HandoverRecord[]>([]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || !canVerifyHandover) {
+      setDbPendingHandovers([]);
+      return;
+    }
     let isMounted = true;
     void supabase
       .from("handovers")
-      .select("*")
+      .select("id, handover_number, officer_id, officer_name, session_date, total_amount, cash_amount, bkash_amount, cheque_amount, status, collection_ids, created_at, verified_at, verified_by")
       .eq("status", "PENDING_VERIFICATION")
       .then(({ data, error }) => {
         if (!error && Array.isArray(data) && isMounted) {
@@ -136,178 +160,241 @@ export function EveningHandoverModal({
     return () => {
       isMounted = false;
     };
-  }, [open, generatedSlip]);
+  }, [open, generatedSlip, canVerifyHandover]);
 
-  // Gather existing pending handovers
+  // Gather existing pending handovers (restricted to authorized Cashier / Admin / Manager)
   const pendingHandovers: HandoverRecord[] = useMemo(() => {
+    if (!canVerifyHandover) return [];
     if (dbPendingHandovers.length > 0) return dbPendingHandovers;
     const records = getLocalData<HandoverRecord[]>(STORAGE_KEYS.HANDOVERS, []);
     return records.filter((h) => h.status === "PENDING_VERIFICATION");
-  }, [dbPendingHandovers, open, generatedSlip]);
+  }, [dbPendingHandovers, open, generatedSlip, canVerifyHandover]);
 
-  // Generate a clean 4-digit PIN deterministically or randomly
+  // Generate a clean 4-digit PIN using crypto RNG when available
   function generate4DigitPin(): string {
+    if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+      const arr = new Uint32Array(1);
+      crypto.getRandomValues(arr);
+      return String(1000 + (arr[0] % 9000));
+    }
     return String(Math.floor(1000 + Math.random() * 9000));
   }
 
   // 1-Click Day-End Closing: Sales Officer completes day and generates cash slip
   async function handleCompleteDayAndGenerateSlip() {
+    if (submittingSlip) return;
     if (summary.total <= 0 && summary.count === 0) {
-      toast.error("No collections recorded today to handover.");
+      toast.error("No un-handed-over collections recorded today to handover.");
       return;
     }
 
-    const pin = generate4DigitPin();
-    const dateCode = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-    const handoverNum = `HO-${dateCode}-${Math.floor(100 + Math.random() * 900)}`;
+    setSubmittingSlip(true);
+    try {
+      const pin = generate4DigitPin();
+      const dateCode = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+      const handoverNum = `HO-${dateCode}-${Math.floor(100 + Math.random() * 900)}`;
 
-    const officerDisplayName =
-      (selectedUserId && selectedUserId !== profile?.id)
-        ? (myTodayCollections[0]?.collector_name || myTodayCollections[0]?.collected_by_name || "Sales Officer")
-        : (profile?.full_name || (user as any)?.user_metadata?.full_name || "Sales Officer");
+      const officerDisplayName =
+        (canVerifyHandover && selectedUserId && selectedUserId !== profile?.id)
+          ? (myTodayCollections[0]?.collector_name || myTodayCollections[0]?.collected_by_name || "Sales Officer")
+          : (profile?.full_name || "Sales Officer");
 
-    const handoverId = generateUuid();
-    const newHandover: HandoverRecord = {
-      id: handoverId,
-      handover_number: handoverNum,
-      officer_id: isValidUuid(targetOfficerId) ? targetOfficerId : null,
-      officer_name: officerDisplayName,
-      session_date: new Date().toISOString(),
-      total_amount: summary.total,
-      cash_amount: summary.cash,
-      bkash_amount: summary.bkash,
-      cheque_amount: summary.cheque,
-      verification_pin: pin,
-      status: "PENDING_VERIFICATION",
-      collection_ids: myTodayCollections.map((c) => c.id),
-      created_at: new Date().toISOString(),
-    };
+      const handoverId = generateUuid();
+      const newHandover: HandoverRecord = {
+        id: handoverId,
+        handover_number: handoverNum,
+        officer_id: isValidUuid(targetOfficerId) ? targetOfficerId : null,
+        officer_name: officerDisplayName,
+        session_date: new Date().toISOString(),
+        total_amount: summary.total,
+        cash_amount: summary.cash,
+        bkash_amount: summary.bkash,
+        cheque_amount: summary.cheque,
+        verification_pin: pin,
+        status: "PENDING_VERIFICATION",
+        collection_ids: myTodayCollections.map((c) => c.id),
+        created_at: new Date().toISOString(),
+      };
 
-    // Await live Supabase insertion (gracefully continues if handovers table is not yet in schema cache)
-    const { error: hoErr } = await supabase.from("handovers").insert({
-      id: newHandover.id,
-      handover_number: newHandover.handover_number,
-      officer_id: newHandover.officer_id,
-      officer_name: newHandover.officer_name,
-      session_date: newHandover.session_date,
-      total_amount: newHandover.total_amount,
-      cash_amount: newHandover.cash_amount,
-      bkash_amount: newHandover.bkash_amount,
-      cheque_amount: newHandover.cheque_amount,
-      verification_pin: newHandover.verification_pin,
-      status: newHandover.status,
-      collection_ids: newHandover.collection_ids,
-    });
+      // Await live Supabase insertion
+      const { error: hoErr } = await supabase.from("handovers").insert({
+        id: newHandover.id,
+        handover_number: newHandover.handover_number,
+        officer_id: newHandover.officer_id,
+        officer_name: newHandover.officer_name,
+        session_date: newHandover.session_date,
+        total_amount: newHandover.total_amount,
+        cash_amount: newHandover.cash_amount,
+        bkash_amount: newHandover.bkash_amount,
+        cheque_amount: newHandover.cheque_amount,
+        verification_pin: newHandover.verification_pin,
+        status: newHandover.status,
+        collection_ids: newHandover.collection_ids,
+      });
 
-    const isHandoverTableCacheNotice =
-      hoErr &&
-      (hoErr.code === "PGRST205" ||
-        hoErr.code === "42P01" ||
-        String(hoErr.message || "").toLowerCase().includes("schema cache") ||
-        String(hoErr.message || "").toLowerCase().includes("does not exist"));
+      const isHandoverTableCacheNotice =
+        hoErr &&
+        (hoErr.code === "PGRST205" ||
+          hoErr.code === "42P01" ||
+          String(hoErr.message || "").toLowerCase().includes("schema cache") ||
+          String(hoErr.message || "").toLowerCase().includes("does not exist"));
 
-    if (hoErr && !isHandoverTableCacheNotice) {
-      toast.error(`Database handover record error: ${hoErr.message}`);
-      return;
-    }
-
-    // Save handover record locally
-    const existing = getLocalData<HandoverRecord[]>(STORAGE_KEYS.HANDOVERS, []);
-    const updatedHandovers = [newHandover, ...existing];
-    setLocalData(STORAGE_KEYS.HANDOVERS, updatedHandovers);
-
-    // Update collections status to PENDING_VERIFICATION with handover_id
-    const targetColIds = new Set(myTodayCollections.map((c) => c.id));
-    const colList = getCollections();
-    const updatedCollections = colList.map((c) => {
-      if (targetColIds.has(c.id)) {
-        return {
-          ...c,
-          status: "PENDING_VERIFICATION",
-          handover_id: newHandover.id,
-          verification_pin: pin,
-        };
+      if (hoErr && !isHandoverTableCacheNotice) {
+        toast.error(`Database handover record error: ${hoErr.message}`);
+        return;
       }
-      return c;
-    });
-    setLocalData(STORAGE_KEYS.COLLECTIONS, updatedCollections);
 
-    dispatchGlobalStateUpdate({ type: "handover_created" as any });
-    setGeneratedSlip(newHandover);
-    setDbPendingHandovers((prev) => [newHandover, ...prev]);
-    toast.success("Day-end closing completed! Handover slip & PIN generated.");
+      // Save handover record locally
+      const existing = getLocalData<HandoverRecord[]>(STORAGE_KEYS.HANDOVERS, []);
+      const updatedHandovers = [newHandover, ...existing];
+      setLocalData(STORAGE_KEYS.HANDOVERS, updatedHandovers);
+
+      // Update collections status to PENDING_VERIFICATION with handover_id
+      const targetColIds = new Set(myTodayCollections.map((c) => c.id));
+      const colList = getCollections();
+      const updatedCollections = colList.map((c) => {
+        if (targetColIds.has(c.id)) {
+          return {
+            ...c,
+            status: "PENDING_VERIFICATION",
+            handover_id: newHandover.id,
+          };
+        }
+        return c;
+      });
+      setLocalData(STORAGE_KEYS.COLLECTIONS, updatedCollections);
+
+      dispatchGlobalStateUpdate({ type: "handover_created" as any });
+      setGeneratedSlip(newHandover);
+      if (canVerifyHandover) {
+        setDbPendingHandovers((prev) => [newHandover, ...prev]);
+      }
+      toast.success("Day-end closing completed! Handover slip & PIN generated.");
+    } finally {
+      setSubmittingSlip(false);
+    }
   }
 
-  // Cashier verification by PIN
-  async function handleVerifyPin(targetPin?: string) {
-    const pinToVerify = (targetPin || verificationInputPin).trim();
-    if (!pinToVerify || pinToVerify.length !== 4) {
-      toast.error("Please enter a valid 4-digit verification PIN.");
+  // Cashier / Admin verification by physically read 4-digit PIN (SEC-08)
+  async function handleVerifyPin() {
+    if (!canVerifyHandover) {
+      toast.error("Access Denied: Only authorized Cashiers, Accountants, Managers, or Administrators can verify handovers.");
       return;
     }
 
+    const pinToVerify = verificationInputPin.trim();
+    if (!pinToVerify || !/^\d{4}$/.test(pinToVerify)) {
+      toast.error("Please enter the valid 4-digit verification PIN from the officer's slip.");
+      return;
+    }
+
+    if (verifying) return;
     setVerifying(true);
     try {
+      // 1. Lookup matching pending handover(s) scoped by selected handover ID (if chosen) + PIN
+      let lookupQuery = supabase
+        .from("handovers")
+        .select("id, officer_id, handover_number, collection_ids, status")
+        .eq("verification_pin", pinToVerify)
+        .eq("status", "PENDING_VERIFICATION");
+
+      if (selectedHandoverId) {
+        lookupQuery = lookupQuery.eq("id", selectedHandoverId);
+      }
+
+      const { data: matchedRows, error: lookupErr } = await lookupQuery.limit(2);
+
+      if (lookupErr) {
+        toast.error(`Handover verification failed: ${lookupErr.message}`);
+        return;
+      }
+
+      if (!Array.isArray(matchedRows) || matchedRows.length === 0) {
+        toast.error("Invalid or already verified PIN. Please verify the officer's slip and try again.");
+        return;
+      }
+
+      if (matchedRows.length > 1 && !selectedHandoverId) {
+        toast.warning("Multiple pending handovers share this PIN. Please select the specific officer's slip below and retry.");
+        return;
+      }
+
+      const targetRow = matchedRows[0];
+
+      // Prevent non-Super-Admin self-verification of own handover
+      if (
+        !isSuperAdmin &&
+        targetRow.officer_id &&
+        currentUserId &&
+        String(targetRow.officer_id).trim() === currentUserId
+      ) {
+        toast.error("Self-verification blocked: another authorized Cashier or Administrator must verify your handover.");
+        return;
+      }
+
+      const verifiedAtIso = new Date().toISOString();
+      const verifierName = profile?.full_name || "Head Cashier";
+
+      // 2. Scoped atomic update strictly by handover ID + PIN + PENDING status
       const { data: verifiedRows, error: updErr } = await supabase
         .from("handovers")
         .update({
           status: "VERIFIED",
-          verified_at: new Date().toISOString(),
-          verified_by: profile?.full_name || "Head Cashier",
+          verified_at: verifiedAtIso,
+          verified_by: verifierName,
         })
+        .eq("id", targetRow.id)
         .eq("verification_pin", pinToVerify)
         .eq("status", "PENDING_VERIFICATION")
-        .select();
+        .select("id");
 
-      if (updErr || !verifiedRows || verifiedRows.length === 0) {
-        // Fallback check in local memory
-        const allHandovers = getLocalData<HandoverRecord[]>(STORAGE_KEYS.HANDOVERS, []);
-        const matchIndex = allHandovers.findIndex(
-          (h) => h.verification_pin === pinToVerify && h.status === "PENDING_VERIFICATION"
+      if (updErr || !Array.isArray(verifiedRows) || verifiedRows.length === 0) {
+        toast.error(
+          updErr?.message ||
+            "Handover verification rejected by database permissions (0 rows updated). Ensure your role has UPDATE access on handovers.",
         );
-        if (matchIndex === -1) {
-          toast.error("Invalid or already verified PIN. Please check the officer's screen.");
-          setVerifying(false);
-          return;
-        }
+        return;
       }
 
+      // 3. Database verification confirmed — sync local handover & collection caches cleanly
       const allHandovers = getLocalData<HandoverRecord[]>(STORAGE_KEYS.HANDOVERS, []);
-      const matchIndex = allHandovers.findIndex((h) => h.verification_pin === pinToVerify);
-      if (matchIndex !== -1) {
-        const verifiedRecord = {
-          ...allHandovers[matchIndex],
-          status: "VERIFIED" as const,
-          verified_at: new Date().toISOString(),
-          verified_by: profile?.full_name || "Head Cashier",
-        };
-        allHandovers[matchIndex] = verifiedRecord;
-        setLocalData(STORAGE_KEYS.HANDOVERS, allHandovers);
+      const updatedHandovers = allHandovers.map((h) =>
+        h.id === targetRow.id
+          ? {
+              ...h,
+              status: "VERIFIED" as const,
+              verified_at: verifiedAtIso,
+              verified_by: verifierName,
+            }
+          : h,
+      );
+      setLocalData(STORAGE_KEYS.HANDOVERS, updatedHandovers);
 
-        // Mark collections as VERIFIED
-        const targetIds = new Set(verifiedRecord.collection_ids || []);
-        const colList = getCollections();
-        const updatedCols = colList.map((c) => {
-          if (targetIds.has(c.id) || c.verification_pin === pinToVerify) {
-            return {
-              ...c,
-              status: "VERIFIED",
-              verified_at: new Date().toISOString(),
-              verified_by: profile?.full_name || "Head Cashier",
-            };
-          }
-          return c;
-        });
-        setLocalData(STORAGE_KEYS.COLLECTIONS, updatedCols);
-      }
+      const targetIds = new Set<string>(
+        Array.isArray(targetRow.collection_ids) ? targetRow.collection_ids.map(String) : [],
+      );
+      const colList = getCollections();
+      const updatedCols = colList.map((c) => {
+        if (targetIds.has(String(c.id)) || (c as any).handover_id === targetRow.id) {
+          return {
+            ...c,
+            status: "VERIFIED",
+            verified_at: verifiedAtIso,
+            verified_by: verifierName,
+          };
+        }
+        return c;
+      });
+      setLocalData(STORAGE_KEYS.COLLECTIONS, updatedCols);
 
-      setDbPendingHandovers((prev) => prev.filter((h) => h.verification_pin !== pinToVerify));
-      dispatchGlobalStateUpdate({ type: "handover_verified" as any });
-      setVerifying(false);
+      setDbPendingHandovers((prev) => prev.filter((h) => h.id !== targetRow.id));
+      setSelectedHandoverId("");
       setVerificationInputPin("");
-      toast.success("Handover Verified! Physical cash & collections confirmed.");
+      dispatchGlobalStateUpdate({ type: "handover_verified" as any });
+      toast.success(`Handover ${targetRow.handover_number || ""} verified! Physical cash & collections confirmed.`);
     } catch (e: any) {
       toast.error(e?.message || "Verification failed");
+    } finally {
       setVerifying(false);
     }
   }
@@ -315,7 +402,7 @@ export function EveningHandoverModal({
   return (
     <Dialog open={open} onClose={onClose} title="Evening Handover & Cash Reconciliation" size="lg">
       <div className="space-y-4">
-        {/* Role Toggle Switcher */}
+        {/* Role Toggle Switcher — Cashier tab strictly restricted to authorized Admins/Managers/Accountants */}
         <div className="flex border-b pb-2 justify-between items-center">
           <div className="flex gap-2">
             <button
@@ -329,17 +416,19 @@ export function EveningHandoverModal({
             >
               Sales Officer: Day-End Closing
             </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab("cashier")}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-                activeTab === "cashier"
-                  ? "bg-primary text-primary-foreground shadow-sm"
-                  : "bg-muted text-muted-foreground hover:bg-muted/80"
-              }`}
-            >
-              Cashier: PIN Verification
-            </button>
+            {canVerifyHandover && (
+              <button
+                type="button"
+                onClick={() => setActiveTab("cashier")}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                  activeTab === "cashier"
+                    ? "bg-primary text-primary-foreground shadow-sm"
+                    : "bg-muted text-muted-foreground hover:bg-muted/80"
+                }`}
+              >
+                Cashier: PIN Verification
+              </button>
+            )}
           </div>
 
           <Badge variant="outline" className="text-xs font-mono">
@@ -520,17 +609,20 @@ export function EveningHandoverModal({
                   >
                     <Printer className="h-3.5 w-3.5" /> Print Cash Slip
                   </Button>
-                  <Button
-                    size="sm"
-                    variant="default"
-                    onClick={() => {
-                      setActiveTab("cashier");
-                      setVerificationInputPin(generatedSlip.verification_pin);
-                    }}
-                    className="gap-1.5 text-xs"
-                  >
-                    Verify as Cashier <ArrowRight className="h-3.5 w-3.5" />
-                  </Button>
+                  {canVerifyHandover && (
+                    <Button
+                      size="sm"
+                      variant="default"
+                      onClick={() => {
+                        setSelectedHandoverId(generatedSlip.id);
+                        setVerificationInputPin("");
+                        setActiveTab("cashier");
+                      }}
+                      className="gap-1.5 text-xs"
+                    >
+                      Go to Cashier Verification <ArrowRight className="h-3.5 w-3.5" />
+                    </Button>
+                  )}
                 </div>
               </div>
             ) : (
@@ -571,42 +663,53 @@ export function EveningHandoverModal({
 
                 <Button
                   onClick={handleCompleteDayAndGenerateSlip}
+                  disabled={submittingSlip}
                   size="default"
                   className="gap-2 font-semibold shadow-sm"
                 >
-                  <Receipt className="h-4 w-4" /> Complete Day &amp; Generate Cash Slip
+                  <Receipt className="h-4 w-4" />{" "}
+                  {submittingSlip ? "Generating Slip..." : "Complete Day & Generate Cash Slip"}
                 </Button>
               </div>
             )}
           </div>
         )}
 
-        {/* TAB 2: CASHIER / MANAGER VERIFICATION VIEW */}
-        {activeTab === "cashier" && (
+        {/* TAB 2: CASHIER / MANAGER VERIFICATION VIEW (Strictly RBAC-Gated) */}
+        {activeTab === "cashier" && canVerifyHandover && (
           <div className="space-y-4">
             <div className="rounded-xl border bg-card p-5 space-y-4">
-              <div className="flex items-center gap-2 text-primary">
-                <KeyRound className="h-5 w-5" />
-                <h4 className="font-bold text-sm">Cashier / Manager Instant Cash Verification</h4>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-primary">
+                  <KeyRound className="h-5 w-5" />
+                  <h4 className="font-bold text-sm">Cashier / Manager Instant Cash Verification</h4>
+                </div>
+                {selectedHandoverId && (
+                  <Badge variant="secondary" className="text-[10px] font-mono">
+                    Slip Selected
+                  </Badge>
+                )}
               </div>
               <p className="text-xs text-muted-foreground">
-                Enter the 4-Digit PIN shown on the Sales Officer&apos;s evening handover slip to confirm physical
-                cash receipt.
+                Ask the Sales Officer for the 4-digit PIN displayed on their evening handover slip, then enter it below
+                to confirm physical cash receipt.
               </p>
 
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  handleVerifyPin();
+                  void handleVerifyPin();
                 }}
                 className="flex gap-2 max-w-xs"
               >
                 <Input
                   type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
                   maxLength={4}
                   value={verificationInputPin}
                   onChange={(e) => setVerificationInputPin(e.target.value.replace(/\D/g, ""))}
-                  placeholder="e.g. 4829"
+                  placeholder="4-digit PIN"
                   className="text-center font-mono text-xl tracking-widest font-bold h-11"
                 />
                 <Button
@@ -619,7 +722,7 @@ export function EveningHandoverModal({
               </form>
             </div>
 
-            {/* List of Pending Handover Sessions */}
+            {/* List of Pending Handover Sessions — PINs are NEVER displayed in plaintext */}
             <div className="space-y-2">
               <h5 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
                 Pending Daily Handovers ({pendingHandovers.length})
@@ -631,38 +734,45 @@ export function EveningHandoverModal({
                 </div>
               ) : (
                 <div className="space-y-2">
-                  {pendingHandovers.map((h) => (
-                    <div
-                      key={h.id}
-                      className="flex items-center justify-between p-3 rounded-lg border bg-card hover:border-primary/40 transition-colors"
-                    >
-                      <div className="space-y-0.5">
-                        <div className="flex items-center gap-2">
-                          <span className="font-bold text-sm">{h.officer_name}</span>
-                          <Badge variant="outline" className="font-mono text-[10px]">
-                            {h.handover_number}
-                          </Badge>
+                  {pendingHandovers.map((h) => {
+                    const isSelected = selectedHandoverId === h.id;
+                    return (
+                      <div
+                        key={h.id}
+                        className={`flex items-center justify-between p-3 rounded-lg border bg-card transition-colors ${
+                          isSelected ? "border-primary ring-1 ring-primary/30" : "hover:border-primary/40"
+                        }`}
+                      >
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="font-bold text-sm">{h.officer_name}</span>
+                            <Badge variant="outline" className="font-mono text-[10px]">
+                              {h.handover_number}
+                            </Badge>
+                          </div>
+                          <p className="text-xs text-muted-foreground">
+                            Cash: <span className="font-semibold text-emerald-600">৳{formatCurrency(h.cash_amount)}</span> |
+                            Total: <span className="font-semibold">৳{formatCurrency(h.total_amount)}</span>
+                          </p>
                         </div>
-                        <p className="text-xs text-muted-foreground">
-                          Cash: <span className="font-semibold text-emerald-600">৳{formatCurrency(h.cash_amount)}</span> |
-                          Total: <span className="font-semibold">৳{formatCurrency(h.total_amount)}</span>
-                        </p>
-                      </div>
 
-                      <div className="flex items-center gap-2">
-                        <div className="px-2.5 py-1 rounded bg-muted text-xs font-mono font-bold tracking-widest">
-                          PIN: {h.verification_pin}
+                        <div className="flex items-center gap-2">
+                          <Badge variant="outline" className="text-[10px] font-mono text-muted-foreground">
+                            PIN: ••••
+                          </Badge>
+                          <Button
+                            size="sm"
+                            variant={isSelected ? "default" : "outline"}
+                            onClick={() => setSelectedHandoverId(isSelected ? "" : h.id)}
+                            className="h-8 text-xs font-medium gap-1"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            {isSelected ? "Selected" : "Select Slip"}
+                          </Button>
                         </div>
-                        <Button
-                          size="sm"
-                          onClick={() => handleVerifyPin(h.verification_pin)}
-                          className="h-8 text-xs font-medium gap-1"
-                        >
-                          <CheckCircle2 className="h-3.5 w-3.5" /> Confirm Receipt
-                        </Button>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>

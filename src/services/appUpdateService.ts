@@ -59,9 +59,17 @@ export const DEFAULT_FALLBACK_METADATA: AppVersionMetadata = {
   platform: "android",
 };
 
+const ALLOWED_APK_HOSTS = new Set([
+  "github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "raw.githubusercontent.com",
+  "hamko-erp.vercel.app",
+]);
+
 /**
- * Ensures APK URL is valid, clean, and points to a reachable GitHub Release or direct binary asset.
- * Prevents dead links or 404s from stale raw github paths.
+ * Ensures APK URL is strictly HTTPS, points to a trusted release host/repository,
+ * and blocks arbitrary URLs or javascript:/data: injection vectors (SEC-04).
  */
 export function sanitizeApkUrl(url?: string | null): string {
   if (!url || typeof url !== "string") {
@@ -75,7 +83,27 @@ export function sanitizeApkUrl(url?: string | null): string {
   ) {
     return GITHUB_LATEST_RELEASE_APK;
   }
-  return trimmed;
+
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") {
+      return GITHUB_LATEST_RELEASE_APK;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (!ALLOWED_APK_HOSTS.has(host)) {
+      return GITHUB_LATEST_RELEASE_APK;
+    }
+    // Enforce repository ownership on GitHub release URLs
+    if (
+      (host === "github.com" || host === "raw.githubusercontent.com") &&
+      !parsed.pathname.toLowerCase().startsWith("/rabiulsabur-lab/hamko-erp/")
+    ) {
+      return GITHUB_LATEST_RELEASE_APK;
+    }
+    return parsed.toString();
+  } catch {
+    return GITHUB_LATEST_RELEASE_APK;
+  }
 }
 
 /**
@@ -349,11 +377,9 @@ export function triggerApkDownload(apkUrl: string): void {
 
   try {
     if (Capacitor.isNativePlatform() || (typeof window !== "undefined" && (window as any).Capacitor?.isNativePlatform?.())) {
-      // In Capacitor native Android, delegating to the system browser launches Android Download Manager
-      window.open(cleanUrl, "_system");
-      
-      // Fallback synthetic link click with _system target
-      try {
+      // In Capacitor native Android, delegate once to the system browser / Download Manager
+      const opened = window.open(cleanUrl, "_system", "noopener,noreferrer");
+      if (!opened) {
         const link = document.createElement("a");
         link.href = cleanUrl;
         link.target = "_system";
@@ -366,8 +392,6 @@ export function triggerApkDownload(apkUrl: string): void {
             document.body.removeChild(link);
           }
         }, 300);
-      } catch {
-        // Ignore fallback DOM error
       }
       return;
     }

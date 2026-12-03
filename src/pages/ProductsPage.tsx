@@ -84,7 +84,7 @@ export interface Product {
 import { EditProductModal } from "@/components/EditProductModal";
 import type { ProductFormData } from "@/components/ProductEditModal";
 import { useQueryClient } from "@tanstack/react-query";
-import { useAuth } from "@/lib/auth";
+import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 
 export function ProductsPage() {
   const queryClient = useQueryClient();
@@ -92,34 +92,9 @@ export function ProductsPage() {
   const { t, lang } = useI18n();
   const { query, navigate } = useRouter();
 
-  // Role-based access control (RBAC): inspect exact user role structure
-  const rawRoleString = (
-    profile?.role_name ||
-    (user as any)?.user_metadata?.role ||
-    (user as any)?.profile?.role ||
-    (user as any)?.role_name ||
-    ((user as any)?.role && (user as any).role !== "authenticated" ? (user as any).role : "") ||
-    ((user as any)?.email?.toLowerCase().includes("officer") ? "sales_officer" : "") ||
-    ""
-  );
-  const userRole = rawRoleString.toLowerCase().replace(/[\s_-]+/g, "");
-
-  const isSalesOfficer =
-    userRole === "sales_officer" ||
-    userRole === "salesofficer" ||
-    userRole === "so" ||
-    userRole.includes("officer") ||
-    (user as any)?.role === "sales_officer" ||
-    (user as any)?.user_metadata?.role === "sales_officer" ||
-    (user as any)?.email?.toLowerCase().includes("officer");
-
-  const isAdmin =
-    userRole.includes("admin") ||
-    String(profile?.role_name || "").toLowerCase().includes("admin") ||
-    String((user as any)?.user_metadata?.role || "").toLowerCase().includes("admin") ||
-    (Boolean(user?.email?.toLowerCase().includes("admin")) && !userRole.includes("officer"));
-
-  const canManageProducts = !isSalesOfficer;
+  // Strict centralized RBAC bound to DB-verified profile (never trusts user_metadata or email substrings)
+  const { isSuperAdmin: isAdmin, isManagerOrAdmin, isSalesOfficer } = resolveVerifiedRole(profile, user);
+  const canManageProducts = isManagerOrAdmin;
   const [loading, setLoading] = useState(true);
   const [products, setProducts] = useState<Product[]>(() =>
     filterActiveProducts(getProducts() as Product[], getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS)),

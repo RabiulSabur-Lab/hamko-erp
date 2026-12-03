@@ -1,7 +1,7 @@
 import { useEffect, useState, useMemo } from "react";
 import { supabase, type Visit, type Customer, type SalesTarget, type UserProfile, type Order } from "@/lib/supabase";
 import { useI18n } from "@/lib/i18n";
-import { useAuth } from "@/lib/auth";
+import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -90,7 +90,9 @@ export interface RouteItem {
 
 export function SfaPage() {
   const { t, lang } = useI18n();
-  const { profile } = useAuth();
+  const { profile, user } = useAuth();
+  const { isManagerOrAdmin } = resolveVerifiedRole(profile, user);
+  const currentUserId = String(profile?.id || user?.id || "").trim();
   const { getUserName } = useUsers();
   const [tab, setTab] = useState("visits");
   const [loading, setLoading] = useState<boolean>(true);
@@ -322,6 +324,10 @@ export function SfaPage() {
   }
 
   function handleEditTarget(tg: SalesTarget) {
+    if (!isManagerOrAdmin) {
+      toast.error("Access Denied: Only Administrators or Sales Managers can edit sales targets.");
+      return;
+    }
     setEditingTarget(tg);
     setTargetModalOpen(true);
   }
@@ -329,6 +335,10 @@ export function SfaPage() {
   const openEditTarget = handleEditTarget;
 
   async function handleDeleteTarget(target: string | SalesTarget) {
+    if (!isManagerOrAdmin) {
+      toast.error("Access Denied: Only Administrators or Sales Managers can delete sales targets.");
+      return;
+    }
     const targetId = typeof target === "string" ? target : target.id;
     if (!window.confirm(t("confirmDelete") || "Are you sure you want to delete this sales target?")) return;
 
@@ -594,6 +604,15 @@ export function SfaPage() {
   async function handleDeleteVisit(target?: string | Visit | null) {
     const itemToDelete = target || deletingVisit;
     if (!itemToDelete) return;
+    const visitObj =
+      typeof itemToDelete === "string"
+        ? visits.find((v) => String(v.id).trim() === String(itemToDelete).trim())
+        : itemToDelete;
+    const visitOwnerId = String(visitObj?.visited_by || "").trim();
+    if (!isManagerOrAdmin && (!visitOwnerId || visitOwnerId !== currentUserId)) {
+      toast.error("Access Denied: You can only delete your own visit logs.");
+      return;
+    }
     const visitId = typeof itemToDelete === "string" ? itemToDelete : itemToDelete.id;
     if (!visitId) return;
 

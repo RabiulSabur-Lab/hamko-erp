@@ -16,6 +16,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { toast } from "sonner";
+import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import {
   getAreas,
   addArea,
@@ -37,6 +38,8 @@ export function AreaManagementModal({
   onClose,
   onSelectArea,
 }: AreaManagementModalProps) {
+  const { profile, user } = useAuth();
+  const { isManagerOrAdmin } = resolveVerifiedRole(profile, user);
   const [areas, setAreas] = useState<Area[]>(() => getAreas());
   const [search, setSearch] = useState("");
 
@@ -79,6 +82,10 @@ export function AreaManagementModal({
 
   const handleCreateArea = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (!isManagerOrAdmin) {
+      toast.error("Access Denied: Only Administrators or Sales Managers can create areas.");
+      return;
+    }
     const cleanName = newName.trim();
     if (!cleanName) {
       toast.error("Please enter an area name");
@@ -107,6 +114,10 @@ export function AreaManagementModal({
   };
 
   const startEdit = (area: Area) => {
+    if (!isManagerOrAdmin) {
+      toast.error("Access Denied: Only Administrators or Sales Managers can edit areas.");
+      return;
+    }
     setEditingId(area.id);
     setEditName(area.name);
     setEditPrefix((area.code_prefix || deriveCodePrefix(area.name)).slice(0, 3));
@@ -120,6 +131,10 @@ export function AreaManagementModal({
   };
 
   const handleSaveEdit = (id: string) => {
+    if (!isManagerOrAdmin) {
+      toast.error("Access Denied: Only Administrators or Sales Managers can update areas.");
+      return;
+    }
     const cleanName = editName.trim();
     if (!cleanName) {
       toast.error("Area name cannot be empty");
@@ -142,6 +157,10 @@ export function AreaManagementModal({
   };
 
   const handleDelete = (area: Area) => {
+    if (!isManagerOrAdmin) {
+      toast.error("Access Denied: Only Administrators or Sales Managers can delete areas.");
+      return;
+    }
     setRestrictionError(null);
     const count = getAreaCustomerCount(area.name);
     if (count > 0) {
