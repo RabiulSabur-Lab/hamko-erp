@@ -48,7 +48,7 @@ import {
   reconcileProductsWithRemote,
 } from "@/utils/localStore";
 import { normalizePaymentMethod } from "@/utils/cloudSync";
-import { sanitizeFormulaInput, formatTierLabel, calculateDefaultPriceTiers, DEFAULT_TIER_NAMES, filterActiveProducts } from "@/utils/productUtils";
+import { sanitizeFormulaInput, formatTierLabel, calculateDefaultPriceTiers, DEFAULT_TIER_NAMES, filterActiveProducts, canonicalizeCategoryName } from "@/utils/productUtils";
 import {
   sanitizeOrderPayload,
   sanitizeOrderItemPayload,
@@ -435,12 +435,13 @@ export function OrderCreate() {
     const cid =
       (p.category_id && typeof p.category_id === "string" ? p.category_id : "") ||
       (p.category && typeof p.category === "object" && (p.category as any).id ? String((p.category as any).id) : "");
-    const directName =
+    const rawName =
       (p.category && typeof p.category === "object" && p.category.name ? String(p.category.name).trim() : "") ||
       (typeof (p as any)?.category === "string" ? String((p as any).category).trim() : "") ||
       (cid ? categoryNameById.get(cid) || "" : "");
-    if (cid) return { id: cid, name: directName };
-    if (directName) return { id: `name::${directName.toLowerCase()}`, name: directName };
+    const canonicalName = canonicalizeCategoryName(rawName);
+    if (canonicalName) return { id: `cat::${canonicalName.toLowerCase()}`, name: canonicalName };
+    if (cid) return { id: cid, name: rawName };
     return { id: "", name: "" };
   };
 

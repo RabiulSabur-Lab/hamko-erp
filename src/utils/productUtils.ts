@@ -469,5 +469,128 @@ export function needsStockReplenishment(p: any): boolean {
   return status === "low_stock" || status === "out_of_stock";
 }
 
+/**
+ * Canonical category alias map to prevent and fix common misspellings / spacing duplicates
+ * across Excel imports, manual category creation, and filter dropdowns.
+ */
+export const CATEGORY_ALIAS_MAP: Record<string, string> = {
+  blander: "Blender",
+  blender: "Blender",
+  suacepan: "Saucepan",
+  "sauce pan": "Saucepan",
+  saucepan: "Saucepan",
+  "ss 3l suacepan": "SS 3L Saucepan",
+  "ss 3 layer sauce pan": "SS 3L Saucepan",
+  "ss 3 layer saucepan": "SS 3L Saucepan",
+  "ss 3l saucepan": "SS 3L Saucepan",
+  "ss 3 layer wok pan": "SS 3L Wok Pan",
+  "ss 3l wokpan": "SS 3L Wok Pan",
+  "ss 3l wok pan": "SS 3L Wok Pan",
+  frypan: "Fry Pan",
+  "fry pan": "Fry Pan",
+  wokpan: "Wok Pan",
+  "wok pan": "Wok Pan",
+  "deep fry pan": "Deep Frypan",
+  "deep frypan": "Deep Frypan",
+  "alu curry pan": "Alu Currypan",
+  "alu currypan": "Alu Currypan",
+  "alu sauce pan": "Alu Saucepan",
+  "alu saucepan": "Alu Saucepan",
+  "two side handle pot": "TH Pot",
+  "th pot": "TH Pot",
+  "gasstove": "Gas Stove",
+  "gas stove": "Gas Stove",
+  "ricecooker": "Rice Cooker",
+  "rice cooker": "Rice Cooker",
+  "pressurecooker": "Pressure Cooker",
+  "pressure cooker": "Pressure Cooker",
+  "electrick kettle": "Electric Kettle",
+  "electric kettle": "Electric Kettle",
+  "ss milkpan": "SS Milk Pan",
+  "ss milk pan": "SS Milk Pan",
+  "milkpan": "Milk Pan",
+  "milk pan": "Milk Pan",
+  "grillpan": "Grill Pan",
+  "grill pan": "Grill Pan",
+  "pizzapan": "Pizza Pan",
+  "pizza pan": "Pizza Pan",
+  "rutitawa": "Ruti Tawa",
+  "ruti tawa": "Ruti Tawa",
+};
+
+/**
+ * Standardizes a raw category label: trims whitespace, collapses repeated spaces,
+ * and maps known misspellings/variants (e.g., "Blander" -> "Blender", "Suacepan" -> "Saucepan")
+ * to their canonical display name.
+ */
+export function canonicalizeCategoryName(raw?: string | null): string {
+  const cleaned = String(raw ?? "").trim().replace(/\s+/g, " ");
+  if (!cleaned) return "";
+  const lookup = cleaned.toLowerCase();
+  return CATEGORY_ALIAS_MAP[lookup] || cleaned;
+}
+
+/**
+ * Returns the case-insensitive canonical deduplication key for a category name.
+ */
+export function getCategoryNormalizationKey(raw?: string | null): string {
+  return canonicalizeCategoryName(raw).toLowerCase();
+}
+
+export interface DeduplicatedCategoryOption {
+  key: string;
+  name: string;
+  ids: string[];
+  productCount: number;
+}
+
+/**
+ * Derives unique, trimmed, case-insensitive, typo-normalized category options
+ * directly from active products so duplicate variations or orphaned empty categories
+ * never appear in the Products filter dropdown.
+ */
+export function extractUniqueProductCategories(
+  products: Array<Record<string, any>>,
+  categoriesMap?: Map<string, { id: string; name: string }>,
+): DeduplicatedCategoryOption[] {
+  const grouped = new Map<string, DeduplicatedCategoryOption>();
+
+  for (let i = 0; i < (products || []).length; i++) {
+    const p = products[i];
+    if (!p) continue;
+    const catId = p.category_id
+      ? String(p.category_id)
+      : p.category && typeof p.category === "object" && p.category.id
+      ? String(p.category.id)
+      : "";
+    const rawName =
+      (p.category && typeof p.category === "object" && p.category.name) ||
+      (typeof p.category === "string" ? p.category : "") ||
+      (catId && categoriesMap?.get(catId)?.name) ||
+      "";
+
+    const canonicalName = canonicalizeCategoryName(rawName);
+    if (!canonicalName) continue;
+    const key = canonicalName.toLowerCase();
+
+    const existing = grouped.get(key);
+    if (existing) {
+      existing.productCount += 1;
+      if (catId && !existing.ids.includes(catId)) {
+        existing.ids.push(catId);
+      }
+    } else {
+      grouped.set(key, {
+        key,
+        name: canonicalName,
+        ids: catId ? [catId] : [],
+        productCount: 1,
+      });
+    }
+  }
+
+  return Array.from(grouped.values()).sort((a, b) => a.name.localeCompare(b.name));
+}
+
 export { sanitizeFormulaInput, isFormulaInjection };
 

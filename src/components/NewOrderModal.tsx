@@ -10,7 +10,7 @@ import { Plus, X, Loader2, HelpCircle } from "lucide-react";
 import { formatBDT, cn } from "@/lib/utils";
 import { r2, getProducts, getLocalData, getCustomerCurrentBalance, STORAGE_KEYS, getDeletedIds } from "@/utils/localStore";
 import { pullFreshCloudStateToLocalStore } from "@/utils/cloudSync";
-import { sanitizeFormulaInput, formatTierLabel, filterActiveProducts } from "@/utils/productUtils";
+import { sanitizeFormulaInput, formatTierLabel, filterActiveProducts, canonicalizeCategoryName } from "@/utils/productUtils";
 import { useI18n } from "@/lib/i18n";
 import { SearchableSelect, type SearchableOption } from "@/components/SearchableSelect";
 import { Badge } from "@/components/ui/badge";
@@ -193,12 +193,13 @@ export function NewOrderModal({
   const resolveProductCategoryKey = (p?: Product | null): { id: string; name: string } => {
     if (!p) return { id: "", name: "" };
     const cid = getProductCategoryId(p);
-    const directName =
+    const rawName =
       getProductCategoryName(p) ||
       (typeof (p as any)?.category === "string" ? String((p as any).category).trim() : "") ||
       (cid ? categoryNameById.get(cid) || "" : "");
-    if (cid) return { id: cid, name: directName };
-    if (directName) return { id: `name::${directName.toLowerCase()}`, name: directName };
+    const canonicalName = canonicalizeCategoryName(rawName);
+    if (canonicalName) return { id: `cat::${canonicalName.toLowerCase()}`, name: canonicalName };
+    if (cid) return { id: cid, name: rawName };
     return { id: "", name: "" };
   };
 

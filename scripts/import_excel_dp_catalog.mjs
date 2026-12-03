@@ -77,12 +77,55 @@ function loadEnvFiles() {
   return { ...merged, ...process.env };
 }
 
+const CATEGORY_ALIAS_MAP = {
+  blander: "Blender",
+  blender: "Blender",
+  suacepan: "Saucepan",
+  "sauce pan": "Saucepan",
+  saucepan: "Saucepan",
+  "ss 3l suacepan": "SS 3L Saucepan",
+  "ss 3 layer sauce pan": "SS 3L Saucepan",
+  "ss 3 layer saucepan": "SS 3L Saucepan",
+  "ss 3l saucepan": "SS 3L Saucepan",
+  "ss 3 layer wok pan": "SS 3L Wok Pan",
+  "ss 3l wokpan": "SS 3L Wok Pan",
+  "ss 3l wok pan": "SS 3L Wok Pan",
+  frypan: "Fry Pan",
+  "fry pan": "Fry Pan",
+  wokpan: "Wok Pan",
+  "wok pan": "Wok Pan",
+  "deep fry pan": "Deep Frypan",
+  "deep frypan": "Deep Frypan",
+  "alu curry pan": "Alu Currypan",
+  "alu currypan": "Alu Currypan",
+  "alu sauce pan": "Alu Saucepan",
+  "alu saucepan": "Alu Saucepan",
+  "two side handle pot": "TH Pot",
+  "th pot": "TH Pot",
+  gasstove: "Gas Stove",
+  "gas stove": "Gas Stove",
+  ricecooker: "Rice Cooker",
+  "rice cooker": "Rice Cooker",
+  pressurecooker: "Pressure Cooker",
+  "pressure cooker": "Pressure Cooker",
+  "electrick kettle": "Electric Kettle",
+  "electric kettle": "Electric Kettle",
+  "ss milkpan": "SS Milk Pan",
+  "ss milk pan": "SS Milk Pan",
+  milkpan: "Milk Pan",
+  "milk pan": "Milk Pan",
+  grillpan: "Grill Pan",
+  "grill pan": "Grill Pan",
+  pizzapan: "Pizza Pan",
+  "pizza pan": "Pizza Pan",
+  rutitawa: "Ruti Tawa",
+  "ruti tawa": "Ruti Tawa",
+};
+
 function normalizeCategoryName(raw) {
   const trimmed = String(raw ?? "").trim().replace(/\s+/g, " ");
-  // Fix obvious spreadsheet spelling typos while keeping exact catalog category names
-  if (trimmed === "Suacepan") return "Saucepan";
-  if (trimmed === "SS 3L Suacepan") return "SS 3L Saucepan";
-  return trimmed;
+  if (!trimmed) return "";
+  return CATEGORY_ALIAS_MAP[trimmed.toLowerCase()] || trimmed;
 }
 
 function buildDisplayProductName(rawName, rawSize) {

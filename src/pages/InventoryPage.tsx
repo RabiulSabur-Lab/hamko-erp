@@ -14,7 +14,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { EmptyState } from "@/components/ui/empty";
 import { formatBDT, toBnDigit } from "@/lib/utils";
 import { exportToExcel } from "@/lib/export";
-import { Search, Download, Warehouse, Loader2, RefreshCw, AlertTriangle, PackageX, DollarSign, PackageCheck, Plus, ArrowUpDown, Clock } from "lucide-react";
+import { Search, Download, Warehouse, Loader2, RefreshCw, AlertTriangle, PackageX, DollarSign, PackageCheck, Plus, ArrowUpDown, Clock, X } from "lucide-react";
 import { useRouter } from "@/router";
 import { toast } from "sonner";
 import { useAutoSync } from "@/hooks/useAutoSync";
@@ -46,6 +46,106 @@ import { sanitizeStockTxPayload, generateUuid } from "@/lib/payloadSanitizer";
 export type StockType = "Stock In" | "Stock Out" | "Damage";
 const txTypes: readonly StockType[] = ["Stock In", "Stock Out", "Damage"] as const;
 
+interface PendingQtyBreakdown {
+  pendingIn: number;
+  reservedOut: number;
+  totalPending: number;
+}
+
+const UNFULFILLED_ORDER_STATUSES = new Set(["pending", "approved"]);
+// Note: Saved purchase chalans in Hamko ERP immediately add stock and carry payment statuses
+// ("Received", "Paid", "Partial", "Partially Paid"). Only explicit unreceived PO/requisition
+// statuses represent genuinely incoming pending stock.
+const UNRECEIVED_PO_STATUSES = new Set([
+  "pending",
+  "ordered",
+  "in transit",
+  "in_transit",
+  "draft",
+  "approved",
+  "open",
+  "awaiting receipt",
+  "awaiting_receipt",
+  "requisition",
+]);
+
+function computePendingStockMap(
+  orders: any[] | null | undefined,
+  purchaseInvoices: any[] | null | undefined,
+  deletedOrderIds?: Set<string> | null,
+): Map<string, PendingQtyBreakdown> {
+  const pendingByProduct = new Map<string, PendingQtyBreakdown>();
+
+  const addPending = (pidRaw: unknown, field: "pendingIn" | "reservedOut", qtyRaw: unknown) => {
+    const pid = pidRaw ? String(pidRaw) : "";
+    const qty = Math.max(0, Math.round(Number(qtyRaw) || 0));
+    if (!pid || qty <= 0) return;
+    const cur = pendingByProduct.get(pid) || { pendingIn: 0, reservedOut: 0, totalPending: 0 };
+    cur[field] += qty;
+    cur.totalPending = cur.pendingIn + cur.reservedOut;
+    pendingByProduct.set(pid, cur);
+  };
+
+  if (Array.isArray(orders)) {
+    for (const ord of orders) {
+      if (!ord) continue;
+      if (ord.id && deletedOrderIds?.has(String(ord.id))) continue;
+      const st = String(ord.status || "").trim().toLowerCase();
+      if (!UNFULFILLED_ORDER_STATUSES.has(st)) continue;
+      const itemsArr = Array.isArray(ord.order_items)
+        ? ord.order_items
+        : Array.isArray(ord.items)
+        ? ord.items
+        : [];
+      for (const it of itemsArr) {
+        addPending(it?.product_id ?? it?.productId, "reservedOut", it?.quantity ?? it?.qty);
+      }
+    }
+  }
+
+  if (Array.isArray(purchaseInvoices)) {
+    for (const po of purchaseInvoices) {
+      if (!po) continue;
+      const st = String(po.status || "").trim().toLowerCase();
+      if (!UNRECEIVED_PO_STATUSES.has(st)) continue;
+      const itemsArr = Array.isArray(po.items) ? po.items : [];
+      for (const it of itemsArr) {
+        addPending(it?.product_id ?? it?.productId, "pendingIn", it?.quantity ?? it?.qty);
+      }
+    }
+  }
+
+  return pendingByProduct;
+}
+
+function attachPendingQuantities<T extends Record<string, any>>(
+  list: T[],
+  pendingMap: Map<string, PendingQtyBreakdown>,
+): T[] {
+  return list.map((p: any) => {
+    const pb = pendingMap.get(String(p.id));
+    return {
+      ...p,
+      pending_in_qty: pb ? pb.pendingIn : 0,
+      reserved_out_qty: pb ? pb.reservedOut : 0,
+      pending_stock: pb ? pb.totalPending : 0,
+    };
+  });
+}
+
+function parseInventoryStatusParam(raw?: string | null): "all" | "low" | "out" | "pending" {
+  const normalized = String(raw || "").trim().toLowerCase();
+  if (normalized === "low" || normalized === "low_stock") return "low";
+  if (normalized === "out" || normalized === "out_of_stock") return "out";
+  if (normalized === "pending" || normalized === "pending_stock") return "pending";
+  return "all";
+}
+
+function hasPendingStockStatus(p: any): boolean {
+  if (!p) return false;
+  return classifyProductStock(p) === "pending_stock" || Number(p.pending_stock || 0) > 0;
+}
+
 export function InventoryPage() {
   const { t, lang } = useI18n();
   const { profile, user } = useAuth();
@@ -68,11 +168,25 @@ export function InventoryPage() {
 
   const [loading, setLoading] = useState(true);
   const [isOfflineMode, setIsOfflineMode] = useState<boolean>(() => typeof navigator !== "undefined" && !navigator.onLine);
+  const initialPendingMap = useMemo(
+    () =>
+      computePendingStockMap(
+        getLocalData<any[]>(STORAGE_KEYS.ORDERS, []),
+        getLocalData<any[]>(STORAGE_KEYS.PURCHASE_INVOICES, []),
+        getDeletedIds(STORAGE_KEYS.DELETED_ORDERS),
+      ),
+    [],
+  );
   const [products, setProducts] = useState<Product[]>(() =>
-    filterActiveProducts(getProducts(), getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS)),
+    attachPendingQuantities(
+      filterActiveProducts(getProducts(), getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS)),
+      initialPendingMap,
+    ),
   );
   const [search, setSearch] = useState(() => query.search || "");
-  const [statusFilter, setStatusFilter] = useState<"all" | "low" | "out" | "pending">("all");
+  const [statusFilter, setStatusFilter] = useState<"all" | "low" | "out" | "pending">(() =>
+    parseInventoryStatusParam(query.status || query.filter),
+  );
   const [dialogOpen, setDialogOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [form, setForm] = useState<{
@@ -89,7 +203,15 @@ export function InventoryPage() {
     }
   }, [query.search]);
 
+  useEffect(() => {
+    const incomingStatus = query.status || query.filter;
+    if (incomingStatus) {
+      setStatusFilter(parseInventoryStatusParam(incomingStatus));
+    }
+  }, [query.status, query.filter]);
+
   const mountedRef = useRef(true);
+  const pendingQtyMapRef = useRef<Map<string, PendingQtyBreakdown>>(initialPendingMap);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -106,9 +228,10 @@ export function InventoryPage() {
     const handleOffline = () => setIsOfflineMode(true);
     const handleLocalStorageSync = () => {
       if (!mountedRef.current) return;
-      const syncedLocal = filterActiveProducts(
-        getProducts(),
-        getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS),
+      const pendingMap = pendingQtyMapRef.current;
+      const syncedLocal = attachPendingQuantities(
+        filterActiveProducts(getProducts(), getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS)),
+        pendingMap,
       ).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
       if (syncedLocal.length > 0) {
         setProducts(syncedLocal);
@@ -132,6 +255,8 @@ export function InventoryPage() {
       .on("postgres_changes", { event: "*", schema: "public", table: "inventory" }, scheduleRealtimeLoad)
       .on("postgres_changes", { event: "*", schema: "public", table: "stock_transactions" }, scheduleRealtimeLoad)
       .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, scheduleRealtimeLoad)
+      .on("postgres_changes", { event: "*", schema: "public", table: "order_items" }, scheduleRealtimeLoad)
+      .on("postgres_changes", { event: "*", schema: "public", table: "purchase_invoices" }, scheduleRealtimeLoad)
       .subscribe();
 
     return () => {
@@ -164,11 +289,22 @@ export function InventoryPage() {
       const timeoutPromise = new Promise<never>((_, reject) =>
         setTimeout(() => reject(new Error("Inventory fetch timeout")), 12000)
       );
-      const [pRes, cRes, invRes] = await Promise.race([
+      const [pRes, cRes, invRes, pendingOrdersRes, pendingPoRes] = await Promise.race([
         Promise.all([
           supabase.from("products").select("*, category:categories(*)").order("name", { ascending: true }).limit(2000),
           supabase.from("categories").select("*").order("name").limit(500),
           supabase.from("inventory").select(SUPABASE_TABLE_SELECTS.inventory).limit(2000),
+          supabase
+            .from("orders")
+            .select("id, status, order_items(product_id, quantity)")
+            .in("status", ["Pending", "Approved"])
+            .limit(1000)
+            .then((r) => r, () => ({ data: null, error: { message: "orders_unavailable" } })),
+          supabase
+            .from("purchase_invoices")
+            .select("id, status, items")
+            .limit(1000)
+            .then((r) => r, () => ({ data: null, error: { message: "po_unavailable" } })),
         ]),
         timeoutPromise,
       ]);
@@ -190,6 +326,26 @@ export function InventoryPage() {
         }
       }
 
+      // Compute live pending_stock per product from:
+      // 1) Unfulfilled customer orders (Pending / Approved -> reserved_out_qty)
+      // 2) Explicitly unreceived supplier purchase orders/requisitions -> pending_in_qty
+      // Gracefully falls back to cached local records when a remote table is unavailable or offline.
+      const effectiveOrders =
+        !pendingOrdersRes?.error && Array.isArray(pendingOrdersRes?.data)
+          ? pendingOrdersRes.data
+          : getLocalData<any[]>(STORAGE_KEYS.ORDERS, []);
+      const effectivePurchaseInvoices =
+        !pendingPoRes?.error && Array.isArray(pendingPoRes?.data)
+          ? pendingPoRes.data
+          : getLocalData<any[]>(STORAGE_KEYS.PURCHASE_INVOICES, []);
+
+      const pendingByProduct = computePendingStockMap(
+        effectiveOrders,
+        effectivePurchaseInvoices,
+        getDeletedIds(STORAGE_KEYS.DELETED_ORDERS),
+      );
+      pendingQtyMapRef.current = pendingByProduct;
+
       let rawProductList: any[] | null = !pRes.error && Array.isArray(pRes.data) && pRes.data.length > 0 ? pRes.data : null;
       if (!rawProductList) {
         console.warn("Inventory products joined select notice, attempting flat query fallback:", pRes?.error?.message);
@@ -208,6 +364,7 @@ export function InventoryPage() {
           const remoteStock = directStock > 0 ? directStock : (invByProduct.get(String(p.id)) ?? directStock);
           const resolvedCost = getProductPurchasePrice(p);
           const effectiveReorder = getEffectiveReorderLevel(p);
+          const pendingInfo = pendingByProduct.get(String(p.id)) || { pendingIn: 0, reservedOut: 0, totalPending: 0 };
 
           return {
             ...p,
@@ -218,6 +375,9 @@ export function InventoryPage() {
             stock_quantity: remoteStock,
             stock: remoteStock,
             reorder_level: effectiveReorder,
+            pending_in_qty: pendingInfo.pendingIn,
+            reserved_out_qty: pendingInfo.reservedOut,
+            pending_stock: pendingInfo.totalPending,
             category: (p.category_id && catMap.has(p.category_id)) ? catMap.get(p.category_id) : (p.category || null),
           };
         });
@@ -238,9 +398,9 @@ export function InventoryPage() {
   }
 
   const filteredProducts = useMemo(() => {
+    const s = search.trim().toLowerCase();
     return [...products]
       .filter((p: any) => {
-        const s = search.toLowerCase();
         const categoryStr =
           typeof p.category === 'object'
             ? (p.category?.name || '—')
@@ -254,7 +414,7 @@ export function InventoryPage() {
         const stockStatus = classifyProductStock(p);
         if (statusFilter === "low") return stockStatus === "low_stock";
         if (statusFilter === "out") return stockStatus === "out_of_stock";
-        if (statusFilter === "pending") return stockStatus === "pending_stock";
+        if (statusFilter === "pending") return hasPendingStockStatus(p);
         return true;
       })
       .sort((a, b) => (a.name || "").localeCompare(b.name || ""));
@@ -274,9 +434,24 @@ export function InventoryPage() {
 
   const pendingOpeningStock = useMemo(() => {
     return products
-      .filter((p) => classifyProductStock(p) === "pending_stock")
+      .filter((p) => hasPendingStockStatus(p))
       .sort((a, b) => (a.name || "").localeCompare(b.name || ""));
   }, [products]);
+
+  const pendingBreakdownCounts = useMemo(() => {
+    let awaitingOpening = 0;
+    let activeOrderOrPo = 0;
+    for (const p of pendingOpeningStock) {
+      if (classifyProductStock(p) === "pending_stock") awaitingOpening++;
+      if (Number((p as any).pending_stock || 0) > 0) activeOrderOrPo++;
+    }
+    return { awaitingOpening, activeOrderOrPo };
+  }, [pendingOpeningStock]);
+
+  function clearFilters() {
+    setStatusFilter("all");
+    setSearch("");
+  }
 
   const stockedMissingCostCount = useMemo(() => {
     return products.filter((p) => getEffectiveStockQuantity(p) > 0 && getProductPurchasePrice(p) <= 0).length;
@@ -310,9 +485,12 @@ export function InventoryPage() {
     try {
       const delta = txType === "Stock In" ? qty : -qty;
       adjustProductStock(form.product_id, delta, "Main Warehouse", { skipRemoteProductUpdate: true });
-      const sorted = filterActiveProducts(
-        getProducts(),
-        getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS),
+      const sorted = attachPendingQuantities(
+        filterActiveProducts(
+          getProducts(),
+          getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS),
+        ),
+        pendingQtyMapRef.current,
       ).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
       setProducts(sorted);
 
@@ -415,6 +593,7 @@ export function InventoryPage() {
         "Product Name": p.name,
         Category: categoryStr,
         "Stock Quantity": p.stock_quantity,
+        "Pending Stock": Number(p.pending_stock || 0),
         "Reorder Level": p.reorder_level,
       };
 
@@ -529,39 +708,47 @@ export function InventoryPage() {
             placeholder={t("searchProductPlaceholder")}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            className="pl-9 h-9 text-sm pr-20"
+            className="pl-9 pr-9 h-9 text-sm"
           />
-          {statusFilter !== "all" && (
-            <Badge
-              variant="outline"
-              className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer text-[10px] py-0.5 px-1.5 gap-1 border-dashed hover:bg-muted"
-              onClick={() => setStatusFilter("all")}
+          {search && (
+            <button
+              type="button"
+              onClick={() => setSearch("")}
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-full p-0.5 text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+              title="Clear search"
+              aria-label="Clear search"
             >
-              {statusFilter === "low"
-                ? t("lowStock")
-                : statusFilter === "out"
-                ? t("outOfStock")
-                : (lang === "bn" ? "ওপেনিং স্টক বাকি" : "Pending Stock")} ×
-            </Badge>
+              <X className="h-3.5 w-3.5" />
+            </button>
           )}
         </div>
 
-        {/* Action Button on the right: Pending Stock Pill, Stock In, Live Sync & Export */}
+        {/* Action Buttons on the right: Pending Stock Pill, Stock In, Live Sync & Export */}
         <div className="flex flex-wrap items-center gap-2">
-          {pendingOpeningStock.length > 0 && (
-            <Badge
-              variant={statusFilter === "pending" ? "default" : "outline"}
-              className="cursor-pointer gap-1.5 h-9 px-2.5 text-xs font-medium border-slate-300 dark:border-slate-700"
-              onClick={() => setStatusFilter(statusFilter === "pending" ? "all" : "pending")}
-              title="Newly imported catalog products awaiting opening stock & pricing"
+          {(pendingOpeningStock.length > 0 || statusFilter === "pending") && (
+            <button
+              type="button"
+              aria-pressed={statusFilter === "pending"}
+              onClick={() => setStatusFilter((prev) => (prev === "pending" ? "all" : "pending"))}
+              title={
+                statusFilter === "pending"
+                  ? "Click to clear Pending Stock filter"
+                  : "Filter products awaiting opening stock or with pending order/PO stock"
+              }
+              className={`inline-flex items-center gap-1.5 h-9 px-3 rounded-full text-xs font-semibold border transition-all cursor-pointer active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                statusFilter === "pending"
+                  ? "bg-blue-600 text-white border-blue-600 ring-2 ring-blue-500/35 shadow-sm hover:bg-blue-700 dark:bg-sky-500 dark:text-slate-950 dark:border-sky-400 dark:ring-sky-400/35 dark:hover:bg-sky-400"
+                  : "bg-blue-50/70 text-blue-700 border-blue-300 hover:bg-blue-100/80 hover:border-blue-400 dark:bg-sky-950/40 dark:text-sky-300 dark:border-sky-700/80 dark:hover:bg-sky-900/50 dark:hover:border-sky-500"
+              }`}
             >
-              <Clock className="h-3.5 w-3.5" />
+              <Clock className="h-3.5 w-3.5 shrink-0" />
               <span>
                 {lang === "bn"
-                  ? `ওপেনিং স্টক বাকি: ${toBnDigit(pendingOpeningStock.length)}`
+                  ? `পেন্ডিং স্টক: ${toBnDigit(pendingOpeningStock.length)}`
                   : `Pending Stock: ${pendingOpeningStock.length}`}
               </span>
-            </Badge>
+              {statusFilter === "pending" && <X className="h-3.5 w-3.5 ml-0.5 shrink-0" />}
+            </button>
           )}
           {isOfflineMode && (
             <Badge variant="outline" className="gap-1 border-amber-500/40 bg-amber-50 text-amber-700 dark:bg-amber-950/30 dark:text-amber-400">
@@ -601,6 +788,70 @@ export function InventoryPage() {
         </div>
       </div>
 
+      {/* Active Filter Status Strip with One-Click Reset */}
+      {(statusFilter !== "all" || search.trim() !== "") && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-200/80 bg-blue-50/60 px-3 py-2 text-xs dark:border-sky-800/60 dark:bg-sky-950/25">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-medium text-foreground">
+              {lang === "bn"
+                ? `${toBnDigit(products.length)}টি পণ্যের মধ্যে ${toBnDigit(filteredProducts.length)}টি দেখানো হচ্ছে`
+                : `Showing ${filteredProducts.length} of ${products.length} products`}
+            </span>
+            {statusFilter !== "all" && (
+              <Badge
+                variant="default"
+                className={`gap-1 text-[11px] font-medium ${
+                  statusFilter === "pending"
+                    ? "bg-blue-600 text-white dark:bg-sky-500 dark:text-slate-950"
+                    : statusFilter === "low"
+                    ? "bg-amber-600 text-white"
+                    : "bg-rose-600 text-white"
+                }`}
+              >
+                <span>
+                  {statusFilter === "low"
+                    ? t("lowStockAlert")
+                    : statusFilter === "out"
+                    ? t("outOfStock")
+                    : lang === "bn"
+                    ? "পেন্ডিং স্টক"
+                    : "Pending Stock"}
+                </span>
+              </Badge>
+            )}
+            {statusFilter === "pending" &&
+              (pendingBreakdownCounts.awaitingOpening > 0 || pendingBreakdownCounts.activeOrderOrPo > 0) && (
+                <span className="text-[11px] text-muted-foreground">
+                  {[
+                    pendingBreakdownCounts.awaitingOpening > 0
+                      ? lang === "bn"
+                        ? `${toBnDigit(pendingBreakdownCounts.awaitingOpening)}টি ওপেনিং স্টক বাকি`
+                        : `${pendingBreakdownCounts.awaitingOpening} awaiting opening stock`
+                      : null,
+                    pendingBreakdownCounts.activeOrderOrPo > 0
+                      ? lang === "bn"
+                        ? `${toBnDigit(pendingBreakdownCounts.activeOrderOrPo)}টিতে অর্ডার/PO পেন্ডিং`
+                        : `${pendingBreakdownCounts.activeOrderOrPo} with pending order/PO qty`
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </span>
+              )}
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={clearFilters}
+            className="h-7 px-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 hover:text-blue-900 dark:text-sky-300 dark:hover:bg-sky-900/50 gap-1"
+          >
+            <X className="h-3.5 w-3.5" />
+            <span>{lang === "bn" ? "ফিল্টার মুছুন" : "Clear Filters"}</span>
+          </Button>
+        </div>
+      )}
+
       {/* Main Single Inventory Table (Product Name, Category, Stock Quantity, Unit Price, Total Value, Stock Status) */}
       <Card className="overflow-hidden">
         <CardContent className="p-0">
@@ -609,7 +860,25 @@ export function InventoryPage() {
               <Loader2 className="h-6 w-6 animate-spin text-primary" />
             </div>
           ) : filteredProducts.length === 0 ? (
-            <EmptyState icon={<Warehouse className="h-10 w-10" />} title={t("noData")} />
+            <EmptyState
+              icon={<Warehouse className="h-10 w-10" />}
+              title={t("noData")}
+              description={
+                statusFilter !== "all" || search.trim() !== ""
+                  ? lang === "bn"
+                    ? "বর্তমান ফিল্টারের সাথে কোনো পণ্য মেলেনি।"
+                    : "No products match your current filter or search criteria."
+                  : undefined
+              }
+              action={
+                statusFilter !== "all" || search.trim() !== "" ? (
+                  <Button type="button" variant="outline" size="sm" onClick={clearFilters} className="gap-1.5">
+                    <X className="h-3.5 w-3.5" />
+                    <span>{lang === "bn" ? "ফিল্টার মুছুন" : "Clear Filters"}</span>
+                  </Button>
+                ) : undefined
+              }
+            />
           ) : (
             <div>
               {/* Mobile Inventory Cards (screens < 768px) */}
@@ -619,6 +888,7 @@ export function InventoryPage() {
                   const pending = stockStatus === "pending_stock";
                   const low = stockStatus === "low_stock";
                   const out = stockStatus === "out_of_stock";
+                  const pendingQty = Number((p as any).pending_stock || 0);
                   const qty = getEffectiveStockQuantity(p);
                   const unitPrice = getProductPurchasePrice(p);
                   const totalVal = r2(qty * unitPrice);
@@ -647,9 +917,9 @@ export function InventoryPage() {
                         </div>
 
                         {/* Status Badge */}
-                        <div>
+                        <div className="flex flex-col items-end gap-1 shrink-0">
                           {pending ? (
-                            <Badge variant="outline" className="text-[10px] text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700">
+                            <Badge variant="outline" className="text-[10px] bg-blue-50/80 text-blue-700 border-blue-300 dark:bg-sky-950/40 dark:text-sky-300 dark:border-sky-700/80">
                               {lang === "bn" ? "স্টক বাকি" : "Pending Stock"}
                             </Badge>
                           ) : out ? (
@@ -658,6 +928,11 @@ export function InventoryPage() {
                             <Badge variant="warning" className="text-[10px]">{t("lowStockAlert")}</Badge>
                           ) : (
                             <Badge variant="success" className="text-[10px]">{t("inStock")}</Badge>
+                          )}
+                          {pendingQty > 0 && (
+                            <Badge variant="outline" className="text-[10px] bg-blue-50/80 text-blue-700 border-blue-300 dark:bg-sky-950/40 dark:text-sky-300 dark:border-sky-700/80">
+                              {lang === "bn" ? `${toBnDigit(pendingQty)} পেন্ডিং` : `${pendingQty} Pending`}
+                            </Badge>
                           )}
                         </div>
                       </div>
@@ -669,6 +944,20 @@ export function InventoryPage() {
                           <span className={`text-base font-bold font-mono ${pending ? "text-muted-foreground" : out ? "text-destructive" : low ? "text-amber-600" : "text-foreground"}`}>
                             {lang === "bn" ? toBnDigit(qty) : qty} <span className="text-xs font-normal text-muted-foreground">{p.unit || "pcs"}</span>
                           </span>
+                          {(Number((p as any).pending_in_qty || 0) > 0 || Number((p as any).reserved_out_qty || 0) > 0) && (
+                            <div className="flex flex-wrap gap-1.5 mt-0.5 text-[10px] font-medium">
+                              {Number((p as any).pending_in_qty || 0) > 0 && (
+                                <span className="text-blue-600 dark:text-sky-400">
+                                  +{lang === "bn" ? toBnDigit((p as any).pending_in_qty) : (p as any).pending_in_qty} Incoming
+                                </span>
+                              )}
+                              {Number((p as any).reserved_out_qty || 0) > 0 && (
+                                <span className="text-amber-600 dark:text-amber-400">
+                                  {lang === "bn" ? toBnDigit((p as any).reserved_out_qty) : (p as any).reserved_out_qty} Reserved
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
 
                         {isSuperAdmin && (
@@ -721,6 +1010,7 @@ export function InventoryPage() {
                       const pending = stockStatus === "pending_stock";
                       const low = stockStatus === "low_stock";
                       const out = stockStatus === "out_of_stock";
+                      const pendingQty = Number((p as any).pending_stock || 0);
                       const qty = getEffectiveStockQuantity(p);
                       const unitPrice = getProductPurchasePrice(p);
                       const totalVal = r2(qty * unitPrice);
@@ -751,9 +1041,21 @@ export function InventoryPage() {
 
                           {/* Stock Quantity */}
                           <TableCell className="text-right font-semibold">
-                            <span className={pending ? "text-muted-foreground" : out ? "text-destructive" : low ? "text-amber-600" : "text-foreground"}>
-                              {lang === "bn" ? toBnDigit(qty) : qty}
-                            </span>
+                            <div className="flex flex-col items-end">
+                              <span className={pending ? "text-muted-foreground" : out ? "text-destructive" : low ? "text-amber-600" : "text-foreground"}>
+                                {lang === "bn" ? toBnDigit(qty) : qty}
+                              </span>
+                              {Number((p as any).pending_in_qty || 0) > 0 && (
+                                <span className="text-[10px] font-medium text-blue-600 dark:text-sky-400">
+                                  +{lang === "bn" ? toBnDigit((p as any).pending_in_qty) : (p as any).pending_in_qty} Incoming
+                                </span>
+                              )}
+                              {Number((p as any).reserved_out_qty || 0) > 0 && (
+                                <span className="text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                                  {lang === "bn" ? toBnDigit((p as any).reserved_out_qty) : (p as any).reserved_out_qty} Reserved
+                                </span>
+                              )}
+                            </div>
                           </TableCell>
 
                           {/* Financial Columns: Only visible for Super Admin */}
@@ -777,17 +1079,24 @@ export function InventoryPage() {
 
                           {/* Stock Status */}
                           <TableCell>
-                            {pending ? (
-                              <Badge variant="outline" className="text-[10px] text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700">
-                                {lang === "bn" ? "ওপেনিং স্টক বাকি" : "Pending Stock"}
-                              </Badge>
-                            ) : out ? (
-                              <Badge variant="destructive" className="text-[10px]">{t("outOfStock")}</Badge>
-                            ) : low ? (
-                              <Badge variant="warning" className="text-[10px]">{t("lowStockAlert")}</Badge>
-                            ) : (
-                              <Badge variant="success" className="text-[10px]">{t("inStock")}</Badge>
-                            )}
+                            <div className="flex flex-wrap items-center gap-1">
+                              {pending ? (
+                                <Badge variant="outline" className="text-[10px] bg-blue-50/80 text-blue-700 border-blue-300 dark:bg-sky-950/40 dark:text-sky-300 dark:border-sky-700/80">
+                                  {lang === "bn" ? "ওপেনিং স্টক বাকি" : "Pending Stock"}
+                                </Badge>
+                              ) : out ? (
+                                <Badge variant="destructive" className="text-[10px]">{t("outOfStock")}</Badge>
+                              ) : low ? (
+                                <Badge variant="warning" className="text-[10px]">{t("lowStockAlert")}</Badge>
+                              ) : (
+                                <Badge variant="success" className="text-[10px]">{t("inStock")}</Badge>
+                              )}
+                              {pendingQty > 0 && (
+                                <Badge variant="outline" className="text-[10px] bg-blue-50/80 text-blue-700 border-blue-300 dark:bg-sky-950/40 dark:text-sky-300 dark:border-sky-700/80">
+                                  {lang === "bn" ? `${toBnDigit(pendingQty)} পেন্ডিং` : `${pendingQty} Pending`}
+                                </Badge>
+                              )}
+                            </div>
                           </TableCell>
 
                           {isSuperAdmin && (

@@ -43,6 +43,9 @@ import {
   filterActiveProducts,
   getEffectiveStockQuantity,
   getEffectiveReorderLevel,
+  canonicalizeCategoryName,
+  getCategoryNormalizationKey,
+  extractUniqueProductCategories,
 } from "@/utils/productUtils";
 import { sanitizeProductPayload, executeWithSchemaResilience } from "@/lib/payloadSanitizer";
 import { triggerGlobalLiveSync, clearCloudPullThrottle } from "@/utils/cloudSync";
@@ -333,16 +336,57 @@ export function ProductsPage() {
     }
   }
 
+  // Lookup map of all DB categories by ID
+  const categoriesByIdMap = useMemo(() => {
+    const map = new Map<string, { id: string; name: string }>();
+    (categories || []).forEach((c) => {
+      if (c?.id && c?.name) map.set(String(c.id), { id: String(c.id), name: String(c.name) });
+    });
+    return map;
+  }, [categories]);
+
+  // Dynamically derive unique, trimmed, case-insensitive, typo-normalized categories directly from active products
+  const filterCategoryOptions = useMemo(() => {
+    return extractUniqueProductCategories(products as any[], categoriesByIdMap);
+  }, [products, categoriesByIdMap]);
+
+  // Deduplicated categories for the Category Manager modal (canonicalized & case-insensitive unique)
+  const deduplicatedManagedCategories = useMemo(() => {
+    const seen = new Map<string, Category>();
+    (categories || []).forEach((c) => {
+      if (!c?.id || !c?.name) return;
+      const canonical = canonicalizeCategoryName(c.name);
+      const key = canonical.toLowerCase();
+      if (!seen.has(key)) {
+        seen.set(key, { ...c, name: canonical });
+      }
+    });
+    return Array.from(seen.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }, [categories]);
+
   const filtered = useMemo(() => {
+    const s = search.trim().toLowerCase();
     return [...products]
       .filter((p: Product) => {
-        const s = search.toLowerCase();
-        const matchSearch = !s || (p.name || "").toLowerCase().includes(s) || (p.sku_code || p.sku || "").toLowerCase().includes(s) || (p.brand ?? "").toLowerCase().includes(s);
-        const matchCat = !catFilter || p.category_id === catFilter;
-        return matchSearch && matchCat;
+        const matchSearch =
+          !s ||
+          (p.name || "").toLowerCase().includes(s) ||
+          (p.sku_code || p.sku || "").toLowerCase().includes(s) ||
+          (p.brand ?? "").toLowerCase().includes(s);
+        if (!matchSearch) return false;
+        if (!catFilter) return true;
+
+        // Support matching by canonical normalized category key (or legacy category UUID)
+        if (p.category_id === catFilter) return true;
+        const catId = p.category_id ? String(p.category_id) : "";
+        const rawCatName =
+          (p.category && typeof p.category === "object" ? p.category.name : typeof p.category === "string" ? p.category : "") ||
+          (catId ? categoriesByIdMap.get(catId)?.name : "") ||
+          "";
+        return getCategoryNormalizationKey(rawCatName) === catFilter;
       })
       .sort((a: Product, b: Product) => (a.name || "").localeCompare(b.name || ""));
-  }, [products, search, catFilter]);
+  }, [products, search, catFilter, categoriesByIdMap]);
 
   function handleEditProduct(product: Product) {
     if (!canManageProducts) {
@@ -770,11 +814,25 @@ export function ProductsPage() {
   const remove = deleteProduct;
 
   async function handleCreateCategory() {
-    if (!newCatName.trim()) {
+    const catName = canonicalizeCategoryName(newCatName);
+    if (!catName) {
       toast.error("Category name required");
       return;
     }
-    const catName = newCatName.trim();
+
+    // Data integrity validation: prevent case-insensitive or misspelled duplicates (e.g., "Blander" vs "Blender")
+    const targetKey = getCategoryNormalizationKey(catName);
+    const existingMatch = categories.find(
+      (c: Category) => getCategoryNormalizationKey(c.name) === targetKey,
+    );
+    if (existingMatch) {
+      setForm((prev: any) => ({ ...prev, category_id: existingMatch.id }));
+      toast.info(`Category "${existingMatch.name}" already exists — selected existing category.`);
+      setNewCatName("");
+      setCatModalOpen(false);
+      return;
+    }
+
     setSavingCat(true);
     try {
       const tempId = crypto.randomUUID ? crypto.randomUUID() : `cat-${Date.now()}`;
@@ -814,8 +872,23 @@ export function ProductsPage() {
   }
 
   async function handleUpdateCategory() {
-    if (!editingCat || !newCatName.trim()) return;
-    const catName = newCatName.trim();
+    if (!editingCat) return;
+    const catName = canonicalizeCategoryName(newCatName);
+    if (!catName) {
+      toast.error("Category name required");
+      return;
+    }
+
+    // Prevent renaming into an existing category (case-insensitive / alias collision)
+    const targetKey = getCategoryNormalizationKey(catName);
+    const conflict = categories.find(
+      (c: Category) => c.id !== editingCat.id && getCategoryNormalizationKey(c.name) === targetKey,
+    );
+    if (conflict) {
+      toast.error(`Category "${conflict.name}" already exists. Cannot create duplicate category.`);
+      return;
+    }
+
     setSavingCat(true);
     try {
       // 1. Update in database
@@ -934,9 +1007,13 @@ export function ProductsPage() {
               </button>
             )}
           </div>
-          <Select value={catFilter} onChange={(e) => setCatFilter(e.target.value)} className="sm:w-48">
+          <Select value={catFilter} onChange={(e) => setCatFilter(e.target.value)} className="sm:w-52">
             <option value="">{t("allCategories")}</option>
-            {categories.map((c: Category) => <option key={c.id} value={c.id}>{c.name}</option>)}
+            {filterCategoryOptions.map((c) => (
+              <option key={c.key} value={c.key}>
+                {c.name} ({c.productCount})
+              </option>
+            ))}
           </Select>
         </div>
         <div className="flex gap-2">
@@ -963,7 +1040,7 @@ export function ProductsPage() {
           <CardContent className="p-4 flex items-center justify-between gap-3">
             <div>
               <p className="text-xs font-medium text-muted-foreground">{t("allCategories")}</p>
-              <p className="text-2xl font-bold tabular-nums tracking-tight mt-1 text-foreground">{lang === "bn" ? toBnDigit(categories.length) : categories.length}</p>
+              <p className="text-2xl font-bold tabular-nums tracking-tight mt-1 text-foreground">{lang === "bn" ? toBnDigit(filterCategoryOptions.length) : filterCategoryOptions.length}</p>
             </div>
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-500/12 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-400 ring-1 ring-inset ring-indigo-500/20">
               <Layers className="h-5 w-5" />
@@ -1170,7 +1247,7 @@ export function ProductsPage() {
           product={selectedProduct || editing}
           form={form}
           setForm={setForm}
-          categories={categories}
+          categories={deduplicatedManagedCategories}
           onSave={handleSaveProduct}
           saving={saving}
           onManageCategories={() => {
