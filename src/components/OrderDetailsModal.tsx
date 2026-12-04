@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { type Order, supabase } from "@/lib/supabase";
-import { getOrders, getProducts, getOrderLedgerBalanceSnapshot } from "@/utils/localStore";
+import { getOrders, getProducts, getOrderLedgerBalanceSnapshot, deduplicateOrderItems } from "@/utils/localStore";
 import { formatDate, formatBDT } from "@/lib/utils";
 import { resolveOrderProduct, formatTierLabel } from "@/utils/productUtils";
 import { Dialog } from "@/components/ui/dialog";
@@ -32,18 +32,7 @@ function statusVariant(s?: string) {
 }
 
 function deduplicateItems(items: any[]): any[] {
-  if (!items || !Array.isArray(items)) return [];
-  const seen = new Set<string>();
-  return items.filter((it) => {
-    const key = it.product_id
-      ? `${it.product_id}-${it.unit_price}-${formatTierLabel(it.price_tier) || "Custom"}`
-      : it.id
-      ? String(it.id)
-      : `${it.quantity}-${it.unit_price}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  return deduplicateOrderItems(items);
 }
 
 export function OrderDetailsModal({ open, onClose, order: initialOrder }: OrderDetailsModalProps) {

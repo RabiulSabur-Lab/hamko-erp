@@ -1,5 +1,6 @@
 import { useEffect, useState, useMemo, useRef } from "react";
 import { supabase, SUPABASE_TABLE_SELECTS, type Customer, type Territory, type Order, type Collection } from "@/lib/supabase";
+import { fetchAllPaginated } from "@/lib/supabaseQuery";
 import { useI18n } from "@/lib/i18n";
 import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import { Card, CardContent } from "@/components/ui/card";
@@ -137,14 +138,27 @@ export function CustomersPage() {
     }
     try {
       const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("Customers fetch timeout")), 4500)
+        setTimeout(() => reject(new Error("Customers fetch timeout")), 15000)
       );
+      // CALC-14: Paginated fetches beyond PostgREST's 1,000-row cap so lifetime customer dues never truncate
       const [cRes, tRes, oRes, colRes] = await Promise.race([
         Promise.all([
-          supabase.from("customers").select("*, territory:territories(*)").order("name", { ascending: true }),
+          fetchAllPaginated<any>(
+            (from, to) =>
+              supabase.from("customers").select("*, territory:territories(*)").order("name", { ascending: true }).range(from, to),
+            { label: "Customers list" },
+          ),
           supabase.from("territories").select("*").order("name"),
-          supabase.from("orders").select(SUPABASE_TABLE_SELECTS.ordersWithItemsAndCustomer).order("order_date", { ascending: false }).limit(1000),
-          supabase.from("collections").select(SUPABASE_TABLE_SELECTS.collections).order("collection_date", { ascending: false }).limit(2000),
+          fetchAllPaginated<any>(
+            (from, to) =>
+              supabase.from("orders").select(SUPABASE_TABLE_SELECTS.ordersWithItemsAndCustomer).order("order_date", { ascending: false }).range(from, to),
+            { label: "Customers orders" },
+          ),
+          fetchAllPaginated<any>(
+            (from, to) =>
+              supabase.from("collections").select(SUPABASE_TABLE_SELECTS.collections).order("collection_date", { ascending: false }).range(from, to),
+            { label: "Customers collections" },
+          ),
         ]),
         timeoutPromise,
       ]);

@@ -1,5 +1,6 @@
 import { useEffect, useState, useMemo } from "react";
 import { supabase, type Visit, type Customer, type SalesTarget, type UserProfile, type Order } from "@/lib/supabase";
+import { fetchAllPaginated } from "@/lib/supabaseQuery";
 import { useI18n } from "@/lib/i18n";
 import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -13,7 +14,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { EmptyState } from "@/components/ui/empty";
-import { formatBDT, formatDateTime, timeAgo, toBnDigit, isBengaliMode, cn } from "@/lib/utils";
+import { formatBDT, formatDateTime, timeAgo, toBnDigit, isBengaliMode, cn, getDhakaDateKey, getDhakaTodayDateKey } from "@/lib/utils";
 import {
   Plus,
   MapPin,
@@ -203,16 +204,38 @@ export function SfaPage() {
     if (isManual) setLoading(true);
     try {
       const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("SFA fetch timeout")), 4500)
+        setTimeout(() => reject(new Error("SFA fetch timeout")), 15000)
       );
+      // CALC-14: Paginated fetches beyond PostgREST's 1,000-row cap
       const [vRes, cRes, tRes, uRes, oRes, routeRes] = await Promise.race([
         Promise.all([
-          supabase.from("visits").select("*, customer:customers(name, address)").order("visit_date", { ascending: false }).limit(1000),
-          supabase.from("customers").select("*").order("name"),
-          supabase.from("sales_targets").select("*").order("period_start", { ascending: false }).limit(1000),
+          fetchAllPaginated<any>(
+            (from, to) =>
+              supabase.from("visits").select("*, customer:customers(name, address)").order("visit_date", { ascending: false }).range(from, to),
+            { label: "SFA visits" },
+          ),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("customers").select("*").order("name").range(from, to),
+            { label: "SFA customers" },
+          ),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("sales_targets").select("*").order("period_start", { ascending: false }).range(from, to),
+            { label: "SFA targets" },
+          ),
           supabase.from("users").select("*").order("full_name"),
-          supabase.from("orders").select("*, customer:customers(name, current_due), sales_rep:users(full_name), order_items(*, product:products(name, sku_code, unit_price))").order("order_date", { ascending: false }),
-          supabase.from("route_plan").select("*").limit(1000),
+          fetchAllPaginated<any>(
+            (from, to) =>
+              supabase
+                .from("orders")
+                .select("*, customer:customers(name, current_due), sales_rep:users(full_name), order_items(*, product:products(name, sku_code, unit_price))")
+                .order("order_date", { ascending: false })
+                .range(from, to),
+            { label: "SFA orders" },
+          ),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("route_plan").select("*").range(from, to),
+            { label: "SFA route_plan" },
+          ),
         ]),
         timeoutPromise,
       ]);
@@ -288,23 +311,23 @@ export function SfaPage() {
       (o: any) => !deletedOrderIds.has(o.id)
     );
 
-    const startDate = tg.period_start ? tg.period_start.slice(0, 10) : "";
-    const endDate = tg.period_end ? tg.period_end.slice(0, 10) : "";
+    const startDate = tg.period_start ? getDhakaDateKey(tg.period_start) : "";
+    const endDate = tg.period_end ? getDhakaDateKey(tg.period_end) : "";
 
     const matchingOrders = validOrders.filter((o: any) => {
       // Must be delivered orders
       const status = String(o.status || "").trim().toLowerCase();
       if (status !== "delivered") return false;
 
-      // Date matching
-      const orderDate = String(o.order_date || o.created_at || "").slice(0, 10);
+      // Asia/Dhaka date matching (CALC-18)
+      const orderDate = getDhakaDateKey(o.order_date || o.created_at);
       if (startDate && orderDate && orderDate < startDate) return false;
       if (endDate && orderDate && orderDate > endDate) return false;
 
-      // Sales rep if target is for specific user
+      // CALC-19: When target belongs to a specific officer, NEVER credit unassigned (sales_rep_id = null) orders to them
       if (tg.user_id && tg.user_id !== "all") {
         const repId = o.sales_rep_id || o.user_id;
-        if (repId && String(repId) !== String(tg.user_id)) return false;
+        if (!repId || String(repId) !== String(tg.user_id)) return false;
       }
 
       return true;
@@ -887,7 +910,8 @@ export function SfaPage() {
     });
   }, [routes, routeSearch, routeDayFilter, routeAreaFilter]);
 
-  const todayVisits = visits.filter((v) => new Date(v.visit_date).toDateString() === new Date().toDateString());
+  const todayKey = getDhakaTodayDateKey();
+  const todayVisits = visits.filter((v) => getDhakaDateKey(v.visit_date) === todayKey);
 
   return (
     <div className="space-y-4">

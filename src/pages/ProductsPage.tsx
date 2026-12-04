@@ -36,6 +36,8 @@ import {
 import {
   sanitizeFormulaInput,
   formatTierLabel,
+  normalizeTierKey,
+  firstPositivePrice,
   productSchema,
   filterProductPayloadForSupabase,
   calculateChainedTierPrice,
@@ -285,10 +287,11 @@ export function ProductsPage() {
         )
           .map((p: any) => {
             const resolvedCost = getProductPurchasePrice(p);
+            const resolvedDp = firstPositivePrice(p.unit_price, p.dp_price, p.selling_price, p.dealer_price, p.price);
             return {
               ...p,
-              unit_price: p.unit_price ?? p.dp_price ?? p.selling_price ?? p.dealer_price ?? p.price ?? 0,
-              dealer_price: p.unit_price ?? p.dp_price ?? p.selling_price ?? p.dealer_price ?? p.price ?? 0,
+              unit_price: resolvedDp,
+              dealer_price: resolvedDp,
               purchase_cost: resolvedCost > 0 ? resolvedCost : null,
               distributor_price: resolvedCost > 0 ? resolvedCost : (Number(p.distributor_price) || 0),
               category: (p.category_id && catMap.has(p.category_id)) ? catMap.get(p.category_id) : (p.category || null),
@@ -371,8 +374,21 @@ export function ProductsPage() {
     }
     setSelectedProduct(product);
     setEditing(product);
-    const dpVal = product.unit_price ?? (product as any).dp_price ?? (product as any).selling_price ?? (product as any).price ?? (product as any).dealer_price ?? (product as any).base_price ?? 0;
-    const purchaseCost = (product as any).purchase_cost ?? product.distributor_price ?? (product as any).distributorPrice ?? (product as any).purchase_price ?? 0;
+    const dpVal = firstPositivePrice(
+      product.unit_price,
+      (product as any).dp_price,
+      (product as any).selling_price,
+      (product as any).price,
+      (product as any).dealer_price,
+      (product as any).base_price,
+    );
+    const purchaseCost = firstPositivePrice(
+      (product as any).purchase_cost,
+      product.distributor_price,
+      (product as any).distributorPrice,
+      (product as any).purchase_price,
+      (product as any).cost_price,
+    );
     setForm({
       id: product.id,
       sku: product.sku_code || "",
@@ -856,28 +872,35 @@ export function ProductsPage() {
         dealer_price: dealerPrice,
         distributor_price: distributorPrice,
         purchase_cost: purchaseCost,
-        stock_quantity: activeProduct ? (activeProduct.stock_quantity ?? 0) : 0,
+        // CALC-02: Only set stock_quantity on NEW product creation; never overwrite live cloud stock on metadata/price edits!
+        ...(activeProduct ? {} : { stock_quantity: 0 }),
         reorder_level: reorderLevel,
         unit: unit,
         is_active: isActive,
         price_tiers: priceTiers,
       };
 
-      // Also sync legacy d10_price and b12_price if matching tiers exist
-      const d10Tier = priceTiers.find((t: any) => t.name.toLowerCase().includes("d10"));
-      const b12Tier = priceTiers.find((t: any) => t.name.toLowerCase().includes("b12"));
+      // CALC-04: Sync legacy tier columns using normalized keys so dotted tiers ("D.10", "D.12", "B.12", "D1B.14") match cleanly
+      const d10Tier = priceTiers.find((t: any) => normalizeTierKey(t.name) === "D10");
+      const b12Tier = priceTiers.find((t: any) => {
+        const k = normalizeTierKey(t.name);
+        return k === "B12" || k === "D1B12";
+      });
       if (d10Tier) baseDbPayload.d10_price = r2(Number(d10Tier.price));
-      else if ((data as any).d10_price != null) baseDbPayload.d10_price = r2(Number((data as any).d10_price));
+      else if ((data as any).d10_price != null && Number((data as any).d10_price) <= finalDp) baseDbPayload.d10_price = r2(Number((data as any).d10_price));
 
       if (b12Tier) baseDbPayload.b12_price = r2(Number(b12Tier.price));
-      else if ((data as any).b12_price != null) baseDbPayload.b12_price = r2(Number((data as any).b12_price));
+      else if ((data as any).b12_price != null && Number((data as any).b12_price) <= finalDp) baseDbPayload.b12_price = r2(Number((data as any).b12_price));
 
-      const d12Tier = priceTiers.find((t: any) => t.name.toLowerCase().includes("d12"));
-      const b14Tier = priceTiers.find((t: any) => t.name.toLowerCase().includes("b14"));
+      const d12Tier = priceTiers.find((t: any) => normalizeTierKey(t.name) === "D12");
+      const b14Tier = priceTiers.find((t: any) => {
+        const k = normalizeTierKey(t.name);
+        return k === "B14" || k === "D1B14";
+      });
       if (d12Tier) baseDbPayload.d12_price = r2(Number(d12Tier.price));
-      else if ((data as any).d12_price != null) baseDbPayload.d12_price = r2(Number((data as any).d12_price));
+      else if ((data as any).d12_price != null && Number((data as any).d12_price) <= finalDp) baseDbPayload.d12_price = r2(Number((data as any).d12_price));
       if (b14Tier) baseDbPayload.b14_price = r2(Number(b14Tier.price));
-      else if ((data as any).b14_price != null) baseDbPayload.b14_price = r2(Number((data as any).b14_price));
+      else if ((data as any).b14_price != null && Number((data as any).b14_price) <= finalDp) baseDbPayload.b14_price = r2(Number((data as any).b14_price));
 
       if ((data as any).image_url != null) baseDbPayload.image_url = (data as any).image_url;
 

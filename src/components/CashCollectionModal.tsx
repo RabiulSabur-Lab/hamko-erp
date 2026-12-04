@@ -11,7 +11,14 @@ import { toast } from "sonner";
 import { useI18n } from "@/lib/i18n";
 import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import { supabase, type Collection, type Customer, type Order, type Expense } from "@/lib/supabase";
-import { formatBDT, isBengaliMode } from "@/lib/utils";
+import {
+  formatBDT,
+  isBengaliMode,
+  getDhakaNowDateTimeLocal,
+  toDhakaDateTimeLocal,
+  parseDhakaDateTimeToIso,
+  getDhakaDateKey,
+} from "@/lib/utils";
 import {
   STORAGE_KEYS,
   getLocalData,
@@ -24,6 +31,7 @@ import {
   calculateCustomerDues,
   getCustomerLedgerDetails,
   getCustomerCurrentBalance,
+  getEffectiveSettlementDiscount,
   recalculateCustomerLedger,
   updateCustomerBalance,
   refreshCustomers,
@@ -97,7 +105,7 @@ export function CashCollectionModal({
   const [orderId, setOrderId] = useState("");
   const [amount, setAmount] = useState<number | string>("");
   const [paymentMethod, setPaymentMethod] = useState<string>("Cash");
-  const [collectionDate, setCollectionDate] = useState(() => new Date().toISOString().slice(0, 16));
+  const [collectionDate, setCollectionDate] = useState(() => getDhakaNowDateTimeLocal());
   const [notes, setNotes] = useState("");
 
   // Cheque Fields
@@ -185,10 +193,12 @@ export function CashCollectionModal({
         setPaymentMethod(editingCollection.payment_method || "Cash");
         setCollectionDate(
           editingCollection.collection_date
-            ? new Date(editingCollection.collection_date).toISOString().slice(0, 16)
-            : new Date().toISOString().slice(0, 16)
+            ? toDhakaDateTimeLocal(editingCollection.collection_date)
+            : getDhakaNowDateTimeLocal()
         );
-        setNotes(editingCollection.notes || "");
+        // Strip internal pre-migration settlement tag from editable notes UI if present
+        const rawNotesStr = String(editingCollection.notes || "").replace(/\s*\[SETTLEMENT_DISCOUNT:[^\]]*\]/gi, "").trim();
+        setNotes(rawNotesStr);
         setChequeNo(
           editingCollection.cheque_number ||
             (editingCollection as any).chequeNo ||
@@ -199,20 +209,21 @@ export function CashCollectionModal({
         setBranchName(editingCollection.branch_name || (editingCollection as any).branchName || "");
         setChequeDate(
           editingCollection.cheque_date
-            ? String(editingCollection.cheque_date).slice(0, 10)
+            ? getDhakaDateKey(editingCollection.cheque_date)
             : (editingCollection as any).chequeDate
-            ? String((editingCollection as any).chequeDate).slice(0, 10)
+            ? getDhakaDateKey((editingCollection as any).chequeDate)
             : ""
         );
-        setEnableSettlementDiscount(Boolean((editingCollection as any).settlement_discount));
-        setSettlementDiscount((editingCollection as any).settlement_discount || "");
+        const existingDisc = getEffectiveSettlementDiscount(editingCollection);
+        setEnableSettlementDiscount(existingDisc > 0);
+        setSettlementDiscount(existingDisc > 0 ? existingDisc : "");
         setSettlementReason((editingCollection as any).settlement_reason || "");
       } else {
         setCustomerId("");
         setOrderId("");
         setAmount("");
         setPaymentMethod("Cash");
-        setCollectionDate(new Date().toISOString().slice(0, 16));
+        setCollectionDate(getDhakaNowDateTimeLocal());
         setNotes("");
         setChequeNo("");
         setBankName("");
@@ -346,6 +357,75 @@ export function CashCollectionModal({
         remDueCalc = r2(prevDueCalc - amt - discAmt);
       }
 
+      const normalizedColIso = parseDhakaDateTimeToIso(collectionDate);
+      const cleanBaseNote = String(finalNote || "").replace(/\s*\[SETTLEMENT_DISCOUNT:[^\]]*\]/gi, "").trim();
+      const settlementReasonClean = discAmt > 0 && isUserAdmin ? settlementReason.trim() : "";
+      const fallbackTaggedNote =
+        discAmt > 0 && isUserAdmin
+          ? `${cleanBaseNote ? `${cleanBaseNote} ` : ""}[SETTLEMENT_DISCOUNT:${discAmt}${settlementReasonClean ? `|${settlementReasonClean}` : ""}]`
+          : cleanBaseNote;
+
+      // 1. Persist collection to Supabase FIRST before mutating local caches, customer dues, or parent orders (CALC-07, CALC-08)
+      //    Note: Settlement Discount is NEVER inserted into cash `expenses` (prevents Cash Book/Balance Sheet distortion & edit duplication).
+      const cleanColPayload = sanitizeCollectionPayload(
+        {
+          id: colId,
+          collection_number: colNum,
+          customer_id: customerId,
+          order_id: orderId || null,
+          amount: amt,
+          settlement_discount: discAmt > 0 && isUserAdmin ? discAmt : 0,
+          settlement_reason: settlementReasonClean || null,
+          payment_method: paymentMethod || "Cash",
+          collection_date: normalizedColIso,
+          collected_by: isValidUuid(profile?.id) ? profile?.id : null,
+          notes: cleanBaseNote || null,
+        },
+        !isEditing
+      );
+
+      let saveErr: any = null;
+      if (isEditing) {
+        const res = await supabase.from("collections").update(cleanColPayload).eq("id", colId);
+        saveErr = res.error;
+        if (
+          saveErr &&
+          (saveErr.code === "PGRST204" ||
+            String(saveErr.message || "").includes("settlement_discount") ||
+            String(saveErr.message || "").includes("settlement_reason"))
+        ) {
+          const { settlement_discount: _sd, settlement_reason: _sr, ...legacyPayload } = cleanColPayload;
+          const retry = await supabase
+            .from("collections")
+            .update({ ...legacyPayload, notes: fallbackTaggedNote || null })
+            .eq("id", colId);
+          saveErr = retry.error;
+        }
+      } else {
+        const res = await supabase.from("collections").insert(cleanColPayload);
+        saveErr = res.error;
+        if (
+          saveErr &&
+          (saveErr.code === "PGRST204" ||
+            String(saveErr.message || "").includes("settlement_discount") ||
+            String(saveErr.message || "").includes("settlement_reason"))
+        ) {
+          const { settlement_discount: _sd, settlement_reason: _sr, ...legacyPayload } = cleanColPayload;
+          const retry = await supabase
+            .from("collections")
+            .insert({ ...legacyPayload, notes: fallbackTaggedNote || null });
+          saveErr = retry.error;
+        }
+      }
+
+      if (saveErr) {
+        toast.error(
+          (isEditing ? "Cloud collection update error: " : "Cloud collection record error: ") + saveErr.message
+        );
+        return;
+      }
+
+      // 2. Confirmed in Supabase: build synced local record (is_offline: false, _unsynced: false)
       const currentOfficerName = profile?.full_name || "Sales Officer";
       const collectionRecord: Collection = {
         id: colId,
@@ -354,12 +434,12 @@ export function CashCollectionModal({
         order_id: orderId || null,
         amount: amt,
         payment_method: (paymentMethod as any) || "Cash",
-        collection_date: collectionDate ? new Date(collectionDate).toISOString() : new Date().toISOString(),
+        collection_date: normalizedColIso,
         collected_by: profile?.id ?? null,
         collector_name: currentOfficerName,
         collected_by_name: currentOfficerName,
         collector: profile ? ({ id: profile.id, full_name: profile.full_name, email: profile.email } as any) : undefined,
-        notes: finalNote || null,
+        notes: cleanBaseNote || null,
         created_at: editingCollection?.created_at || new Date().toISOString(),
         bank_name: finalBank,
         branch_name: finalBranch,
@@ -371,204 +451,119 @@ export function CashCollectionModal({
         remaining_due: remDueCalc,
         previousDue: prevDueCalc,
         remainingDue: remDueCalc,
-        ...(discAmt > 0 ? { settlement_discount: discAmt, settlement_reason: settlementReason.trim() } : {}),
+        settlement_discount: discAmt > 0 && isUserAdmin ? discAmt : 0,
+        ...(settlementReasonClean ? { settlement_reason: settlementReasonClean } : {}),
         ...(finalChequeNo ? { chequeNo: finalChequeNo, cheque_no: finalChequeNo } : {}),
         ...(finalBank ? { bankName: finalBank } : {}),
         ...(finalBranch ? { branchName: finalBranch } : {}),
         ...(finalChequeDate ? { chequeDate: finalChequeDate } : {}),
-        _unsynced: true,
+        _unsynced: false,
         _modifiedAt: Date.now(),
-        is_offline: true,
+        is_offline: false,
       };
 
-      // BUG-015: If an Admin authorized a settlement discount, record it separately as an audited Expense
-      if (discAmt > 0 && isUserAdmin) {
-        const discountExpense: Expense = {
-          id: (typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `exp-disc-${Date.now()}`),
-          category: "Settlement Discount",
-          description: `Settlement Discount / Waiver for ${targetCustomer?.name || "Customer"} (Approved by ${profile?.full_name || "Admin"}: ${settlementReason.trim()})`,
-          amount: discAmt,
-          expense_date: collectionDate ? String(collectionDate).slice(0, 10) : new Date().toISOString().slice(0, 10),
-          recorded_by: profile?.full_name || "Admin",
-          notes: `Settlement waiver approved for Collection ${colNum}`,
-          created_at: new Date().toISOString(),
-          _unsynced: true,
-          _modifiedAt: Date.now(),
-          is_offline: true,
-        };
-        const existingExpenses = getLocalData<Expense[]>(STORAGE_KEYS.EXPENSES, []);
-        saveExpenses([discountExpense, ...existingExpenses]);
-
-        const cleanExpensePayload = sanitizeExpensePayload({
-          id: discountExpense.id,
-          category: "Settlement Discount",
-          description: discountExpense.description,
-          amount: discAmt,
-          expense_date: discountExpense.expense_date,
-          recorded_by: profile?.id || null,
-          notes: discountExpense.notes,
-        }, true);
-
-        await supabase.from("expenses").insert(cleanExpensePayload).then(undefined, (err) => console.warn("Supabase settlement discount expense insert notice:", err));
-      }
-
-      // 1. Instant local optimistic mutation
       const storedCols: Collection[] = getLocalData<Collection[]>(STORAGE_KEYS.COLLECTIONS, []);
-      let nextCols: Collection[];
-      if (isEditing) {
-        nextCols = storedCols.map((c) => (c.id === colId ? collectionRecord : c));
-      } else {
-        nextCols = optimisticAdd<Collection>(storedCols, collectionRecord, STORAGE_KEYS.COLLECTIONS);
-      }
+      const nextCols: Collection[] = isEditing
+        ? storedCols.map((c) => (c.id === colId ? collectionRecord : c))
+        : [collectionRecord, ...storedCols.filter((c) => c.id !== colId)];
       saveCollections(nextCols);
 
-      // 2. Real-time Customer Balance Sync: recalculate live and persist
+      // 3. Real-time Customer Balance Sync & Supabase update (both current and previous customer on reassignment)
       let updatedCustDue = 0;
       let updatedCustStatus: "Clear" | "Partial" | "Overdue" = "Clear";
       if (targetCustomer?.id) {
         const syncRes = updateCustomerBalance(targetCustomer.id, allOrders, nextCols);
         updatedCustDue = syncRes.currentDue;
         updatedCustStatus = syncRes.dueStatus as any;
+        const cleanCustUpdate = sanitizeCustomerPayload({
+          current_due: updatedCustDue,
+          due_status: updatedCustStatus,
+          updated_at: new Date().toISOString(),
+        });
+        await supabase.from("customers").update(cleanCustUpdate).eq("id", targetCustomer.id);
       }
       if (isEditing && editingCollection?.customer_id && editingCollection.customer_id !== targetCustomer?.id) {
-        updateCustomerBalance(editingCollection.customer_id, allOrders, nextCols);
+        const oldCustSync = updateCustomerBalance(editingCollection.customer_id, allOrders, nextCols);
+        await supabase
+          .from("customers")
+          .update(
+            sanitizeCustomerPayload({
+              current_due: oldCustSync.currentDue,
+              due_status: oldCustSync.dueStatus,
+              updated_at: new Date().toISOString(),
+            })
+          )
+          .eq("id", editingCollection.customer_id);
       }
       refreshCustomers();
 
-      // 3. If linked to an order, update order paid and due locally using net differential
+      // 4. Update linked order paid/due/payment_status INCLUDING settlement discount credit (CALC-07)
       const storedOrds: Order[] = getOrders();
-      const previousAmount = isEditing ? Number(editingCollection?.amount || 0) : 0;
+      const previousCredit = isEditing
+        ? r2(Number(editingCollection?.amount || 0) + getEffectiveSettlementDiscount(editingCollection))
+        : 0;
+      const currentCredit = r2(Number(amt) + (discAmt > 0 && isUserAdmin ? discAmt : 0));
       const previousOrderId = isEditing ? String(editingCollection?.order_id || "").trim() : "";
       const currentOrderId = targetOrder ? String(targetOrder.id).trim() : "";
 
-      let updatedOrderPaid = 0;
-      let updatedOrderDue = 0;
-      let updatedOrderStatus = "Unpaid";
-
       let nextOrds: Order[] = [...storedOrds];
 
-      // If the linked order was changed or unlinked during edit, revert previous collection amount from old order
+      // Revert previous order if order link was changed or removed
       if (previousOrderId && previousOrderId !== currentOrderId) {
         const oldOrder = storedOrds.find((o) => String(o.id) === previousOrderId);
         if (oldOrder) {
-          const revertedPaid = Math.max(0, r2((Number(oldOrder.paid_amount) || 0) - previousAmount));
+          const revertedPaid = Math.max(0, r2((Number(oldOrder.paid_amount) || 0) - previousCredit));
           const totalAmt = Number(oldOrder.total_amount || 0);
           const revertedDue = Math.max(0, r2(totalAmt - revertedPaid));
-          const revertedStatus = revertedDue <= 0 ? "Paid" : revertedPaid > 0 ? "Partial" : "Unpaid";
+          const revertedStatus = revertedDue <= 0 && totalAmt > 0 ? "Paid" : revertedPaid > 0 ? "Partial" : "Unpaid";
           nextOrds = nextOrds.map((o) =>
             String(o.id) === previousOrderId
               ? { ...o, paid_amount: revertedPaid, due_amount: revertedDue, payment_status: revertedStatus as any }
               : o
           );
-          // Sync former order to Supabase
           await supabase
             .from("orders")
-            .update({
-              paid_amount: revertedPaid,
-              due_amount: revertedDue,
-              payment_status: revertedStatus,
-            })
-            .eq("id", previousOrderId)
-            .then(undefined, (err) => console.warn("Revert old order error:", err));
+            .update(
+              sanitizeOrderPayload({
+                paid_amount: revertedPaid,
+                due_amount: revertedDue,
+                payment_status: revertedStatus,
+                updated_at: new Date().toISOString(),
+              })
+            )
+            .eq("id", previousOrderId);
         }
       }
 
       if (targetOrder) {
-        // Calculate net differential: newAmount - previousAmount
-        const previousAmountForThisOrder = (isEditing && previousOrderId === currentOrderId) ? previousAmount : 0;
-        const newAmount = Number(amt);
-        const difference = r2(newAmount - previousAmountForThisOrder);
-
-        const newPaid = Math.max(0, r2((Number(targetOrder.paid_amount) || 0) + difference));
+        const previousCreditForThisOrder = isEditing && previousOrderId === currentOrderId ? previousCredit : 0;
+        const difference = r2(currentCredit - previousCreditForThisOrder);
         const totalAmt = Number(targetOrder.total_amount || 0);
+        const newPaid = Math.min(totalAmt > 0 ? totalAmt : Number.MAX_SAFE_INTEGER, Math.max(0, r2((Number(targetOrder.paid_amount) || 0) + difference)));
         const newDue = Math.max(0, r2(totalAmt - newPaid));
-        const newStatus = newDue <= 0 ? "Paid" : newPaid > 0 ? "Partial" : "Unpaid";
-
-        updatedOrderPaid = newPaid;
-        updatedOrderDue = newDue;
-        updatedOrderStatus = newStatus;
+        const newStatus = newDue <= 0 && totalAmt > 0 ? "Paid" : newPaid > 0 ? "Partial" : "Unpaid";
 
         nextOrds = nextOrds.map((o: Order) =>
           String(o.id) === String(targetOrder.id)
             ? { ...o, paid_amount: newPaid, due_amount: newDue, payment_status: newStatus as any }
             : o
         );
-      }
 
-      // 4. Remote Supabase persistence (strictly awaited before declaring success)
-      const cleanColPayload = sanitizeCollectionPayload({
-        id: colId,
-        collection_number: colNum,
-        customer_id: customerId,
-        order_id: orderId || null,
-        amount: amt,
-        payment_method: paymentMethod || "Cash",
-        collection_date: collectionDate ? new Date(collectionDate).toISOString() : new Date().toISOString(),
-        collected_by: isValidUuid(profile?.id) ? profile?.id : null,
-        notes: finalNote || null,
-      }, !isEditing);
-
-      if (isEditing) {
-        const { error: updErr } = await supabase
-          .from("collections")
-          .update(cleanColPayload)
-          .eq("id", colId);
-
-        if (updErr) {
-          toast.error("Cloud collection update error: " + updErr.message);
-          return;
-        }
-      } else {
-        const { error: insErr } = await supabase
-          .from("collections")
-          .insert(cleanColPayload);
-
-        if (insErr) {
-          toast.error("Cloud collection record error: " + insErr.message);
-          return;
-        }
-      }
-
-      // Update customer current_due in Supabase
-      if (targetCustomer) {
-        const cleanCustUpdate = sanitizeCustomerPayload({
-          current_due: updatedCustDue,
-          due_status: updatedCustStatus,
-          updated_at: new Date().toISOString(),
-        });
-        await supabase
-          .from("customers")
-          .update(cleanCustUpdate)
-          .eq("id", targetCustomer.id);
-      }
-
-      // Update order in Supabase if linked
-      if (targetOrder) {
-        const cleanOrdUpdate = sanitizeOrderPayload({
-          paid_amount: updatedOrderPaid,
-          due_amount: updatedOrderDue,
-          payment_status: updatedOrderStatus,
-          updated_at: new Date().toISOString(),
-        });
         await supabase
           .from("orders")
-          .update(cleanOrdUpdate)
+          .update(
+            sanitizeOrderPayload({
+              paid_amount: newPaid,
+              due_amount: newDue,
+              payment_status: newStatus,
+              updated_at: new Date().toISOString(),
+            })
+          )
           .eq("id", targetOrder.id);
       }
 
-      // 5. Update local state and close modal ONLY on confirmed server response
       if (targetOrder || (previousOrderId && previousOrderId !== currentOrderId)) {
         saveOrders(nextOrds);
-      }
-
-      const refreshedCols: Collection[] = getLocalData<Collection[]>(STORAGE_KEYS.COLLECTIONS, []);
-      if (isEditing) {
-        const reconciled = refreshedCols.map((item: Collection) =>
-          item.id === colId ? ({ ...collectionRecord, is_offline: false, _unsynced: false, _modifiedAt: Date.now() } as Collection) : item,
-        );
-        saveCollections(reconciled);
-      } else {
-        saveCollections([collectionRecord, ...refreshedCols.filter((c) => c.id !== colId)]);
       }
 
       dispatchGlobalStateUpdate({ customerId: targetCustomer?.id, type: isEditing ? "collection_updated" : "collection_created" });

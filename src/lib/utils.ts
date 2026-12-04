@@ -74,14 +74,135 @@ export function formatNumber(val: number | string | null | undefined, langOverri
   return isBengaliMode(langOverride) ? toBnDigit(formatted) : formatted;
 }
 
+export const DHAKA_TIMEZONE = "Asia/Dhaka";
+const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
+
+/**
+ * Converts a Date or ISO/date string to its canonical YYYY-MM-DD calendar date in Asia/Dhaka (+06:00).
+ * Ensures 00:00-05:59 AM Dhaka transactions never shift backward to the previous UTC day.
+ */
+export function getDhakaDateKey(input?: string | Date | number | null): string {
+  if (input === null || input === undefined || input === "") return "";
+  if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (!trimmed) return "";
+    // Plain YYYY-MM-DD date strings already represent a calendar day
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+    // Local datetime-local string without timezone offset (YYYY-MM-DDTHH:mm[:ss]) is already Dhaka local time
+    if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?$/.test(trimmed)) {
+      return trimmed.slice(0, 10);
+    }
+    const parsed = new Date(trimmed);
+    if (isNaN(parsed.getTime())) return trimmed.slice(0, 10);
+    const shifted = new Date(parsed.getTime() + DHAKA_OFFSET_MS);
+    const y = shifted.getUTCFullYear();
+    const m = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+    const d = String(shifted.getUTCDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+  const d = input instanceof Date ? input : new Date(input);
+  if (isNaN(d.getTime())) return "";
+  const shifted = new Date(d.getTime() + DHAKA_OFFSET_MS);
+  const y = shifted.getUTCFullYear();
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(shifted.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+/**
+ * Returns today's canonical YYYY-MM-DD string in Asia/Dhaka (+06:00).
+ */
+export function getDhakaTodayDateKey(now: Date = new Date()): string {
+  return getDhakaDateKey(now);
+}
+
+/**
+ * Returns the canonical YYYY-MM month key in Asia/Dhaka (+06:00).
+ */
+export function getDhakaMonthKey(input?: string | Date | number | null): string {
+  const key = getDhakaDateKey(input ?? new Date());
+  return key ? key.slice(0, 7) : "";
+}
+
+/**
+ * Formats a Date/ISO string as YYYY-MM-DDTHH:mm in Asia/Dhaka (+06:00) for `<input type="datetime-local">`.
+ */
+export function toDhakaDateTimeLocal(input: string | Date | number = new Date()): string {
+  if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(trimmed) && !/[zZ]|[+-]\d{2}:?\d{2}$/.test(trimmed)) {
+      return trimmed.slice(0, 16);
+    }
+  }
+  const d = input instanceof Date ? input : new Date(input);
+  const valid = isNaN(d.getTime()) ? new Date() : d;
+  const shifted = new Date(valid.getTime() + DHAKA_OFFSET_MS);
+  const y = shifted.getUTCFullYear();
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(shifted.getUTCDate()).padStart(2, "0");
+  const hh = String(shifted.getUTCHours()).padStart(2, "0");
+  const mm = String(shifted.getUTCMinutes()).padStart(2, "0");
+  return `${y}-${m}-${day}T${hh}:${mm}`;
+}
+
+/**
+ * Returns the current date & time formatted as YYYY-MM-DDTHH:mm in Asia/Dhaka (+06:00).
+ */
+export function getDhakaNowDateTimeLocal(): string {
+  return toDhakaDateTimeLocal(new Date());
+}
+
+/**
+ * Converts a Dhaka date (`YYYY-MM-DD`) or datetime-local (`YYYY-MM-DDTHH:mm`) string into
+ * an unambiguous ISO-8601 timestamp with explicit `+06:00` offset (stored safely in Postgres timestamptz).
+ */
+export function parseDhakaDateTimeToIso(input?: string | Date | null): string {
+  if (!input) return new Date().toISOString();
+  if (input instanceof Date) {
+    return isNaN(input.getTime()) ? new Date().toISOString() : input.toISOString();
+  }
+  const trimmed = String(input).trim();
+  if (!trimmed) return new Date().toISOString();
+  // Plain date YYYY-MM-DD -> noon Dhaka (+06:00) so any UTC/local projection stays on the exact calendar day
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const d = new Date(`${trimmed}T12:00:00+06:00`);
+    return isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();
+  }
+  // Datetime-local without timezone offset -> attach +06:00
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?$/.test(trimmed)) {
+    const normalized = trimmed.replace(" ", "T");
+    const withSeconds = normalized.length === 16 ? `${normalized}:00` : normalized;
+    const d = new Date(`${withSeconds}+06:00`);
+    return isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();
+  }
+  const d = new Date(trimmed);
+  return isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();
+}
+
+/**
+ * Shifts a YYYY-MM-DD date key by `deltaDays` (pure calendar arithmetic, timezone-independent).
+ */
+export function shiftDateKey(dateKey: string, deltaDays: number): string {
+  const m = String(dateKey || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return dateKey;
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + deltaDays));
+  const y = dt.getUTCFullYear();
+  const mo = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(dt.getUTCDate()).padStart(2, "0");
+  return `${y}-${mo}-${d}`;
+}
+
 export function formatDate(date: string | Date | null, langOverride?: string): string {
   if (!date) return "—";
-  const d = typeof date === "string" ? new Date(date) : date;
+  const d = typeof date === "string"
+    ? (/^\d{4}-\d{2}-\d{2}$/.test(date.trim()) ? new Date(`${date.trim()}T12:00:00+06:00`) : new Date(date))
+    : date;
   if (isNaN(d.getTime())) return "—";
 
   if (isBengaliMode(langOverride)) {
     try {
       const bnDate = d.toLocaleDateString("bn-BD", {
+        timeZone: DHAKA_TIMEZONE,
         day: "2-digit",
         month: "short",
         year: "numeric",
@@ -89,6 +210,7 @@ export function formatDate(date: string | Date | null, langOverride?: string): s
       return toBnDigit(bnDate);
     } catch {
       const enDate = d.toLocaleDateString("en-GB", {
+        timeZone: DHAKA_TIMEZONE,
         day: "2-digit",
         month: "short",
         year: "numeric",
@@ -98,6 +220,7 @@ export function formatDate(date: string | Date | null, langOverride?: string): s
   }
 
   return d.toLocaleDateString("en-GB", {
+    timeZone: DHAKA_TIMEZONE,
     day: "2-digit",
     month: "short",
     year: "numeric",
@@ -106,12 +229,15 @@ export function formatDate(date: string | Date | null, langOverride?: string): s
 
 export function formatDateTime(date: string | Date | null, langOverride?: string): string {
   if (!date) return "—";
-  const d = typeof date === "string" ? new Date(date) : date;
+  const d = typeof date === "string"
+    ? (/^\d{4}-\d{2}-\d{2}$/.test(date.trim()) ? new Date(`${date.trim()}T12:00:00+06:00`) : new Date(date))
+    : date;
   if (isNaN(d.getTime())) return "—";
 
   if (isBengaliMode(langOverride)) {
     try {
       const bnDateTime = d.toLocaleString("bn-BD", {
+        timeZone: DHAKA_TIMEZONE,
         day: "2-digit",
         month: "short",
         year: "numeric",
@@ -121,6 +247,7 @@ export function formatDateTime(date: string | Date | null, langOverride?: string
       return toBnDigit(bnDateTime);
     } catch {
       const enDateTime = d.toLocaleString("en-GB", {
+        timeZone: DHAKA_TIMEZONE,
         day: "2-digit",
         month: "short",
         year: "numeric",
@@ -132,6 +259,7 @@ export function formatDateTime(date: string | Date | null, langOverride?: string
   }
 
   return d.toLocaleString("en-GB", {
+    timeZone: DHAKA_TIMEZONE,
     day: "2-digit",
     month: "short",
     year: "numeric",

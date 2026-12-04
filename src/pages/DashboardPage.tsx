@@ -3,7 +3,7 @@ import { useI18n } from "@/lib/i18n";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { formatBDT, toBnDigit } from "@/lib/utils";
+import { formatBDT, toBnDigit, getDhakaDateKey, getDhakaTodayDateKey, shiftDateKey } from "@/lib/utils";
 import {
   TrendingUp, TrendingDown, DollarSign, AlertTriangle,
   Users, ArrowUpRight, RefreshCw, ShoppingCart, Wallet,
@@ -22,11 +22,12 @@ import {
   r2,
   deduplicateCollections,
   deduplicateOrders,
+  deduplicateOrderItems,
   calculateCustomerDues,
   getDeletedIds,
   STORAGE_KEYS,
 } from "@/utils/localStore";
-import { filterActiveProducts, needsStockReplenishment } from "@/utils/productUtils";
+import { filterActiveProducts, classifyProductStock } from "@/utils/productUtils";
 
 interface KpiData {
   todaySales: number;
@@ -191,26 +192,14 @@ export function DashboardPage() {
   // ── High-Performance KPI & Growth calculations (Single-Pass, Safe Fallback) ──
   const { kpi, trends } = useMemo(() => {
     try {
-      const now = new Date();
-      const pad = (n: number) => String(n).padStart(2, "0");
-      const todayStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-      const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
-      const yesterdayStr = `${yesterday.getFullYear()}-${pad(yesterday.getMonth() + 1)}-${pad(yesterday.getDate())}`;
-      const currentMonthPrefix = `${now.getFullYear()}-${pad(now.getMonth() + 1)}`;
-      const prevMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-      const prevMonthPrefix = `${prevMonth.getFullYear()}-${pad(prevMonth.getMonth() + 1)}`;
-
-      const toLocalDateKey = (raw: unknown): string => {
-        if (!raw) return "";
-        const str = String(raw).trim();
-        if (!str) return "";
-        if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
-        const parsed = new Date(str);
-        if (!isNaN(parsed.getTime())) {
-          return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())}`;
-        }
-        return str.slice(0, 10);
-      };
+      // CALC-18: Canonical Asia/Dhaka (+06:00) date boundaries so midnight–6 AM entries never shift days
+      const todayStr = getDhakaTodayDateKey();
+      const yesterdayStr = shiftDateKey(todayStr, -1);
+      const [todayYr, todayMo] = todayStr.split("-").map(Number);
+      const currentMonthPrefix = `${todayYr}-${String(todayMo).padStart(2, "0")}`;
+      const prevMoYr = todayMo === 1 ? todayYr - 1 : todayYr;
+      const prevMoNum = todayMo === 1 ? 12 : todayMo - 1;
+      const prevMonthPrefix = `${prevMoYr}-${String(prevMoNum).padStart(2, "0")}`;
 
       const validOrders = deduplicateOrders(orders, { excludeDrafts: true, excludeCancelled: true });
 
@@ -224,7 +213,7 @@ export function DashboardPage() {
         const o = validOrders[i];
         const amt = Number(o.total_amount || 0);
         totalRevenue += amt;
-        const dStr = toLocalDateKey(o.order_date || o.created_at);
+        const dStr = getDhakaDateKey(o.order_date || o.created_at);
         if (dStr === todayStr) todaySales += amt;
         else if (dStr === yesterdayStr) yesterdaySales += amt;
         if (dStr.startsWith(currentMonthPrefix)) monthSales += amt;
@@ -248,7 +237,7 @@ export function DashboardPage() {
         const c = uniqueCollections[i];
         const amt = Number(c.amount || 0);
         totalCollections += amt;
-        const cDate = toLocalDateKey(c.collection_date || (c as any).date || c.created_at || (c as any).timestamp);
+        const cDate = getDhakaDateKey(c.collection_date || (c as any).date || c.created_at || (c as any).timestamp);
         if (cDate === todayStr) {
           todayCollection += amt;
           todayCollectionCount++;
@@ -283,10 +272,11 @@ export function DashboardPage() {
       }
       const totalCustomers = custList.length;
 
+      // CALC-19: Match Inventory's exact Low Stock definition (0 < stock <= reorder_level, disjoint from out_of_stock)
       let lowStockCount = 0;
       const activeProducts = filterActiveProducts(products, getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS));
       for (let i = 0; i < activeProducts.length; i++) {
-        if (needsStockReplenishment(activeProducts[i])) {
+        if (classifyProductStock(activeProducts[i]) === "low_stock") {
           lowStockCount++;
         }
       }
@@ -314,36 +304,32 @@ export function DashboardPage() {
     }
   }, [orders, collections, customers, products, prevMetrics]);
 
-  // ── 7-day Sales Trend (Optimized single pass) ──────────────────────────────
+  // ── 7-day Sales Trend (Asia/Dhaka +06:00 calendar days, deduplicated orders - CALC-18 & CALC-19) ──
   const trend = useMemo(() => {
-    const now = new Date();
-    const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-    const ONE_DAY_MS = 24 * 60 * 60 * 1000;
-    const SEVEN_DAYS_AGO = todayMidnight - 6 * ONE_DAY_MS;
-
+    const todayKey = getDhakaTodayDateKey();
+    const dayKeys: string[] = [];
     const days: { date: string; sales: number }[] = [];
     for (let i = 6; i >= 0; i--) {
-      const d = new Date(todayMidnight - i * ONE_DAY_MS);
-      const label = d.toLocaleDateString(lang === "bn" ? "bn-BD" : "en", { weekday: "short" });
+      const key = shiftDateKey(todayKey, -i);
+      dayKeys.push(key);
+      const d = new Date(`${key}T12:00:00+06:00`);
+      const label = d.toLocaleDateString(lang === "bn" ? "bn-BD" : "en", {
+        timeZone: "Asia/Dhaka",
+        weekday: "short",
+      });
       days.push({ date: label, sales: 0 });
     }
 
-    if (!Array.isArray(orders) || orders.length === 0) return days;
+    const dedupedValid = deduplicateOrders(orders, { excludeDrafts: true, excludeCancelled: true });
+    if (dedupedValid.length === 0) return days;
 
     try {
-      for (let i = 0; i < orders.length; i++) {
-        const o = orders[i];
-        if (!o || o.status === "Cancelled" || o.status === "Draft") continue;
-        const rawDate = o.order_date || o.created_at;
-        if (!rawDate) continue;
-        const od = new Date(rawDate);
-        if (isNaN(od.getTime())) continue;
-        const orderMidnight = new Date(od.getFullYear(), od.getMonth(), od.getDate()).getTime();
-        if (orderMidnight < SEVEN_DAYS_AGO || orderMidnight > todayMidnight) continue;
-
-        const diffDays = Math.round((todayMidnight - orderMidnight) / ONE_DAY_MS);
-        const idx = 6 - diffDays;
-        if (idx >= 0 && idx < 7) {
+      const idxByKey = new Map(dayKeys.map((k, idx) => [k, idx]));
+      for (let i = 0; i < dedupedValid.length; i++) {
+        const o = dedupedValid[i];
+        const dKey = getDhakaDateKey(o.order_date || o.created_at);
+        const idx = idxByKey.get(dKey);
+        if (idx !== undefined) {
           days[idx].sales = r2(days[idx].sales + Number(o.total_amount || 0));
         }
       }
@@ -354,9 +340,10 @@ export function DashboardPage() {
     return days;
   }, [orders, lang]);
 
-  // ── Top 5 Products (Optimized O(1) Catalog Map) ────────────────────────────
+  // ── Top 5 Products (Deduplicated Orders, O(1) Catalog Map - CALC-19) ───────
   const topProducts = useMemo(() => {
-    if (!Array.isArray(orders) || orders.length === 0) return [];
+    const dedupedValid = deduplicateOrders(orders, { excludeDrafts: true, excludeCancelled: true });
+    if (dedupedValid.length === 0) return [];
 
     try {
       const productMap = new Map<string, any>();
@@ -369,11 +356,11 @@ export function DashboardPage() {
       const deletedProdIds = getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS);
       const salesMap = new Map<string, { id: string; name: string; category: string; soldQty: number; totalSales: number }>();
 
-      for (let i = 0; i < orders.length; i++) {
-        const o = orders[i];
-        if (!o || o.status === "Cancelled" || o.status === "Draft") continue;
-        const items = o.order_items || o.items;
-        if (!Array.isArray(items)) continue;
+      for (let i = 0; i < dedupedValid.length; i++) {
+        const o = dedupedValid[i];
+        const rawItems = o.order_items || o.items;
+        if (!Array.isArray(rawItems)) continue;
+        const items = deduplicateOrderItems(rawItems);
 
         for (let j = 0; j < items.length; j++) {
           const it = items[j];
@@ -413,12 +400,12 @@ export function DashboardPage() {
     }
   }, [orders, products]);
 
-  // ── Recent Orders ───────────────────────────────────────────────────────────
+  // ── Recent Orders (Deduplicated) ───────────────────────────────────────────
   const recentOrders = useMemo(() => {
-    if (!Array.isArray(orders) || orders.length === 0) return [];
+    const deduped = deduplicateOrders(orders, { excludeDrafts: false, excludeCancelled: true });
+    if (deduped.length === 0) return [];
     try {
-      return [...orders]
-        .filter((o: any) => o && o.status !== "Cancelled")
+      return [...deduped]
         .sort(
           (a: any, b: any) =>
             (new Date(b.order_date || b.created_at || 0).getTime() || 0) -
@@ -430,13 +417,14 @@ export function DashboardPage() {
     }
   }, [orders]);
 
-  // ── Sales by Status ─────────────────────────────────────────────────────────
+  // ── Sales by Status (Deduplicated) ─────────────────────────────────────────
   const salesByStatus = useMemo(() => {
-    if (!Array.isArray(orders) || orders.length === 0) return [];
+    const deduped = deduplicateOrders(orders, { excludeDrafts: false, excludeCancelled: false });
+    if (deduped.length === 0) return [];
     try {
       const statusMap: Record<string, number> = {};
-      for (let i = 0; i < orders.length; i++) {
-        const o = orders[i];
+      for (let i = 0; i < deduped.length; i++) {
+        const o = deduped[i];
         if (!o || !o.status) continue;
         const amt = Number(o.total_amount || 0);
         if (amt <= 0) continue;

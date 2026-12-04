@@ -9,7 +9,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Badge } from "@/components/ui/badge";
 import { Dialog } from "@/components/ui/dialog";
 import { SearchableSelect, type SearchableOption } from "@/components/SearchableSelect";
-import { formatBDT } from "@/lib/utils";
+import { formatBDT, getDhakaTodayDateKey } from "@/lib/utils";
+import { firstPositivePrice } from "@/utils/productUtils";
 import { useRouter } from "@/router";
 import { toast } from "sonner";
 import { supabase } from "@/lib/supabase";
@@ -65,7 +66,7 @@ export function PurchaseInvoice() {
     generatePurchaseInvoiceNumber()
   );
   const [invoiceDate, setInvoiceDate] = useState<string>(() =>
-    new Date().toISOString().slice(0, 10)
+    getDhakaTodayDateKey()
   );
   const [warehouse, setWarehouse] = useState<string>("Main Warehouse");
   const [notes, setNotes] = useState<string>("");
@@ -148,12 +149,18 @@ export function PurchaseInvoice() {
       .sort((a, b) => (a.name || "").localeCompare(b.name || ""))
       .map((p) => {
         const catName = p.category?.name || "";
-        const defaultRate = Number(p.distributor_price ?? p.unit_price ?? 0);
+        // CALC-17: Never fall back to customer selling price (unit_price) when purchase cost is absent
+        const defaultRate = firstPositivePrice(
+          (p as any).purchase_cost,
+          p.distributor_price,
+          (p as any).purchase_price,
+          (p as any).cost_price,
+        );
         return {
           value: p.id,
           label: catName ? `[${catName}] ${p.name}` : p.name,
           sublabel: `${p.sku_code} · Stock: ${p.stock_quantity}`,
-          badge: `Rate: ${formatBDT(defaultRate)}`,
+          badge: defaultRate > 0 ? `Cost: ${formatBDT(defaultRate)}` : "Set Cost",
         };
       });
   }, [products]);
@@ -186,8 +193,13 @@ export function PurchaseInvoice() {
         current.product_id = value;
         const prod = products.find((p) => p.id === value);
         if (prod) {
-          // Default purchase rate to distributor_price (purchase cost)
-          const defaultRate = Number(prod.distributor_price ?? prod.unit_price ?? 0);
+          // CALC-17: Default purchase rate strictly from purchase cost (never customer selling unit_price)
+          const defaultRate = firstPositivePrice(
+            (prod as any).purchase_cost,
+            prod.distributor_price,
+            (prod as any).purchase_price,
+            (prod as any).cost_price,
+          );
           current.purchase_rate = defaultRate;
         }
       } else if (field === "quantity") {

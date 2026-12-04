@@ -1,5 +1,6 @@
 import { useEffect, useState, useMemo, useRef } from "react";
 import { supabase, type Order, type OrderItem, type Customer, type Product, type StockTransaction, type Collection } from "@/lib/supabase";
+import { fetchAllPaginated } from "@/lib/supabaseQuery";
 import { useI18n } from "@/lib/i18n";
 import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import { Card, CardContent } from "@/components/ui/card";
@@ -84,6 +85,8 @@ import {
   r2,
   dispatchGlobalStateUpdate,
   deduplicateCollections,
+  deduplicateOrderItems as canonicalDeduplicateOrderItems,
+  getProductReservedStockMap,
   adjustProductStock,
   generateOrderNumber,
   generateCollectionNumber,
@@ -179,21 +182,11 @@ export function getOrderStatusConfig(status: string) {
 }
 
 /**
- * Utility to deduplicate order items by product_id, unit_price, and price_tier.
+ * Non-destructive order item deduplicator (CALC-16):
+ * Removes ONLY duplicate rows with identical non-empty IDs, preserving legitimate multi-line entries.
  */
 export function deduplicateOrderItems<T extends { product_id?: string; unit_price?: number; price_tier?: string; id?: string; quantity?: number }>(items: T[]): T[] {
-  if (!items || !Array.isArray(items)) return [];
-  const seen = new Set<string>();
-  return items.filter((it) => {
-    const key = it.product_id
-      ? `${it.product_id}-${it.unit_price}-${formatTierLabel(it.price_tier) || "Custom"}`
-      : it.id
-        ? String(it.id)
-        : `${it.quantity}-${it.unit_price}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  return canonicalDeduplicateOrderItems(items);
 }
 
 /**
@@ -372,14 +365,29 @@ export function OrdersPage() {
     }
     try {
       const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("Orders fetch timeout")), 4500)
+        setTimeout(() => reject(new Error("Orders fetch timeout")), 15000)
       );
+      // CALC-14: Paginated fetches beyond PostgREST's 1,000-row cap
       const [usersQueryRes, oRes, cRes, pRes, officersData] = await Promise.race([
         Promise.all([
           supabase.from("users").select("id, full_name, email, role_name"),
-          supabase.from("orders").select("*, order_items(*), customer:customers(name, current_due, address, city, phone, trade_license_number)").order("order_date", { ascending: false }),
-          supabase.from("customers").select("*").order("name"),
-          supabase.from("products").select("*").order("name"),
+          fetchAllPaginated<any>(
+            (from, to) =>
+              supabase
+                .from("orders")
+                .select("*, order_items(*), customer:customers(name, current_due, address, city, phone, trade_license_number)")
+                .order("order_date", { ascending: false })
+                .range(from, to),
+            { label: "Orders list" },
+          ),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("customers").select("*").order("name").range(from, to),
+            { label: "Orders customers" },
+          ),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("products").select("*").order("name").range(from, to),
+            { label: "Orders products" },
+          ),
           fetchActiveSalesOfficers(),
         ]),
         timeoutPromise,
@@ -693,6 +701,7 @@ export function OrdersPage() {
     payment_method?: string;
     items: OrderItemForm[];
   }) {
+    if (saving) return;
     if (!orderFormData.customer_id) {
       toast.error(t("selectCustomer") || "Please select a customer");
       return;
@@ -702,44 +711,45 @@ export function OrdersPage() {
       return;
     }
 
-    // Backend/submission handler re-validates stock before inserting/updating non-Draft orders
-    if (orderFormData.status !== "Draft") {
+    // Evaluate Draft-to-Pending promotion BEFORE stock validation (CALC-01)
+    const incomingCash = Number((orderFormData as any).additional_paid || 0);
+    const effectiveSubmittedStatus =
+      orderFormData.status === "Draft" && incomingCash > 0 ? "Pending" : (orderFormData.status || "Pending");
+
+    // Backend/submission handler re-validates aggregated stock accounting for reserved Pending/Approved stock
+    // Skips Draft & Cancelled so cancelling out-of-stock orders is never blocked (CALC-01, CALC-15)
+    if (["Pending", "Approved", "Delivered"].includes(effectiveSubmittedStatus)) {
       const freshProducts = getProducts();
       const productQuantities = new Map<string, number>();
       for (const it of orderFormData.items) {
         if (!it.product_id) continue;
-        const currentSum = productQuantities.get(it.product_id) || 0;
-        productQuantities.set(it.product_id, currentSum + (Number(it.quantity) || 0));
+        const qty = Math.max(1, Math.round(Number(it.quantity) || 1));
+        productQuantities.set(it.product_id, (productQuantities.get(it.product_id) || 0) + qty);
       }
 
-      for (const it of orderFormData.items) {
-        if (!it.product_id) continue;
-        const prod = freshProducts.find((p) => p.id === it.product_id) || (Array.isArray(products) ? products : []).find((p: Product) => p.id === it.product_id);
-        const prodName = prod?.name || "Product";
-        const baseStock = Math.max(0, Number(prod?.stock_quantity ?? (prod as any)?.stock ?? 0));
-        const origQty = editingOrder && editingOrder.status === "Delivered"
-          ? Number(editingOrder.order_items?.find((o: any) => o.product_id === it.product_id)?.quantity || 0)
-          : 0;
-        const availableStock = baseStock + origQty;
-        const requestedQty = Number(it.quantity) || 0;
-
-        if (availableStock <= 0 || requestedQty > availableStock) {
-          toast.error(`Insufficient stock available for ${prodName}`);
-          return;
-        }
-      }
+      const reservedMap = getProductReservedStockMap(getOrders(), editingOrder?.id);
+      const origItemsList = editingOrder ? (editingOrder.order_items || (editingOrder as any).items || []) : [];
 
       for (const [prodId, totalRequested] of productQuantities.entries()) {
         const prod = freshProducts.find((p) => p.id === prodId) || (Array.isArray(products) ? products : []).find((p: Product) => p.id === prodId);
         const prodName = prod?.name || "Product";
         const baseStock = Math.max(0, Number(prod?.stock_quantity ?? (prod as any)?.stock ?? 0));
-        const origQty = editingOrder && editingOrder.status === "Delivered"
-          ? Number(editingOrder.order_items?.find((o: any) => o.product_id === prodId)?.quantity || 0)
-          : 0;
-        const availableStock = baseStock + origQty;
+        // Sum across ALL duplicate lines in the original Delivered order (not .find())
+        const origDeliveredQty =
+          editingOrder && editingOrder.status === "Delivered"
+            ? origItemsList
+                .filter((o: any) => String(o?.product_id || "") === String(prodId))
+                .reduce((s: number, o: any) => s + Math.max(0, Number(o?.quantity || 0)), 0)
+            : 0;
+        const otherReserved = reservedMap.get(String(prodId)) || 0;
+        const availableStock = Math.max(0, baseStock + origDeliveredQty - otherReserved);
 
         if (availableStock <= 0 || totalRequested > availableStock) {
-          toast.error(`Insufficient stock available for ${prodName}`);
+          toast.error(
+            `Insufficient available stock for ${prodName} (need ${totalRequested}, available ${availableStock}${
+              otherReserved > 0 ? `, ${otherReserved} reserved by other Pending/Approved orders` : ""
+            })`
+          );
           return;
         }
       }
@@ -790,7 +800,7 @@ export function OrdersPage() {
         // 1. Await direct Supabase update before modifying local state or notifying
         const cleanOrderUpdate = sanitizeOrderPayload({
           customer_id: orderFormData.customer_id,
-          status: orderFormData.status,
+          status: effectiveSubmittedStatus,
           order_date: orderFormData.order_date || editingOrder.order_date || new Date().toISOString(),
           delivery_date: formattedDeliveryDate,
           notes: orderFormData.notes?.trim() || null,
@@ -830,16 +840,23 @@ export function OrdersPage() {
             sku_code: it.sku_code,
           });
           const itemId: string = (it.id && isValidUuid(it.id)) ? (it.id as string) : generateUuid();
+          const qty = Math.max(1, Math.round(Number(it.quantity) || 1));
+          const uPrice = Math.max(0, r2(Number(it.unit_price) || 0));
+          const disc = Math.max(0, r2(Number(it.discount) || 0));
+          const prodCost = prodInfo.product
+            ? Math.max(0, r2(Number((prodInfo.product as any).purchase_cost || prodInfo.product.distributor_price || 0)))
+            : Math.max(0, r2(Number(it.purchase_cost || 0)));
           return {
             id: itemId,
             order_id: editingOrder.id,
             product_id: it.product_id,
             product_name: prodInfo.hasPreservedName ? prodInfo.name : (it.product_name || null),
             sku_code: prodInfo.sku_code || it.sku_code || null,
-            quantity: Math.max(1, Math.round(Number(it.quantity) || 1)),
-            unit_price: r2(Number(it.unit_price) || 0),
-            discount: r2(Number(it.discount) || 0),
-            subtotal: r2(Number(it.subtotal) || 0),
+            purchase_cost: prodCost > 0 ? prodCost : null,
+            quantity: qty,
+            unit_price: uPrice,
+            discount: disc,
+            subtotal: Math.max(0, r2((uPrice - disc) * qty)),
             price_tier: it.price_tier || "Custom",
             created_at: editingOrder.created_at,
             product: prodInfo.product || null,
@@ -854,6 +871,7 @@ export function OrdersPage() {
               product_id: it.product_id,
               product_name: it.product_name || it.product?.name || null,
               sku_code: it.sku_code || it.product?.sku_code || null,
+              purchase_cost: it.purchase_cost ?? null,
               quantity: it.quantity,
               unit_price: it.unit_price,
               discount: it.discount,
@@ -866,9 +884,12 @@ export function OrdersPage() {
             itemsErr &&
             (itemsErr.code === "PGRST204" ||
               String(itemsErr.message || "").includes("product_name") ||
-              String(itemsErr.message || "").includes("sku_code"))
+              String(itemsErr.message || "").includes("sku_code") ||
+              String(itemsErr.message || "").includes("purchase_cost"))
           ) {
-            const legacyItemsPayload = dbItemsPayload.map(({ product_name: _pn, sku_code: _sk, ...rest }) => rest);
+            const legacyItemsPayload = dbItemsPayload.map(
+              ({ product_name: _pn, sku_code: _sk, purchase_cost: _pc, ...rest }) => rest
+            );
             const retryRes = await supabase.from("order_items").insert(legacyItemsPayload);
             itemsErr = retryRes.error;
           }
@@ -878,10 +899,31 @@ export function OrdersPage() {
           }
         }
 
-        // 3. Handle linked collection if additional cash payment was made
+        // 3. Handle linked collection adjustments (both positive additional cash AND reductions, plus customer reassignment - CALC-08)
         let createdEditCollection: Collection | null = null;
+        let updatedColsAfterEdit: Collection[] = getCollections();
+
+        // If customer_id changed on edit, reassign linked collections to the new customer in Supabase & local cache
+        const customerChangedOnEdit = Boolean(
+          editingOrder.customer_id &&
+            orderFormData.customer_id &&
+            String(editingOrder.customer_id) !== String(orderFormData.customer_id)
+        );
+        if (customerChangedOnEdit && existingLinkedOrderCols.length > 0) {
+          const linkedIds = existingLinkedOrderCols.map((c: any) => c.id).filter(Boolean);
+          if (linkedIds.length > 0) {
+            await supabase
+              .from("collections")
+              .update({ customer_id: orderFormData.customer_id })
+              .in("id", linkedIds);
+            updatedColsAfterEdit = updatedColsAfterEdit.map((c: any) =>
+              linkedIds.includes(c.id) ? { ...c, customer_id: orderFormData.customer_id, customer: customer || c.customer } : c
+            );
+          }
+        }
+
         if (paidDiff > 0) {
-          const colNumber = generateCollectionNumber(getCollections());
+          const colNumber = generateCollectionNumber(updatedColsAfterEdit);
           const colId = generateUuid();
           const colCreatedIso = new Date().toISOString();
           const preEditBal = orderFormData.customer_id
@@ -926,21 +968,50 @@ export function OrdersPage() {
               remainingDue: remBalAfterPay,
             };
           }
+        } else if (paidDiff < 0 && existingLinkedOrderCols.length > 0) {
+          // User lowered paid_amount on edit: reduce/remove non-handover linked collections LIFO so customer ledger stays synced
+          let remainingToReduce = Math.abs(paidDiff);
+          const adjustableCols = [...existingLinkedOrderCols]
+            .filter((c: any) => !c.handover_id && String(c.status || "").toUpperCase() !== "VERIFIED")
+            .sort((a: any, b: any) => new Date(b.created_at || b.collection_date || 0).getTime() - new Date(a.created_at || a.collection_date || 0).getTime());
+
+          for (const col of adjustableCols) {
+            if (remainingToReduce <= 0.005) break;
+            const colAmt = r2(Number(col.amount || 0));
+            if (colAmt <= remainingToReduce + 0.005) {
+              const { error: delColErr } = await supabase.from("collections").delete().eq("id", col.id);
+              if (!delColErr) {
+                updatedColsAfterEdit = updatedColsAfterEdit.filter((c: any) => c.id !== col.id);
+                remainingToReduce = r2(Math.max(0, remainingToReduce - colAmt));
+              }
+            } else {
+              const reducedAmt = r2(colAmt - remainingToReduce);
+              const { error: updColErr } = await supabase.from("collections").update({ amount: reducedAmt }).eq("id", col.id);
+              if (!updColErr) {
+                updatedColsAfterEdit = updatedColsAfterEdit.map((c: any) =>
+                  c.id === col.id ? { ...c, amount: reducedAmt } : c
+                );
+                remainingToReduce = 0;
+              }
+            }
+          }
         }
 
-        // 4. Stock adjustments if delivered
+        // 4. Stock adjustments + audit stock_transactions log if Delivered (CALC-15)
         const wasDelivered = editingOrder.status === "Delivered";
-        const isDelivered = orderFormData.status === "Delivered";
+        const isDelivered = effectiveSubmittedStatus === "Delivered";
         if (wasDelivered || isDelivered) {
           const oldItemQtyMap = new Map<string, number>();
           editingOrder.order_items?.forEach((it) => {
             oldItemQtyMap.set(it.product_id, (oldItemQtyMap.get(it.product_id) || 0) + Number(it.quantity || 0));
           });
           const newItemQtyMap = new Map<string, number>();
-          orderFormData.items.forEach((it) => {
+          newItemsList.forEach((it) => {
             newItemQtyMap.set(it.product_id, (newItemQtyMap.get(it.product_id) || 0) + Number(it.quantity || 0));
           });
 
+          const editTxs: StockTransaction[] = [];
+          const nowTxIso = new Date().toISOString();
           const allProductIds = new Set([...oldItemQtyMap.keys(), ...newItemQtyMap.keys()]);
           allProductIds.forEach((prodId) => {
             const prevDeducted = wasDelivered ? (oldItemQtyMap.get(prodId) || 0) : 0;
@@ -948,8 +1019,31 @@ export function OrdersPage() {
             const diff = nextDeducted - prevDeducted;
             if (diff !== 0) {
               adjustProductStock(prodId, -diff, "Main Warehouse");
+              const prodObj = products.find((p) => p.id === prodId);
+              editTxs.push({
+                id: generateUuid(),
+                product_id: prodId,
+                transaction_type: diff > 0 ? "Stock Out" : "Stock In",
+                quantity: Math.abs(diff),
+                from_warehouse: "Main",
+                to_warehouse: "Main",
+                reference: editingOrder.order_number,
+                notes: `Order ${editingOrder.order_number} edited (${diff > 0 ? "additional delivery deduction" : "delivery stock restored"})`,
+                performed_by: profile?.id ?? null,
+                transaction_date: nowTxIso,
+                product: prodObj,
+              });
             }
           });
+          if (editTxs.length > 0) {
+            const existingTx = getLocalData<StockTransaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
+            setLocalData(STORAGE_KEYS.TRANSACTIONS, [...editTxs, ...(Array.isArray(existingTx) ? existingTx : [])]);
+            const dbEditTxs = editTxs.map((tx) => sanitizeStockTxPayload({ ...tx, product: undefined }, true));
+            await supabase.from("stock_transactions").insert(dbEditTxs).then(undefined, (err) => {
+              console.warn("Supabase edit order stock_transactions insert notice:", err);
+            });
+          }
+          setProducts(getProducts());
         }
 
         // 5. Update local state & storage FIRST so ledger recalculation includes the updated order & collection
@@ -966,7 +1060,7 @@ export function OrdersPage() {
           customer_id: orderFormData.customer_id,
           sales_rep_id: editingOrder.sales_rep_id || profile?.id || user?.id || null,
           sales_rep_name: currentOfficerName,
-          status: (orderFormData.status || editingOrder.status) as any,
+          status: effectiveSubmittedStatus as any,
           delivery_date: formattedDeliveryDate,
           notes: sanitizeFormulaInput(orderFormData.notes) || null,
           discount: r2(Number(orderFormData.discount || 0)),
@@ -986,13 +1080,13 @@ export function OrdersPage() {
         const nextStoredOrders = storedOrders.map((item) => (item.id === editingOrder.id ? updatedOrderRecord : item));
         saveOrders(nextStoredOrders);
 
-        let nextStoredCols = getCollections();
+        let nextStoredCols = updatedColsAfterEdit;
         if (createdEditCollection) {
           nextStoredCols = deduplicateCollections([createdEditCollection, ...nextStoredCols]);
-          saveCollections(nextStoredCols);
         }
+        saveCollections(nextStoredCols);
 
-        // 6. Recalculate master customer ledger with updated orders & collections and persist to Supabase
+        // 6. Recalculate master customer ledger (for BOTH new customer and old customer if reassigned - CALC-08)
         if (orderFormData.customer_id) {
           const ledgerRes = recalculateCustomerLedger(
             orderFormData.customer_id,
@@ -1009,6 +1103,23 @@ export function OrdersPage() {
             })
             .eq("id", orderFormData.customer_id);
         }
+        if (customerChangedOnEdit && editingOrder.customer_id) {
+          const oldLedgerRes = recalculateCustomerLedger(
+            editingOrder.customer_id,
+            nextStoredOrders,
+            nextStoredCols,
+            { persist: true }
+          );
+          await supabase
+            .from("customers")
+            .update({
+              current_due: oldLedgerRes.currentDue,
+              due_status: oldLedgerRes.dueStatus,
+              updated_at: new Date().toISOString(),
+            })
+            .eq("id", editingOrder.customer_id);
+        }
+        setCustomers(getCustomers());
 
         dispatchGlobalStateUpdate({ customerId: orderFormData.customer_id, type: "order_updated" });
         toast.success(t("updated") || "Order updated successfully");
@@ -1065,23 +1176,30 @@ export function OrdersPage() {
           return;
         }
 
-        // 2. Direct Supabase Order Items Insertion (with product_name/sku_code snapshot & pre-migration fallback)
+        // 2. Direct Supabase Order Items Insertion (with product_name/sku_code/purchase_cost snapshot & pre-migration fallback)
         const cleanItemsList = orderFormData.items.map((it: any) => {
           const prodInfo = resolveOrderProduct(it.product, it.product_id, Array.isArray(products) ? products : [], {
             product_name: it.product_name,
             sku_code: it.sku_code,
           });
           const itemId = generateUuid();
+          const qty = Math.max(1, Math.round(Number(it.quantity) || 1));
+          const uPrice = Math.max(0, r2(Number(it.unit_price) || 0));
+          const disc = Math.max(0, r2(Number(it.discount) || 0));
+          const prodCost = prodInfo.product
+            ? Math.max(0, r2(Number((prodInfo.product as any).purchase_cost || prodInfo.product.distributor_price || 0)))
+            : Math.max(0, r2(Number(it.purchase_cost || 0)));
           return {
             id: itemId,
             order_id: realOrderId,
             product_id: it.product_id,
             product_name: prodInfo.hasPreservedName ? prodInfo.name : (it.product_name || null),
             sku_code: prodInfo.sku_code || it.sku_code || null,
-            quantity: Math.max(1, Math.round(Number(it.quantity) || 1)),
-            unit_price: r2(Number(it.unit_price) || 0),
-            discount: r2(Number(it.discount) || 0),
-            subtotal: r2(Number(it.subtotal) || 0),
+            purchase_cost: prodCost > 0 ? prodCost : null,
+            quantity: qty,
+            unit_price: uPrice,
+            discount: disc,
+            subtotal: Math.max(0, r2((uPrice - disc) * qty)),
             price_tier: it.price_tier || "Custom",
             created_at: new Date().toISOString(),
             product: prodInfo.product || null,
@@ -1096,6 +1214,7 @@ export function OrdersPage() {
               product_id: it.product_id,
               product_name: it.product_name || it.product?.name || null,
               sku_code: it.sku_code || it.product?.sku_code || null,
+              purchase_cost: it.purchase_cost ?? null,
               quantity: it.quantity,
               unit_price: it.unit_price,
               discount: it.discount,
@@ -1108,9 +1227,12 @@ export function OrdersPage() {
             itemsErr &&
             (itemsErr.code === "PGRST204" ||
               String(itemsErr.message || "").includes("product_name") ||
-              String(itemsErr.message || "").includes("sku_code"))
+              String(itemsErr.message || "").includes("sku_code") ||
+              String(itemsErr.message || "").includes("purchase_cost"))
           ) {
-            const legacyItemsPayload = dbItemsPayload.map(({ product_name: _pn, sku_code: _sk, ...rest }) => rest);
+            const legacyItemsPayload = dbItemsPayload.map(
+              ({ product_name: _pn, sku_code: _sk, purchase_cost: _pc, ...rest }) => rest
+            );
             const retryRes = await supabase.from("order_items").insert(legacyItemsPayload);
             itemsErr = retryRes.error;
           }
@@ -1172,14 +1294,36 @@ export function OrdersPage() {
           };
         }
 
-        // 4. Stock reduction if delivered
+        // 4. Stock reduction + audit stock_transactions log if created directly as Delivered (CALC-15)
         if (effectiveStatus === "Delivered") {
-          orderFormData.items.forEach((it) => {
-            const qty = Number(it.quantity || 0);
-            if (qty > 0) {
-              adjustProductStock(it.product_id, -qty, "Main Warehouse");
-            }
+          const perProductQty = new Map<string, number>();
+          cleanItemsList.forEach((it) => {
+            perProductQty.set(it.product_id, (perProductQty.get(it.product_id) || 0) + it.quantity);
           });
+          perProductQty.forEach((qty, pid) => {
+            if (qty > 0) adjustProductStock(pid, -qty, "Main Warehouse");
+          });
+          const nowTxIso = new Date().toISOString();
+          const deliveredTxs: StockTransaction[] = cleanItemsList.map((it) => ({
+            id: generateUuid(),
+            product_id: it.product_id,
+            transaction_type: "Stock Out" as const,
+            quantity: it.quantity,
+            from_warehouse: "Main",
+            to_warehouse: "Main",
+            reference: orderNumber,
+            notes: `Order ${orderNumber} created as Delivered`,
+            performed_by: repId,
+            transaction_date: nowTxIso,
+            product: it.product || undefined,
+          }));
+          const existingTx = getLocalData<StockTransaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
+          setLocalData(STORAGE_KEYS.TRANSACTIONS, [...deliveredTxs, ...(Array.isArray(existingTx) ? existingTx : [])]);
+          const dbDeliveredTxs = deliveredTxs.map((tx) => sanitizeStockTxPayload({ ...tx, product: undefined }, true));
+          await supabase.from("stock_transactions").insert(dbDeliveredTxs).then(undefined, (err) => {
+            console.warn("Supabase delivered order stock_transactions insert notice:", err);
+          });
+          setProducts(getProducts());
         }
 
         // 5. Update local state & storage FIRST so ledger recalculation includes the new order & collection

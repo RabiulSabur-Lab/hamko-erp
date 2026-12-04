@@ -23,6 +23,7 @@ import { toast } from "sonner";
 import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import { supabase } from "@/lib/supabase";
 import { generateUuid, isValidUuid } from "@/lib/payloadSanitizer";
+import { getDhakaDateKey, getDhakaTodayDateKey } from "@/lib/utils";
 import { printElementOrDocument } from "@/lib/export";
 import {
   STORAGE_KEYS,
@@ -76,19 +77,40 @@ export function EveningHandoverModal({
   const targetOfficerEmail = String(profile?.email || user?.email || "").toLowerCase().trim();
   const targetOfficerName = String(profile?.full_name || "").toLowerCase().trim();
 
-  // 1. Gather all un-handed-over collections from today strictly isolated to the target officer
+  const [dbPendingHandovers, setDbPendingHandovers] = useState<HandoverRecord[]>([]);
+
+  // 1. Gather all un-handed-over collections from today (Asia/Dhaka +06:00) strictly isolated to the target officer
+  //    CALC-19: Also cross-check all PENDING_VERIFICATION / VERIFIED handovers' collection_ids so zero collections are double-counted
   const myTodayCollections: Collection[] = useMemo(() => {
     const list = getCollections();
-    const todayStr = new Date().toDateString();
+    const todayDhaka = getDhakaTodayDateKey();
+
+    const lockedCollectionIds = new Set<string>();
+    const localHandovers = getLocalData<HandoverRecord[]>(STORAGE_KEYS.HANDOVERS, []);
+    const allKnownHandovers = [...(Array.isArray(localHandovers) ? localHandovers : []), ...dbPendingHandovers];
+    for (const h of allKnownHandovers) {
+      if (!h) continue;
+      const hSt = String(h.status || "").toUpperCase();
+      if (hSt === "PENDING_VERIFICATION" || hSt === "VERIFIED") {
+        if (Array.isArray(h.collection_ids)) {
+          h.collection_ids.forEach((cid) => lockedCollectionIds.add(String(cid).trim()));
+        }
+      }
+    }
 
     return list.filter((c: any) => {
       // Exclude collections already locked into a pending or verified handover
-      if (c.handover_id || c.status === "PENDING_VERIFICATION" || c.status === "VERIFIED") {
+      if (
+        c.handover_id ||
+        c.status === "PENDING_VERIFICATION" ||
+        c.status === "VERIFIED" ||
+        lockedCollectionIds.has(String(c.id || "").trim())
+      ) {
         return false;
       }
 
       const colDate = c.collection_date || c.created_at;
-      const isToday = colDate ? new Date(colDate).toDateString() === todayStr : false;
+      const isToday = colDate ? getDhakaDateKey(colDate) === todayDhaka : false;
       if (!isToday) return false;
 
       // Ownership filter: match strictly on collected_by / officer ID
@@ -110,62 +132,74 @@ export function EveningHandoverModal({
 
       return !targetOfficerId;
     });
-  }, [open, targetOfficerId, targetOfficerEmail, targetOfficerName, generatedSlip]);
+  }, [open, targetOfficerId, targetOfficerEmail, targetOfficerName, generatedSlip, dbPendingHandovers]);
 
-  // Breakdown by payment method strictly from myTodayCollections
+  // CALC-19: Breakdown by payment method separating Cash, Mobile Banking (bKash/MFS), Cheque, AND Bank Transfer
   const summary = useMemo(() => {
     let cash = 0;
     let bkash = 0;
     let cheque = 0;
+    let bankTransfer = 0;
 
     myTodayCollections.forEach((c) => {
       const amt = Number(c.amount) || 0;
       const method = (c.payment_method || "").toLowerCase();
       if (method.includes("cash")) {
         cash += amt;
-      } else if (method.includes("mobile") || method.includes("bkash") || method.includes("nagad")) {
+      } else if (method.includes("mobile") || method.includes("bkash") || method.includes("nagad") || method.includes("rocket") || method.includes("mfs")) {
         bkash += amt;
-      } else {
+      } else if (method.includes("cheque") || method.includes("check")) {
         cheque += amt;
+      } else {
+        bankTransfer += amt;
       }
     });
 
-    const total = cash + bkash + cheque;
+    const total = cash + bkash + cheque + bankTransfer;
     return {
       cash,
       bkash,
       cheque,
+      bankTransfer,
+      chequeAndBank: cheque + bankTransfer,
       total,
       count: myTodayCollections.length,
     };
   }, [myTodayCollections]);
 
-  const [dbPendingHandovers, setDbPendingHandovers] = useState<HandoverRecord[]>([]);
-
   useEffect(() => {
-    if (!open || !canVerifyHandover) {
+    if (!open) {
       setDbPendingHandovers([]);
       return;
     }
     let isMounted = true;
-    void supabase
+    const baseQuery = supabase
       .from("handovers")
-      .select("id, handover_number, officer_id, officer_name, session_date, total_amount, cash_amount, bkash_amount, cheque_amount, status, collection_ids, created_at, verified_at, verified_by")
-      .eq("status", "PENDING_VERIFICATION")
-      .then(({ data, error }) => {
+      .select("id, handover_number, officer_id, officer_name, session_date, total_amount, cash_amount, bkash_amount, cheque_amount, status, collection_ids, created_at, verified_at, verified_by");
+
+    const scopedQuery = canVerifyHandover
+      ? baseQuery.in("status", ["PENDING_VERIFICATION", "VERIFIED"]).order("created_at", { ascending: false }).limit(200)
+      : targetOfficerId && isValidUuid(targetOfficerId)
+      ? baseQuery.eq("officer_id", targetOfficerId).in("status", ["PENDING_VERIFICATION", "VERIFIED"]).order("created_at", { ascending: false }).limit(50)
+      : null;
+
+    if (scopedQuery) {
+      void scopedQuery.then(({ data, error }) => {
         if (!error && Array.isArray(data) && isMounted) {
           setDbPendingHandovers(data as HandoverRecord[]);
         }
       });
+    }
     return () => {
       isMounted = false;
     };
-  }, [open, generatedSlip, canVerifyHandover]);
+  }, [open, generatedSlip, canVerifyHandover, targetOfficerId]);
 
   // Gather existing pending handovers (restricted to authorized Cashier / Admin / Manager)
   const pendingHandovers: HandoverRecord[] = useMemo(() => {
     if (!canVerifyHandover) return [];
-    if (dbPendingHandovers.length > 0) return dbPendingHandovers;
+    const pendingRemote = dbPendingHandovers.filter((h) => h.status === "PENDING_VERIFICATION");
+    if (pendingRemote.length > 0) return pendingRemote;
     const records = getLocalData<HandoverRecord[]>(STORAGE_KEYS.HANDOVERS, []);
     return records.filter((h) => h.status === "PENDING_VERIFICATION");
   }, [dbPendingHandovers, open, generatedSlip, canVerifyHandover]);
@@ -191,7 +225,7 @@ export function EveningHandoverModal({
     setSubmittingSlip(true);
     try {
       const pin = generate4DigitPin();
-      const dateCode = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+      const dateCode = getDhakaTodayDateKey().replace(/-/g, "");
       const handoverNum = `HO-${dateCode}-${Math.floor(100 + Math.random() * 900)}`;
 
       const officerDisplayName =
@@ -209,7 +243,7 @@ export function EveningHandoverModal({
         total_amount: summary.total,
         cash_amount: summary.cash,
         bkash_amount: summary.bkash,
-        cheque_amount: summary.cheque,
+        cheque_amount: summary.chequeAndBank,
         verification_pin: pin,
         status: "PENDING_VERIFICATION",
         collection_ids: myTodayCollections.map((c) => c.id),
@@ -472,8 +506,13 @@ export function EveningHandoverModal({
                     <span className="text-xs font-semibold">Cheque / Bank</span>
                   </div>
                   <p className="text-lg font-bold mt-1 text-blue-800 dark:text-blue-300">
-                    ৳{formatCurrency(summary.cheque)}
+                    ৳{formatCurrency(summary.chequeAndBank)}
                   </p>
+                  {summary.bankTransfer > 0 && summary.cheque > 0 && (
+                    <p className="text-[10px] text-blue-700/80 dark:text-blue-300/80 mt-0.5">
+                      Chq: ৳{formatCurrency(summary.cheque)} · Bank: ৳{formatCurrency(summary.bankTransfer)}
+                    </p>
+                  )}
                 </CardContent>
               </Card>
 

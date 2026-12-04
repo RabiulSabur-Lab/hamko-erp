@@ -13,7 +13,7 @@ import type {
   ProcurementAuditLog,
 } from '../types';
 import { supabase, SUPABASE_URL } from "@/lib/supabase";
-import { formatCurrency } from "@/lib/utils";
+import { formatCurrency, getDhakaDateKey, getDhakaTodayDateKey, parseDhakaDateTimeToIso } from "@/lib/utils";
 import {
   generateUuid,
   isValidUuid,
@@ -75,13 +75,100 @@ export {
 };
 
 /**
- * 100% precision 2-decimal financial rounding helper
+ * 100% precision 2-decimal financial rounding helper (symmetric for positive & negative values)
  */
 export function r2(val: number | string | null | undefined): number {
   if (val === null || val === undefined || val === "") return 0;
   const n = Number(val);
   if (!Number.isFinite(n) || isNaN(n)) return 0;
-  return Math.round((n + Number.EPSILON) * 100) / 100;
+  const rounded = Math.round((n + Math.sign(n) * Number.EPSILON) * 100) / 100;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+/**
+ * Extracts effective settlement discount from a collection row, supporting both the dedicated
+ * `settlement_discount` column and a pre-migration `[SETTLEMENT_DISCOUNT:amount]` notes tag.
+ */
+export function getEffectiveSettlementDiscount(c: any): number {
+  if (!c) return 0;
+  const direct = Number(c.settlement_discount || 0);
+  if (Number.isFinite(direct) && direct > 0) return r2(direct);
+  const notesStr = String(c.notes || "");
+  const m = notesStr.match(/\[SETTLEMENT_DISCOUNT:([0-9]+(?:\.[0-9]+)?)(?:\|[^\]]*)?\]/i);
+  if (m && m[1]) {
+    const parsed = Number(m[1]);
+    if (Number.isFinite(parsed) && parsed > 0) return r2(parsed);
+  }
+  return 0;
+}
+
+/**
+ * Identifies non-cash Settlement Discount expense records so they NEVER distort Cash & Bank balances.
+ */
+export function isSettlementDiscountExpense(e: any): boolean {
+  if (!e) return false;
+  const cat = String(e.category || "").trim().toLowerCase();
+  if (cat === "settlement discount" || cat === "settlement_discount" || cat === "discount waiver") {
+    return true;
+  }
+  const desc = String(e.description || "").trim().toLowerCase();
+  return desc.startsWith("settlement discount / waiver");
+}
+
+/**
+ * Non-destructive order line-item deduplicator (CALC-16):
+ * Removes ONLY true duplicate rows sharing the same non-empty `id` (e.g., from redundant joins/merges).
+ * NEVER drops distinct legitimate line items that happen to share `product_id`, `unit_price`, or `price_tier`.
+ */
+export function deduplicateOrderItems<T extends { id?: string | null; _rowId?: string | null }>(items: T[]): T[] {
+  if (!items || !Array.isArray(items)) return [];
+  const seenIds = new Set<string>();
+  return items.filter((it) => {
+    if (!it) return false;
+    const rawId = it.id ? String(it.id).trim() : "";
+    if (!rawId) return true;
+    if (seenIds.has(rawId)) return false;
+    seenIds.add(rawId);
+    return true;
+  });
+}
+
+/**
+ * Computes aggregated per-product reserved stock across existing active unfulfilled orders
+ * (`Pending` and `Approved`), excluding `Draft`, `Cancelled`, `Delivered`, deleted orders,
+ * and an optional `excludeOrderId` (when editing an existing order).
+ */
+export function getProductReservedStockMap(
+  ordersList?: any[],
+  excludeOrderId?: string | null
+): Map<string, number> {
+  const allOrders = ordersList !== undefined ? ordersList : getOrders();
+  const deletedOrderIds = getDeletedIds(STORAGE_KEYS.DELETED_ORDERS);
+  const exId = excludeOrderId ? String(excludeOrderId).trim() : "";
+  const reserved = new Map<string, number>();
+
+  for (const o of Array.isArray(allOrders) ? allOrders : []) {
+    if (!o) continue;
+    const oId = String(o.id || "").trim();
+    if (oId && deletedOrderIds.has(oId)) continue;
+    if (exId && oId === exId) continue;
+    const status = String(o.status || "").trim();
+    if (status !== "Pending" && status !== "Approved") continue;
+
+    const rawItems: any[] = Array.isArray(o.order_items)
+      ? o.order_items
+      : Array.isArray(o.items)
+      ? o.items
+      : [];
+    const items = deduplicateOrderItems(rawItems);
+    for (const it of items) {
+      const pid = String(it?.product_id || "").trim();
+      const qty = Math.max(0, Number(it?.quantity || 0));
+      if (!pid || qty <= 0) continue;
+      reserved.set(pid, (reserved.get(pid) || 0) + qty);
+    }
+  }
+  return reserved;
 }
 
 export interface Customer {
@@ -675,20 +762,24 @@ export function adjustProductStock(
   });
   setLocalData(STORAGE_KEYS.PRODUCTS, updated);
 
-  // Sync warehouse inventory tracking if present
+  // Sync warehouse inventory tracking if present (CALC-02: update ONLY target warehouse delta, never overwrite single warehouse with total cross-warehouse stock)
   try {
-    const wh = warehouseName || "Main Warehouse";
+    const whRaw = warehouseName || "Main Warehouse";
+    const whDb = whRaw === "Main Warehouse" ? "Main" : whRaw;
     const inventoryList = getLocalData<any>(STORAGE_KEYS.INVENTORY, []);
     const invIdx = inventoryList.findIndex(
       (inv: any) =>
         String(inv.product_id) === String(productId) &&
-        (inv.warehouse === wh || inv.warehouse === "Main" || !inv.warehouse)
+        (inv.warehouse === whDb || inv.warehouse === whRaw || (whDb === "Main" && !inv.warehouse))
     );
+    let nextWhQty = updatedStock;
     if (invIdx >= 0) {
       const curInvQty = Number(inventoryList[invIdx].quantity) || 0;
+      nextWhQty = Math.max(0, Math.round(curInvQty + deltaQty));
       inventoryList[invIdx] = {
         ...inventoryList[invIdx],
-        quantity: Math.max(0, Math.round(curInvQty + deltaQty)),
+        warehouse: whDb,
+        quantity: nextWhQty,
         updated_at: now,
         _modifiedAt: Date.now(),
       };
@@ -696,35 +787,35 @@ export function adjustProductStock(
       inventoryList.push({
         id: `inv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         product_id: productId,
-        warehouse: wh,
-        quantity: updatedStock,
+        warehouse: whDb,
+        quantity: nextWhQty,
         updated_at: now,
         _modifiedAt: Date.now(),
       });
     }
     setLocalData(STORAGE_KEYS.INVENTORY, inventoryList);
 
-    // Sync remote Supabase products table & inventory table
+    // Sync remote Supabase products table & target warehouse row in inventory table
     if (!options?.skipRemoteProductUpdate) {
       supabase
         .from("products")
         .update({ stock_quantity: updatedStock, updated_at: now })
         .eq("id", productId)
         .then(undefined, (err) => console.warn("Supabase product stock sync notice:", err));
-    }
 
-    supabase
-      .from("inventory")
-      .upsert(
-        {
-          product_id: productId,
-          warehouse: wh === "Main Warehouse" ? "Main" : wh,
-          quantity: updatedStock,
-          updated_at: now,
-        },
-        { onConflict: "product_id,warehouse" }
-      )
-      .then(undefined, (err) => console.warn("Supabase inventory sync notice:", err));
+      supabase
+        .from("inventory")
+        .upsert(
+          {
+            product_id: productId,
+            warehouse: whDb,
+            quantity: nextWhQty,
+            updated_at: now,
+          },
+          { onConflict: "product_id,warehouse" }
+        )
+        .then(undefined, (err) => console.warn("Supabase inventory sync notice:", err));
+    }
   } catch (e) {
     console.warn("Stock sync notice:", e);
   }
@@ -2744,13 +2835,21 @@ export function reconcileInventoryWithRemote(
   const currentLocal = getLocalData<any[]>(STORAGE_KEYS.INVENTORY, []);
   const validRemote = (Array.isArray(remoteInv) ? remoteInv : []).filter((i) => Boolean(i && (i.id || i.product_id)));
 
+  // CALC-02: Preserve multi-warehouse rows by keying on (product_id + warehouse) instead of product_id alone
+  const makeInvKey = (item: any): string => {
+    const pid = item?.product_id ? String(item.product_id).trim() : "";
+    const wh = String(item?.warehouse || "Main").trim().toLowerCase().replace(/^main warehouse$/, "main");
+    return pid ? `${pid}::${wh}` : String(item?.id || "");
+  };
+
   const map = new Map<string, any>();
   (Array.isArray(currentLocal) ? currentLocal : []).forEach((item) => {
-    const key = String(item.product_id || item.id);
+    const key = makeInvKey(item);
     if (key) map.set(key, item);
   });
   for (const ri of validRemote) {
-    const key = String(ri.product_id || ri.id);
+    const key = makeInvKey(ri);
+    if (!key) continue;
     const existing = map.get(key);
     if (!existing || isRemoteAuthoritative(ri, existing)) {
       map.set(key, { ...(existing || {}), ...ri });
@@ -5136,8 +5235,8 @@ export function calculateCustomerDues(
     if (c.order_id && draftOrderIds.has(String(c.order_id).trim())) {
       return;
     }
-    // Exact cash amount collected plus any audited authorized settlement discount
-    const amt = Number(c.amount || 0) + Number(c.settlement_discount || 0);
+    // Exact cash amount collected plus any audited authorized settlement discount (column or fallback tag)
+    const amt = Number(c.amount || 0) + getEffectiveSettlementDiscount(c);
     const cId = String(c.customer_id || c.customer?.id || "").trim();
     if (cId) {
       colTotalsByCustId.set(cId, (colTotalsByCustId.get(cId) || 0) + amt);
@@ -5488,19 +5587,19 @@ export function getCustomerLedgerDetails(
       createdAtTimestamp,
       ref: c.collection_number || `COL-${String(c.id).slice(0, 8)}`,
       type: "COLLECTION",
-      amount: Number(c.amount || 0) + Number(c.settlement_discount || 0),
+      amount: Number(c.amount || 0) + getEffectiveSettlementDiscount(c),
       note: colNote,
       isCheque,
       chequeInfo: chequeDesc || undefined,
     });
   });
 
-  // BUG-014: Multi-tier deterministic sort order:
-  // 1. Linked Order & Collection: Linked Invoice always precedes its linked payment
-  // 2. Primary: Date/Timestamp ascending (normalized to Unix epoch ms via new Date(x.date).getTime())
-  // 3. Secondary (if dates match): Explicit entry type order (Opening -> INVOICE -> PAYMENT/COLLECTION/RETURN)
-  // 4. Tertiary: Created Timestamp ascending
-  // 5. Stable tiebreaker: ID ascending
+  // Deterministic, mathematically transitive chronological sort (Asia/Dhaka calendar day + type rank):
+  // 1. Primary: Asia/Dhaka calendar date (YYYY-MM-DD) ascending
+  //    (If a collection is explicitly linked to an order and backdated earlier than its order, clamp sortDay to the order's day)
+  // 2. Secondary (within same Dhaka day): Opening (0) -> Invoice (1) -> Collection/Payment/Return (2)
+  // 3. Tertiary: Creation timestamp ascending
+  // 4. Tiebreaker: ID ascending
   const getTypeRank = (t: string) => {
     const upper = (t || "").toUpperCase();
     if (upper === "OPENING" || upper === "OPENING BALANCE") return 0;
@@ -5509,45 +5608,47 @@ export function getCustomerLedgerDetails(
     return 3;
   };
 
-  rawItems.sort((a, b) => {
-    // 0. If an Invoice and Collection share the same order ID or reference, INVOICE ALWAYS GOES FIRST
-    const isOrderAndPaymentForSameOrderAtoB =
-      a.type === "INVOICE" &&
-      (b.type === "COLLECTION" || b.type === "PAYMENT") &&
-      Boolean(b.orderId && (b.orderId === a.id || b.orderId === a.orderId || b.orderId === a.ref));
-    if (isOrderAndPaymentForSameOrderAtoB) return -1;
-
-    const isOrderAndPaymentForSameOrderBtoA =
-      (a.type === "COLLECTION" || a.type === "PAYMENT") &&
-      b.type === "INVOICE" &&
-      Boolean(a.orderId && (a.orderId === b.id || a.orderId === b.orderId || a.orderId === b.ref));
-    if (isOrderAndPaymentForSameOrderBtoA) return 1;
-
-    // 1. Primary sort: Date/Timestamp ascending (Unix epoch ms)
-    const timeA = new Date(a.date).getTime() || a.dateTimestamp || 0;
-    const timeB = new Date(b.date).getTime() || b.dateTimestamp || 0;
-    const dayA = a.date ? a.date.slice(0, 10) : "";
-    const dayB = b.date ? b.date.slice(0, 10) : "";
-
-    // If different calendar days, sort strictly by date
-    if (dayA && dayB && dayA !== dayB) {
-      return timeA - timeB || dayA.localeCompare(dayB);
+  const invoiceDayByKey = new Map<string, string>();
+  for (const it of rawItems) {
+    if (it.type === "INVOICE") {
+      const dKey = getDhakaDateKey(it.date) || "";
+      if (it.id) invoiceDayByKey.set(String(it.id), dKey);
+      if (it.ref) invoiceDayByKey.set(String(it.ref).toUpperCase(), dKey);
     }
+  }
 
-    // 2. Secondary sort (if dates match): explicit entry type order (Invoice before Payment)
-    const rankDiff = getTypeRank(a.type) - getTypeRank(b.type);
-    if (rankDiff !== 0) return rankDiff;
-
-    // 3. Within same day and same type: Creation timestamp ascending
-    const createTimeA = a.createdAtTimestamp || timeA;
-    const createTimeB = b.createdAtTimestamp || timeB;
-    if (createTimeA !== createTimeB) {
-      return createTimeA - createTimeB;
+  const keyedItems = rawItems.map((item) => {
+    let sortDay = getDhakaDateKey(item.date) || "";
+    if ((item.type === "COLLECTION" || item.type === "PAYMENT") && item.orderId) {
+      const linkedOrdDay =
+        invoiceDayByKey.get(String(item.orderId)) ||
+        invoiceDayByKey.get(String(item.orderId).toUpperCase());
+      if (linkedOrdDay && sortDay && sortDay < linkedOrdDay) {
+        sortDay = linkedOrdDay;
+      }
     }
-
-    // 4. Stable tiebreaker: ID ascending
-    return (a.id || "").localeCompare(b.id || "");
+    return {
+      item,
+      sortDay,
+      typeRank: getTypeRank(item.type),
+      timeMs: item.createdAtTimestamp || item.dateTimestamp || 0,
+    };
   });
+
+  keyedItems.sort((a, b) => {
+    if (a.sortDay !== b.sortDay) {
+      return a.sortDay.localeCompare(b.sortDay);
+    }
+    if (a.typeRank !== b.typeRank) {
+      return a.typeRank - b.typeRank;
+    }
+    if (a.timeMs !== b.timeMs) {
+      return a.timeMs - b.timeMs;
+    }
+    return String(a.item.id || "").localeCompare(String(b.item.id || ""));
+  });
+
+  const sortedRawItems = keyedItems.map((k) => k.item);
 
   const openingBalance = r2(
     Number(
@@ -5580,7 +5681,7 @@ export function getCustomerLedgerDetails(
   }
 
   // BUG-014: Sequentially calculate running_balance AFTER sorting the consolidated timeline
-  for (const item of rawItems) {
+  for (const item of sortedRawItems) {
     if (item.type === "INVOICE") {
       const invAmt = r2(item.amount);
       balance = r2(balance + invAmt);
@@ -5639,7 +5740,8 @@ export function getCustomerLedgerDetails(
       if (Array.isArray(parsed) && parsed.length > 0) {
         let modified = false;
         const next = parsed.map((c: any) => {
-          if (String(c.id) === targetId || (targetName && String(c.name || "").trim().toLowerCase() === targetName)) {
+          // Strict ID matching ONLY (CALC-08): never overwrite other customers sharing the same name
+          if (String(c.id) === targetId) {
             modified = true;
             return {
               ...c,
@@ -5732,8 +5834,30 @@ export function getCustomerCurrentBalance(
 
   if (options?.excludeOrderId) {
     const exId = String(options.excludeOrderId).trim();
+    const excludedOrderObj = (Array.isArray(effectiveOrders) ? effectiveOrders : []).find(
+      (o: any) => String(o?.id || "").trim() === exId
+    );
+    const exOrderNumUpper = excludedOrderObj?.order_number
+      ? String(excludedOrderObj.order_number).trim().toUpperCase()
+      : "";
+
     effectiveOrders = (Array.isArray(effectiveOrders) ? effectiveOrders : []).filter(
       (o: any) => String(o?.id || "").trim() !== exId
+    );
+
+    // CALC-06: Also exclude collections linked to the excluded order so editing a partially paid
+    // order NEVER turns its own linked payment into synthetic availableAdvance credit!
+    effectiveCollections = (Array.isArray(effectiveCollections) ? effectiveCollections : []).filter(
+      (c: any) => {
+        if (!c) return false;
+        const cOrdId = String(c.order_id || "").trim();
+        if (cOrdId && cOrdId === exId) return false;
+        if (exOrderNumUpper) {
+          const cRef = String(c.reference || "").trim().toUpperCase();
+          if (cRef && cRef === exOrderNumUpper) return false;
+        }
+        return true;
+      }
     );
   }
 
@@ -5828,18 +5952,7 @@ export function getOrderLedgerBalanceSnapshot(
   }
 
   const rawItems: any[] = order.order_items ?? order.items ?? [];
-  const seenItems = new Set<string>();
-  const dedupedItems = (Array.isArray(rawItems) ? rawItems : []).filter((it: any) => {
-    if (!it) return false;
-    const key = it.product_id
-      ? `${it.product_id}-${it.unit_price}-${it.price_tier || "Custom"}`
-      : it.id
-      ? String(it.id)
-      : `${it.quantity}-${it.unit_price}`;
-    if (seenItems.has(key)) return false;
-    seenItems.add(key);
-    return true;
-  });
+  const dedupedItems = deduplicateOrderItems(Array.isArray(rawItems) ? rawItems : []);
 
   const lineItemTotal = r2(dedupedItems.reduce((s: number, it: any) => s + Number(it.subtotal || 0), 0));
   const discount = Math.max(0, r2(Number(order.discount || 0)));
@@ -5881,21 +5994,37 @@ export function getOrderLedgerBalanceSnapshot(
     // Exact signed balance immediately BEFORE this order was posted to the ledger
     previousBalance = r2(matchedEntry.runningBalance - entryOrderAmount);
 
-    // Sum ONLY genuine linked collections tied to this specific order_id (not prior unlinked advance deposits)
+    // Sum ONLY genuine same-day linked collections posted at/after this order in the ledger
+    // (prevents double-subtracting earlier receipts or pulling future weeks' payments into a historical invoice snapshot)
     const deletedColIds = getDeletedIds(STORAGE_KEYS.DELETED_COLLECTIONS);
     const validCols = deduplicateCollections(
       (Array.isArray(allCollections) ? allCollections : []).filter((c: any) => c && !deletedColIds.has(c.id))
     );
+    const orderDayKey = getDhakaDateKey(matchedEntry.date || order.order_date || order.created_at);
+    const matchedIdx = ledger.entries.indexOf(matchedEntry);
+    const ledgerEntryIndexById = new Map<string, number>();
+    ledger.entries.forEach((e, idx) => {
+      if (e.id) ledgerEntryIndexById.set(String(e.id).trim(), idx);
+    });
+
     const linkedCols = validCols.filter((c: any) => {
       const cOrderId = String(c.order_id || "").trim();
       const cRef = String(c.reference || "").trim().toUpperCase();
-      return Boolean(
+      const isLinked = Boolean(
         (orderIdStr && cOrderId && cOrderId === orderIdStr) ||
           (orderNumUpper && cRef && cRef === orderNumUpper)
       );
+      if (!isLinked) return false;
+      const cIdx = ledgerEntryIndexById.get(String(c.id || "").trim());
+      // Never subtract a collection that already preceded the order in previousBalance
+      if (cIdx !== undefined && matchedIdx >= 0 && cIdx < matchedIdx) return false;
+      // Scope historical invoice snapshot strictly to payments made on the invoice's Dhaka date
+      const colDayKey = getDhakaDateKey(c.collection_date || c.created_at);
+      if (orderDayKey && colDayKey && colDayKey > orderDayKey) return false;
+      return true;
     });
     cashPaidOnOrder = r2(
-      linkedCols.reduce((sum: number, c: any) => sum + Number(c.amount || 0) + Number(c.settlement_discount || 0), 0)
+      linkedCols.reduce((sum: number, c: any) => sum + Number(c.amount || 0) + getEffectiveSettlementDiscount(c), 0)
     );
   } else {
     // Draft / Cancelled / Unsaved Preview: use live signed closing balance from master ledger
@@ -5979,7 +6108,7 @@ export function getCollectionLedgerBalanceSnapshot(
   }
 
   const amountPaid = r2(Number(collection.amount || 0));
-  const settlementDiscount = r2(Number(collection.settlement_discount || 0));
+  const settlementDiscount = getEffectiveSettlementDiscount(collection);
   const totalCredit = r2(amountPaid + settlementDiscount);
 
   const targetCustomerId = String(collection.customer_id || collection.customer?.id || "").trim();
@@ -6830,61 +6959,37 @@ export function getNextSupplierPaymentNumber(): string {
  * Automatically normalizes legacy payment references to standard PAY-XXXX sequence
  * while preserving Cheque No and Bank Txn ID in dedicated fields.
  */
+/**
+ * Pure read of supplier payments (CALC-12: never mutates/re-numbers voucher IDs in localStorage on read,
+ * preventing expense deduplication breakage and duplicate cash outflows).
+ */
 export function getSupplierPayments(): SupplierPayment[] {
   const list = getLocalData<SupplierPayment[]>(STORAGE_KEYS.SUPPLIER_PAYMENTS, []);
   if (!Array.isArray(list)) return [];
+  const deletedPayIds = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS);
+  return list.filter((p) => p && !deletedPayIds.has(String(p.id)));
+}
 
-  let needsSync = false;
-  const nonDebit = list.filter(
-    (p) => p && p.payment_type !== "Debit Note" && !p.reference_no?.startsWith("DN-")
-  );
-
-  // Check if normalization is needed (e.g. random timestamps like PAY-790875 or missing PAY-XXXX)
-  nonDebit.forEach((p) => {
-    const match = (p.payment_number || "").match(/^PAY-\d{4}$/i);
-    if (!match) {
-      needsSync = true;
-    }
-  });
-
-  if (needsSync && typeof window !== "undefined" && window.localStorage) {
-    // Re-index non-debit payments chronologically so historical entries get stable PAY-0001, PAY-0002...
-    const sortedNonDebit = [...nonDebit].sort((a, b) => {
-      const tA = new Date(a.payment_date || a.created_at).getTime();
-      const tB = new Date(b.payment_date || b.created_at).getTime();
-      if (tA !== tB) return tA - tB;
-      return (a.created_at || "").localeCompare(b.created_at || "");
-    });
-
-    const normalizedMap = new Map<string, SupplierPayment>();
-    sortedNonDebit.forEach((p, idx) => {
-      const seqStr = `PAY-${String(idx + 1).padStart(4, "0")}`;
-      let finalTxnId = p.transaction_id;
-      let finalChequeNo = p.cheque_no;
-
-      if (p.reference_no && !p.reference_no.startsWith("PAY-") && !p.reference_no.startsWith("DN-")) {
-        if (p.payment_mode === "Cheque" && !finalChequeNo) {
-          finalChequeNo = p.reference_no;
-        } else if (!finalTxnId) {
-          finalTxnId = p.reference_no;
-        }
-      }
-
-      normalizedMap.set(p.id, {
-        ...p,
-        payment_number: seqStr,
-        reference_no: seqStr,
-        transaction_id: finalTxnId || p.transaction_id || null,
-        cheque_no: finalChequeNo || p.cheque_no || null,
-      });
-    });
-
-    const updatedList = list.map((p) => normalizedMap.get(p.id) || p);
-    setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, updatedList);
-    return updatedList;
+/**
+ * Generates a deterministic RFC-4122-shaped UUID from a stable seed string (CALC-12),
+ * preventing multi-device duplicate expense rows when mirroring supplier payments.
+ */
+export function deterministicUuid(seed: string): string {
+  const s = String(seed || "");
+  let h1 = 0xdeadbeef ^ s.length;
+  let h2 = 0x41c6ce57 ^ s.length;
+  let h3 = 0x9e3779b9 ^ s.length;
+  let h4 = 0x85ebca6b ^ s.length;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+    h3 = Math.imul(h3 ^ ch, 2246822519);
+    h4 = Math.imul(h4 ^ ch, 3266489917);
   }
-
-  return list;
+  const toHex = (n: number) => (n >>> 0).toString(16).padStart(8, "0");
+  const hex = `${toHex(h1)}${toHex(h2)}${toHex(h3)}${toHex(h4)}`;
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
 /**
@@ -7340,10 +7445,16 @@ export function syncSupplierPaymentsToExpenses(currentExpenses?: Expense[]): Exp
   });
 
   supplierPayments.forEach((sp) => {
+    const refStr = String(sp.reference_no || sp.payment_number || "").trim();
+    const notesStr = String(sp.notes || "").trim();
+    // CALC-12: Robust Debit Note detection even if cloud sync stripped `payment_type` or user chose a custom reference without `DN-`
     const isDebitNote =
       sp.payment_type === "Debit Note" ||
       sp.payment_mode === "Debit Note" ||
-      (sp.reference_no && sp.reference_no.startsWith("DN-"));
+      String((sp as any).payment_method || "").toLowerCase() === "debit_note" ||
+      /^DN-/i.test(refStr) ||
+      /\[DEBIT_NOTE\]/i.test(notesStr) ||
+      /purchase return|debit note/i.test(notesStr);
 
     if (isDebitNote) return;
 
@@ -7353,8 +7464,10 @@ export function syncSupplierPaymentsToExpenses(currentExpenses?: Expense[]): Exp
     const voucherRef = sp.payment_number || sp.reference_no || `PAY-${String(sp.id).slice(0, 6)}`;
     const voucherUpper = voucherRef.trim().toUpperCase();
     const legacyExpId = `exp-spay-${sp.id}`;
+    const deterministicExpId = deterministicUuid(`exp-spay:${sp.id}`);
     if (
       deletedExpIds.has(legacyExpId) ||
+      deletedExpIds.has(deterministicExpId) ||
       deletedExpIds.has(`sp-ref:${voucherUpper}`) ||
       deletedPayIds.has(String(sp.id)) ||
       deletedPayIds.has(voucherUpper)
@@ -7364,24 +7477,25 @@ export function syncSupplierPaymentsToExpenses(currentExpenses?: Expense[]): Exp
     const supplierName = sp.supplier_name || "Supplier";
     const expectedDesc = `Supplier Payment - ${supplierName} (${voucherRef})`;
 
-    // Check if already in expMap by legacyExpId or by voucher reference in description
+    // Check if already in expMap by deterministic UUID, legacy ID, or exact voucher reference
     const existingEntry = Array.from(expMap.values()).find(
       (e) =>
+        e.id === deterministicExpId ||
         e.id === legacyExpId ||
-        (e.category === "Supplier Payment" && e.description && e.description.includes(voucherRef))
+        (e.category === "Supplier Payment" &&
+          e.description &&
+          e.description.toUpperCase().includes(`(${voucherUpper})`))
     );
 
     if (existingEntry) {
       if (deletedExpIds.has(existingEntry.id)) return;
-      // Upgrade legacy non-UUID expense IDs in-place so future syncs succeed
       if (!isValidUuid(existingEntry.id)) {
-        const upgradedId = generateUuid();
         const upgradedExp: Expense = {
           ...existingEntry,
-          id: upgradedId,
+          id: deterministicExpId,
         };
         expMap.delete(existingEntry.id);
-        expMap.set(upgradedId, upgradedExp);
+        expMap.set(deterministicExpId, upgradedExp);
         hasChanges = true;
         try {
           const cleanExp = sanitizeExpensePayload(upgradedExp, true);
@@ -7397,21 +7511,20 @@ export function syncSupplierPaymentsToExpenses(currentExpenses?: Expense[]): Exp
     }
 
     const now = new Date().toISOString();
-    const newExpId = generateUuid();
     const newExp: Expense = {
-      id: newExpId,
+      id: deterministicExpId,
       category: "Supplier Payment",
       description: expectedDesc,
       amount: amount,
-      expense_date: sp.payment_date || (sp.created_at ? sp.created_at.slice(0, 10) : now.slice(0, 10)),
+      expense_date: sp.payment_date || (sp.created_at ? getDhakaDateKey(sp.created_at) : getDhakaTodayDateKey()),
       recorded_by: "Admin",
       notes: sp.notes || `Supplier payment via ${sp.payment_mode || "Cash"}`,
       created_at: sp.created_at || now,
     };
-    expMap.set(newExpId, newExp);
+    expMap.set(deterministicExpId, newExp);
     hasChanges = true;
 
-    // Sync to Supabase
+    // Sync to Supabase using deterministic UUID so multi-device syncs upsert the exact same row (zero duplicates)
     try {
       const cleanExp = sanitizeExpensePayload(newExp, true);
       supabase
@@ -7597,10 +7710,14 @@ export function saveSupplierDebitNote(data: {
   reason?: string;
   notes?: string;
   invoice_id?: string;
+  returnedItems?: Array<{ product_id: string; quantity: number }>;
 }): SupplierPayment {
   const existingPayments = getSupplierPayments();
   const dnNumber = data.reference_no?.trim() || generateDebitNoteNumber(existingPayments);
   const now = new Date().toISOString();
+  const rawNote = data.notes || data.reason || "Purchase Return / Debit Note";
+  // Embed [DEBIT_NOTE] marker so cloud sync never mistakes a custom-numbered Debit Note for a cash expense (CALC-12)
+  const taggedNotes = /\[DEBIT_NOTE\]/i.test(rawNote) ? rawNote : `[DEBIT_NOTE] ${rawNote}`;
 
   const debitNotePayment = saveSupplierPayment({
     id: data.id && isValidUuid(data.id) ? data.id : generateUuid(),
@@ -7608,44 +7725,53 @@ export function saveSupplierDebitNote(data: {
     supplier_id: data.supplier_id,
     supplier_name: data.supplier_name,
     amount: data.amount,
-    payment_mode: "Cash",
+    payment_mode: "Debit Note",
     payment_type: "Debit Note",
     reference_no: dnNumber,
-    payment_date: data.payment_date || now.slice(0, 10),
+    payment_date: data.payment_date || getDhakaTodayDateKey(),
     reason: data.reason || "Damaged goods return",
-    notes: data.notes || data.reason || "Purchase Return / Debit Note",
+    notes: taggedNotes,
     invoice_id: data.invoice_id,
   });
 
-  // Also mirror Debit Note as a Stock Out return transaction so it syncs across devices via stock_transactions
-  try {
-    const prods = getProducts();
-    const fallbackProdId = prods[0]?.id;
-    if (fallbackProdId && isValidUuid(fallbackProdId)) {
-      const dnTx = {
-        id: isValidUuid(debitNotePayment.id) ? debitNotePayment.id : generateUuid(),
-        product_id: fallbackProdId,
-        transaction_type: "Stock Out",
-        quantity: 1,
-        from_warehouse: "Main Warehouse",
-        to_warehouse: `Supplier Return: ${data.supplier_name}`,
-        reference: dnNumber,
-        notes: `Debit Note ${dnNumber} - Amount: ${data.amount} - ${data.notes || data.reason || "Purchase Return"}`,
-        transaction_date: data.payment_date || now,
-        created_at: now,
-      };
+  // CALC-09: NEVER log bogus qty=1 Stock Out on prods[0]!
+  // Only deduct real SKU stock when specific returned items & quantities are provided.
+  if (Array.isArray(data.returnedItems) && data.returnedItems.length > 0) {
+    try {
       const existingTx = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
-      if (!existingTx.some((t) => t && (t.id === dnTx.id || t.reference === dnNumber))) {
-        setLocalData(STORAGE_KEYS.TRANSACTIONS, [dnTx, ...existingTx], null, true);
+      const newTxs: any[] = [];
+      for (const ret of data.returnedItems) {
+        const pid = String(ret?.product_id || "").trim();
+        const qty = Math.max(0, Math.round(Number(ret?.quantity) || 0));
+        if (!pid || qty <= 0) continue;
+        adjustProductStock(pid, -qty, "Main Warehouse");
+        const dnTx = {
+          id: generateUuid(),
+          product_id: pid,
+          transaction_type: "Stock Out",
+          quantity: qty,
+          from_warehouse: "Main",
+          to_warehouse: `Supplier Return: ${data.supplier_name}`,
+          reference: dnNumber,
+          notes: `Debit Note ${dnNumber} - Returned ${qty} pcs - ${rawNote}`,
+          transaction_date: data.payment_date ? parseDhakaDateTimeToIso(data.payment_date) : now,
+          created_at: now,
+        };
+        newTxs.push(dnTx);
+        if (isValidUuid(pid)) {
+          const cleanDnTx = sanitizeStockTxPayload(dnTx, true);
+          supabase
+            .from("stock_transactions")
+            .upsert(cleanDnTx)
+            .then(undefined, () => {});
+        }
       }
-      const cleanDnTx = sanitizeStockTxPayload(dnTx, true);
-      supabase
-        .from("stock_transactions")
-        .upsert(cleanDnTx)
-        .then(undefined, () => {});
+      if (newTxs.length > 0) {
+        setLocalData(STORAGE_KEYS.TRANSACTIONS, [...newTxs, ...(Array.isArray(existingTx) ? existingTx : [])], null, true);
+      }
+    } catch {
+      // Non-critical
     }
-  } catch {
-    // Non-critical
   }
 
   return debitNotePayment;
@@ -7684,10 +7810,11 @@ export function recalculateSupplierBalances(): void {
     const opening = Number(sup.opening_balance || 0);
     const totalPurchased = supInvoices.reduce((s, i) => s + (Number(i.total_amount) || 0), 0);
     const totalPaid = supPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
-    const netPayable = r2(Math.max(0, opening + totalPurchased - totalPaid));
+    // CALC-17: Preserve exact signed net balance so supplier advances (< 0) are never silently erased
+    const signedPayable = r2(opening + totalPurchased - totalPaid);
     return {
       ...sup,
-      current_payable: netPayable,
+      current_payable: signedPayable,
     };
   });
 
@@ -7709,52 +7836,72 @@ export function recalculateSupplierBalances(): void {
 }
 
 /**
- * CRIT-002: Calculates historical supplier payables up to a given date (asOfDate / endDate).
- * Bounded strictly by purchase invoices and supplier payments recorded up to that date,
- * plus initial opening payable balance.
+ * CRIT-002 / CALC-13 / CALC-17: Calculates historical supplier payables & supplier advance deposits up to a given Dhaka date.
+ * Accepts optional cloud-fetched `(suppliers, invoices, payments)` so ReportsPage Balance Sheet never relies solely on localStorage!
  */
-export function calculateSupplierPayablesUpToDate(asOfDate?: string): {
+export function calculateSupplierPayablesUpToDate(
+  asOfDate?: string,
+  cloudData?: {
+    suppliers?: Supplier[];
+    purchaseInvoices?: PurchaseInvoice[];
+    supplierPayments?: SupplierPayment[];
+  }
+): {
   totalPayable: number;
+  totalSupplierAdvance: number;
+  netPayable: number;
   payableBySupplierId: Map<string, number>;
 } {
-  const suppliers = getSuppliers();
-  const allInvoices = getLocalData<PurchaseInvoice[]>(STORAGE_KEYS.PURCHASE_INVOICES, []);
-  const allPayments = getSupplierPayments();
+  const suppliers = cloudData?.suppliers !== undefined ? cloudData.suppliers : getSuppliers();
+  const allInvoices =
+    cloudData?.purchaseInvoices !== undefined
+      ? cloudData.purchaseInvoices
+      : getLocalData<PurchaseInvoice[]>(STORAGE_KEYS.PURCHASE_INVOICES, []);
+  const allPayments =
+    cloudData?.supplierPayments !== undefined ? cloudData.supplierPayments : getSupplierPayments();
 
-  const targetDate = asOfDate ? asOfDate.slice(0, 10) : "";
+  const targetDate = asOfDate ? getDhakaDateKey(asOfDate) : "";
   const payableBySupplierId = new Map<string, number>();
   let totalPayable = 0;
+  let totalSupplierAdvance = 0;
+  let netPayable = 0;
 
-  for (const sup of suppliers) {
+  for (const sup of Array.isArray(suppliers) ? suppliers : []) {
     const opening = Number(sup.opening_balance || 0);
 
     const supInvoices = (Array.isArray(allInvoices) ? allInvoices : []).filter((inv) => {
       if (!matchesSupplierRecord(inv, sup, suppliers.length)) return false;
       if (!targetDate) return true;
-      const d = (inv.invoice_date || inv.created_at || "").slice(0, 10);
+      const d = getDhakaDateKey(inv.invoice_date || inv.created_at);
       return !d || d <= targetDate;
     });
 
     const supPayments = (Array.isArray(allPayments) ? allPayments : []).filter((pay) => {
       if (!matchesSupplierRecord(pay, sup, suppliers.length)) return false;
       if (!targetDate) return true;
-      const d = (pay.payment_date || pay.created_at || "").slice(0, 10);
+      const d = getDhakaDateKey(pay.payment_date || pay.created_at);
       return !d || d <= targetDate;
     });
 
     const totalPurchased = supInvoices.reduce((s, i) => s + (Number(i.total_amount) || 0), 0);
     const totalPaid = supPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
-    const payable = r2(Math.max(0, opening + totalPurchased - totalPaid));
+    const signedBalance = r2(opening + totalPurchased - totalPaid);
 
-    payableBySupplierId.set(sup.id, payable);
-    totalPayable = r2(totalPayable + payable);
+    payableBySupplierId.set(sup.id, signedBalance);
+    netPayable = r2(netPayable + signedBalance);
+    if (signedBalance > 0) {
+      totalPayable = r2(totalPayable + signedBalance);
+    } else if (signedBalance < 0) {
+      totalSupplierAdvance = r2(totalSupplierAdvance + Math.abs(signedBalance));
+    }
   }
 
-  return { totalPayable, payableBySupplierId };
+  return { totalPayable, totalSupplierAdvance, netPayable, payableBySupplierId };
 }
 
 /**
- * Updates an existing Purchase Chalan (Invoice), syncs to Supabase, and recalculates running balances.
+ * Updates an existing Purchase Chalan (Invoice), reconciles real SKU stock deltas (CALC-09),
+ * syncs to Supabase, and recalculates running balances.
  */
 export function updatePurchaseInvoice(
   invoiceId: string,
@@ -7768,9 +7915,7 @@ export function updatePurchaseInvoice(
   const now = new Date().toISOString();
 
   let totalAmount = existing.total_amount;
-  if (updates.total_amount !== undefined) {
-    totalAmount = r2(Number(updates.total_amount) || 0);
-  } else if (updates.items && Array.isArray(updates.items)) {
+  if (updates.items && Array.isArray(updates.items) && updates.items.length > 0) {
     totalAmount = r2(
       updates.items.reduce(
         (s, it) =>
@@ -7780,6 +7925,56 @@ export function updatePurchaseInvoice(
         0
       )
     );
+  } else if (updates.total_amount !== undefined) {
+    totalAmount = r2(Number(updates.total_amount) || 0);
+  }
+
+  // CALC-09: Adjust real SKU stock quantities whenever Purchase Chalan line items/quantities change
+  if (updates.items && Array.isArray(updates.items)) {
+    const oldQtyByProduct = new Map<string, number>();
+    for (const it of Array.isArray(existing.items) ? existing.items : []) {
+      const pid = String((it as any)?.product_id || "").trim();
+      const q = Math.max(0, Math.round(Number((it as any)?.quantity) || 0));
+      if (pid && q > 0) oldQtyByProduct.set(pid, (oldQtyByProduct.get(pid) || 0) + q);
+    }
+
+    const newQtyByProduct = new Map<string, number>();
+    for (const it of updates.items) {
+      const pid = String((it as any)?.product_id || "").trim();
+      const q = Math.max(0, Math.round(Number((it as any)?.quantity) || 0));
+      if (pid && q > 0) newQtyByProduct.set(pid, (newQtyByProduct.get(pid) || 0) + q);
+    }
+
+    const allPids = new Set([...oldQtyByProduct.keys(), ...newQtyByProduct.keys()]);
+    const stockAdjTxs: any[] = [];
+    for (const pid of allPids) {
+      const delta = (newQtyByProduct.get(pid) || 0) - (oldQtyByProduct.get(pid) || 0);
+      if (delta === 0) continue;
+      adjustProductStock(pid, delta, (existing as any).warehouse || "Main Warehouse");
+      const txObj = {
+        id: generateUuid(),
+        product_id: pid,
+        transaction_type: delta > 0 ? "Stock In" : "Stock Out",
+        quantity: Math.abs(delta),
+        from_warehouse: "Main",
+        to_warehouse: "Main",
+        reference: updates.invoice_number || existing.invoice_number,
+        notes: `Chalan ${updates.invoice_number || existing.invoice_number} edited (${delta > 0 ? `+${delta}` : delta} pcs stock adjustment)`,
+        transaction_date: updates.invoice_date ? parseDhakaDateTimeToIso(updates.invoice_date) : now,
+        created_at: now,
+      };
+      stockAdjTxs.push(txObj);
+      if (isValidUuid(pid)) {
+        supabase
+          .from("stock_transactions")
+          .insert(sanitizeStockTxPayload(txObj, true))
+          .then(undefined, () => {});
+      }
+    }
+    if (stockAdjTxs.length > 0) {
+      const existingTx = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
+      setLocalData(STORAGE_KEYS.TRANSACTIONS, [...stockAdjTxs, ...(Array.isArray(existingTx) ? existingTx : [])], null, true);
+    }
   }
 
   const updated: PurchaseInvoice = {

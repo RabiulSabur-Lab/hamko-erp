@@ -1,5 +1,6 @@
 import { useEffect, useState, useMemo, useRef, useCallback } from "react";
 import { supabase, SUPABASE_TABLE_SELECTS, type Collection, type Expense, type Customer, type Order } from "@/lib/supabase";
+import { fetchAllPaginated } from "@/lib/supabaseQuery";
 import { useAutoSync } from "@/hooks/useAutoSync";
 import { useI18n } from "@/lib/i18n";
 import { useAuth, resolveVerifiedRole } from "@/lib/auth";
@@ -15,7 +16,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { EmptyState } from "@/components/ui/empty";
-import { formatBDT, formatDate, cn, toBnDigit } from "@/lib/utils";
+import { formatBDT, formatDate, cn, toBnDigit, getDhakaDateKey, getDhakaTodayDateKey, getDhakaNowDateTimeLocal, parseDhakaDateTimeToIso } from "@/lib/utils";
 import { exportToExcel } from "@/lib/export";
 import { Plus, Download, Wallet, Loader2, DollarSign, TrendingDown, BookOpen, CreditCard, Trash2, Calendar, X, User, AlertCircle, Phone, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
@@ -70,6 +71,7 @@ import {
   syncSupplierPaymentsToExpenses,
   generateCollectionNumber,
   isSupplierPaymentExpense,
+  isSettlementDiscountExpense,
   isPendingOfflineRecord,
 } from "@/utils/localStore";
 import { normalizePaymentMethod, triggerGlobalLiveSync, clearCloudPullThrottle } from "@/utils/cloudSync";
@@ -345,15 +347,30 @@ export function AccountsPage() {
     }
     try {
       const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("Accounts fetch timeout")), 4500)
+        setTimeout(() => reject(new Error("Accounts fetch timeout")), 15000)
       );
+      // CALC-14: Paginated fetches beyond PostgREST's 1,000-row cap so lifetime dues & cashbook stay exact
       const [usersRes, colRes, expRes, cRes, oRes, officersData] = await Promise.race([
         Promise.all([
           supabase.from("users").select("id, full_name, email, role_name"),
-          supabase.from("collections").select(SUPABASE_TABLE_SELECTS.collections).order("collection_date", { ascending: false }),
-          supabase.from("expenses").select("*").order("expense_date", { ascending: false }),
-          supabase.from("customers").select("*").order("name"),
-          supabase.from("orders").select(SUPABASE_TABLE_SELECTS.ordersWithItemsAndCustomer).order("order_date", { ascending: false }).limit(1000),
+          fetchAllPaginated<any>(
+            (from, to) =>
+              supabase.from("collections").select(SUPABASE_TABLE_SELECTS.collections).order("collection_date", { ascending: false }).range(from, to),
+            { label: "Accounts collections" },
+          ),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("expenses").select("*").order("expense_date", { ascending: false }).range(from, to),
+            { label: "Accounts expenses" },
+          ),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("customers").select("*").order("name").range(from, to),
+            { label: "Accounts customers" },
+          ),
+          fetchAllPaginated<any>(
+            (from, to) =>
+              supabase.from("orders").select(SUPABASE_TABLE_SELECTS.ordersWithItemsAndCustomer).order("order_date", { ascending: false }).range(from, to),
+            { label: "Accounts orders" },
+          ),
           fetchActiveSalesOfficers(),
         ]),
         timeoutPromise,
@@ -552,21 +569,7 @@ export function AccountsPage() {
     myCollectionTotal,
   } = useMemo(() => {
     const uniqueCols = deduplicateCollections(collections);
-    const now = new Date();
-    const pad = (n: number) => String(n).padStart(2, "0");
-    const todayStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-
-    const toLocalDateKey = (raw: unknown): string => {
-      if (!raw) return "";
-      const str = String(raw).trim();
-      if (!str) return "";
-      if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
-      const parsed = new Date(str);
-      if (!isNaN(parsed.getTime())) {
-        return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())}`;
-      }
-      return str.slice(0, 10);
-    };
+    const todayStr = getDhakaTodayDateKey();
 
     let todayCol = 0;
     let todayColCount = 0;
@@ -575,7 +578,7 @@ export function AccountsPage() {
       const c = uniqueCols[i];
       const amt = Number(c?.amount || 0);
       tc += amt;
-      const cDate = toLocalDateKey(c?.collection_date || (c as any)?.date || c?.created_at || (c as any)?.timestamp);
+      const cDate = getDhakaDateKey(c?.collection_date || (c as any)?.date || c?.created_at || (c as any)?.timestamp);
       if (cDate === todayStr) {
         todayCol += amt;
         todayColCount++;
@@ -584,9 +587,11 @@ export function AccountsPage() {
     todayCol = r2(todayCol);
     tc = r2(tc);
 
-    const te = r2(expenses.reduce((s, e) => s + Number(e.amount || 0), 0));
+    // CALC-07: Exclude non-cash Settlement Discount records from Cash outflows & Net Cash
+    const cashExpenses = expenses.filter((e: any) => !isSettlementDiscountExpense(e));
+    const te = r2(cashExpenses.reduce((s, e) => s + Number(e.amount || 0), 0));
     const se = r2(
-      expenses
+      cashExpenses
         .filter((e: any) => isSupplierPaymentExpense(e))
         .reduce((s, e) => s + Number(e.amount || 0), 0)
     );
@@ -630,14 +635,16 @@ export function AccountsPage() {
         out: 0,
         collection: c,
       })),
-      ...expenses.map((e) => ({
-        date: e.expense_date,
-        type: e.category,
-        ref: e.description ?? "",
-        in: 0,
-        out: Number(e.amount || 0),
-        collection: null,
-      })),
+      ...expenses
+        .filter((e: any) => !isSettlementDiscountExpense(e))
+        .map((e) => ({
+          date: e.expense_date,
+          type: e.category,
+          ref: e.description ?? "",
+          in: 0,
+          out: Number(e.amount || 0),
+          collection: null,
+        })),
     ];
     const chronological = [...entries].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
     let running = 0;
@@ -655,7 +662,7 @@ export function AccountsPage() {
     return uniqueCols.filter((c) => {
       const dateVal = c.collection_date || c.created_at;
       if (dateVal) {
-        const d = dateVal.slice(0, 10);
+        const d = getDhakaDateKey(dateVal);
         if (effStart && d < effStart) return false;
         if (effEnd && d > effEnd) return false;
       }
@@ -668,9 +675,10 @@ export function AccountsPage() {
     const effStart = (expStartDate && expEndDate && expStartDate > expEndDate) ? expEndDate : expStartDate;
     const effEnd = (expStartDate && expEndDate && expStartDate > expEndDate) ? expStartDate : expEndDate;
     return expenses.filter((e) => {
+      if (isSettlementDiscountExpense(e)) return false;
       const dateVal = e.expense_date || e.created_at;
       if (!dateVal) return true;
-      const d = dateVal.slice(0, 10);
+      const d = getDhakaDateKey(dateVal);
       if (effStart && d < effStart) return false;
       if (effEnd && d > effEnd) return false;
       return true;
@@ -682,7 +690,7 @@ export function AccountsPage() {
     const effEnd = (cashbookStartDate && cashbookEndDate && cashbookStartDate > cashbookEndDate) ? cashbookStartDate : cashbookEndDate;
     return cashbookEntries.filter((e) => {
       if (!e.date) return true;
-      const d = e.date.slice(0, 10);
+      const d = getDhakaDateKey(e.date);
       if (effStart && d < effStart) return false;
       if (effEnd && d > effEnd) return false;
       return true;
@@ -696,7 +704,7 @@ export function AccountsPage() {
     return customersWithDue.filter(({ customer: c }) => {
       const custOrders = orders.filter((o) => (o.customer_id === c.id || (o as any).customerId === c.id));
       const hasOrderInRange = custOrders.some((o) => {
-        const d = (o.order_date || o.created_at || "").slice(0, 10);
+        const d = getDhakaDateKey(o.order_date || o.created_at);
         if (!d) return false;
         if (effStart && d < effStart) return false;
         if (effEnd && d > effEnd) return false;
@@ -706,7 +714,7 @@ export function AccountsPage() {
 
       const custCols = collections.filter((col) => (col.customer_id === c.id || (col as any).customerId === c.id));
       const hasColInRange = custCols.some((col) => {
-        const d = (col.collection_date || col.created_at || "").slice(0, 10);
+        const d = getDhakaDateKey(col.collection_date || col.created_at);
         if (!d) return false;
         if (effStart && d < effStart) return false;
         if (effEnd && d > effEnd) return false;
@@ -714,7 +722,7 @@ export function AccountsPage() {
       });
       if (hasColInRange) return true;
 
-      const cDate = (c.created_at || c.updated_at || "").slice(0, 10);
+      const cDate = getDhakaDateKey(c.created_at || c.updated_at);
       if (cDate) {
         if (effStart && cDate < effStart) return false;
         if (effEnd && cDate > effEnd) return false;
@@ -737,14 +745,14 @@ export function AccountsPage() {
       cheque_number: "",
       cheque_date: "",
       notes: "",
-      collection_date: new Date().toISOString().slice(0, 16),
+      collection_date: getDhakaNowDateTimeLocal(),
     });
     setDialogOpen(true);
   }
 
   function openExpense() {
     setDialogType("expense");
-    setForm({ category: "Miscellaneous", description: "", amount: 0, expense_date: new Date().toISOString().slice(0, 10), notes: "" });
+    setForm({ category: "Miscellaneous", description: "", amount: 0, expense_date: getDhakaTodayDateKey(), notes: "" });
     setDialogOpen(true);
   }
 
@@ -780,7 +788,67 @@ export function AccountsPage() {
           finalNotes = finalNotes ? `${chequeTag} · ${finalNotes}` : chequeTag;
         }
 
-        // 1. Instant local mutation with exact signed master ledger snapshot (preserves negative Advance Deposits)
+        const normalizedColIso = parseDhakaDateTimeToIso(form.collection_date);
+        const normalizedMethod = normalizePaymentMethod(form.payment_method || "Cash");
+        const collectionPayload: Record<string, any> = {
+          id: tempId,
+          collection_number: colNum,
+          customer_id: form.customer_id,
+          order_id: form.order_id || null,
+          amount: amt,
+          payment_method: normalizedMethod,
+          collection_date: normalizedColIso,
+          collected_by: profile?.id || user?.id || null,
+          notes: finalNotes || null,
+        };
+
+        // 1. Persist collection to Supabase FIRST before mutating local state or pushing customer/order balances (CALC-08)
+        let savedId: string | null = null;
+        let lastDbError: string | null = null;
+
+        try {
+          const { data: rpcData, error: rpcError } = await supabase.rpc("record_collection", {
+            p_collection_number: colNum,
+            p_customer_id: form.customer_id,
+            p_order_id: form.order_id || null,
+            p_amount: amt,
+            p_payment_method: normalizedMethod,
+            p_collection_date: normalizedColIso,
+            p_collected_by: profile?.id || user?.id || null,
+            p_notes: finalNotes || form.notes?.trim() || "",
+          });
+          if (!rpcError && rpcData?.id) {
+            savedId = rpcData.id;
+          } else if (rpcError) {
+            lastDbError = rpcError.message;
+            console.warn("RPC record_collection notice, falling back to direct table insert:", rpcError.message);
+          }
+        } catch (rpcEx: any) {
+          lastDbError = rpcEx?.message || "RPC error";
+          console.warn("RPC record_collection exception, falling back to direct table insert:", rpcEx);
+        }
+
+        if (!savedId) {
+          const cleanCol = sanitizeCollectionPayload(collectionPayload, true);
+          const { data, error: insertError } = await executeWithSchemaResilience("collections", cleanCol, (p) =>
+            supabase.from("collections").insert(p).select().single(),
+          );
+          const insertData: any = data;
+          if (insertError) {
+            lastDbError = insertError.message;
+            toast.error(`Failed to record collection in database: ${insertError.message}`);
+            return;
+          } else if (insertData?.id) {
+            savedId = insertData.id;
+          }
+        }
+
+        if (!savedId) {
+          toast.error(`Failed to record collection: ${lastDbError || "No database confirmation returned"}`);
+          return;
+        }
+
+        // 2. Confirmed in Supabase: compute exact snapshot & update local caches atomically
         let prevDueCalc = 0;
         let remDueCalc = 0;
         if (form.customer_id) {
@@ -791,13 +859,13 @@ export function AccountsPage() {
 
         const currentOfficerName = getUserName(profile?.id || user?.id, "Sales Officer");
         const newCollection: Collection = {
-          id: tempId,
+          id: savedId,
           collection_number: colNum,
           customer_id: form.customer_id,
           order_id: form.order_id || null,
           amount: amt,
           payment_method: form.payment_method || "Cash",
-          collection_date: form.collection_date || new Date().toISOString(),
+          collection_date: normalizedColIso,
           collected_by: profile?.id || user?.id || null,
           collector_name: currentOfficerName,
           collected_by_name: currentOfficerName,
@@ -814,20 +882,20 @@ export function AccountsPage() {
           remainingDue: remDueCalc,
           customer,
           order,
-          _unsynced: true,
+          _unsynced: false,
           _modifiedAt: Date.now(),
-          is_offline: true,
+          is_offline: false,
         };
 
-        setCollections((prev) => optimisticAdd(prev, newCollection, STORAGE_KEYS.COLLECTIONS));
+        const nextCollectionsList = deduplicateCollections([newCollection, ...getCollections().filter((c) => c.id !== savedId)]);
+        saveCollections(nextCollectionsList);
+        setCollections(nextCollectionsList);
 
-        // Update customer balance dynamically via master updateCustomerBalance
-        let updatedCustDue = 0;
-        let updatedCustStatus: 'Clear' | 'Partial' | 'Overdue' = 'Clear';
+        // 3. Recalculate customer balance using the CONFIRMED post-save collections list & sync to Supabase
         if (form.customer_id) {
-          const res = updateCustomerBalance(form.customer_id, orders, undefined);
-          updatedCustDue = res.currentDue;
-          updatedCustStatus = res.dueStatus as any;
+          const res = updateCustomerBalance(form.customer_id, orders, nextCollectionsList);
+          const updatedCustDue = res.currentDue;
+          const updatedCustStatus = res.dueStatus as any;
           setCustomers((prev) =>
             prev.map((c) =>
               c.id === form.customer_id
@@ -835,140 +903,42 @@ export function AccountsPage() {
                 : c
             )
           );
+          if (customer) {
+            const cleanCust = sanitizeCustomerPayload({
+              current_due: updatedCustDue,
+              due_status: updatedCustStatus,
+            });
+            await supabase.from("customers").update(cleanCust).eq("id", customer.id);
+          }
         }
 
-        // If order linked, update order paid and due locally and persist
-        let updatedOrderPaid = 0;
-        let updatedOrderDue = 0;
-        let updatedOrderStatus = "Unpaid";
+        // 4. If order linked, update order paid/due/status clamped to total_amount & sync to Supabase
         if (order) {
-          const newPaid = r2((order.paid_amount || 0) + amt);
-          const newDue = Math.max(0, r2((order.total_amount || 0) - newPaid));
-          const newStatus = newDue <= 0 ? "Paid" : "Partial";
-          updatedOrderPaid = newPaid;
-          updatedOrderDue = newDue;
-          updatedOrderStatus = newStatus;
-          setOrders((prev: Order[]) => {
-            const next = prev.map((o: Order) => {
-              if (o.id !== order.id) return o;
-              return { ...o, paid_amount: newPaid, due_amount: newDue, payment_status: newStatus as any };
-            });
-            saveOrders(next);
-            return next;
+          const totalAmt = Number(order.total_amount || 0);
+          const newPaid = Math.min(totalAmt > 0 ? totalAmt : Number.MAX_SAFE_INTEGER, r2((order.paid_amount || 0) + amt));
+          const newDue = Math.max(0, r2(totalAmt - newPaid));
+          const newStatus = newDue <= 0 && totalAmt > 0 ? "Paid" : newPaid > 0 ? "Partial" : "Unpaid";
+          const nextOrdersList = getOrders().map((o: Order) =>
+            o.id === order.id ? { ...o, paid_amount: newPaid, due_amount: newDue, payment_status: newStatus as any } : o
+          );
+          saveOrders(nextOrdersList);
+          setOrders((prev: Order[]) =>
+            prev.map((o: Order) =>
+              o.id === order.id ? { ...o, paid_amount: newPaid, due_amount: newDue, payment_status: newStatus as any } : o
+            )
+          );
+          const cleanOrd = sanitizeOrderPayload({
+            paid_amount: newPaid,
+            due_amount: newDue,
+            payment_status: newStatus,
           });
+          await supabase.from("orders").update(cleanOrd).eq("id", order.id);
         }
 
         toast.success(t("created"));
         setDialogOpen(false);
-        // Trigger Real-Time Sync & Storage Event immediately after saving
         window.dispatchEvent(new Event("sales_erp_storage_update"));
-        dispatchGlobalStateUpdate({ type: "expense_created" });
         dispatchGlobalStateUpdate({ customerId: form.customer_id, type: "collection_created" });
-
-        // 2. Requirement 1: Background Supabase persistence (strictly aligned with physical collections schema)
-        try {
-          const normalizedMethod = normalizePaymentMethod(form.payment_method || "Cash");
-          const collectionPayload: Record<string, any> = {
-            collection_number: colNum,
-            customer_id: form.customer_id,
-            order_id: form.order_id || null,
-            amount: amt,
-            payment_method: normalizedMethod,
-            collection_date: form.collection_date ? new Date(form.collection_date).toISOString() : new Date().toISOString(),
-            collected_by: profile?.id || null,
-            notes: finalNotes || null,
-          };
-
-          let savedId: string | null = null;
-
-          // A. Attempt RPC first
-          try {
-            const { data: rpcData, error: rpcError } = await supabase.rpc("record_collection", {
-              p_collection_number: colNum,
-              p_customer_id: form.customer_id,
-              p_order_id: form.order_id || null,
-              p_amount: amt,
-              p_payment_method: normalizedMethod,
-              p_collection_date: form.collection_date || new Date().toISOString(),
-              p_collected_by: profile?.id || null,
-              p_notes: finalNotes || form.notes?.trim() || "",
-            });
-            if (!rpcError && rpcData?.id) {
-              savedId = rpcData.id;
-            } else if (rpcError) {
-              console.warn("RPC record_collection notice, falling back to direct table insert:", rpcError.message);
-            }
-          } catch (rpcEx) {
-            console.warn("RPC record_collection exception, falling back to direct table insert:", rpcEx);
-          }
-
-          // B. Direct table insert fallback if RPC did not save or is not configured
-          if (!savedId) {
-            const cleanCol = sanitizeCollectionPayload(collectionPayload, true);
-            const { data, error: insertError } = await executeWithSchemaResilience("collections", cleanCol, (p) =>
-              supabase.from("collections").insert(p).select().single(),
-            );
-            const insertData: any = data;
-
-            if (insertError) {
-              console.warn("Direct collections insert error:", insertError.message);
-            } else if (insertData?.id) {
-              savedId = insertData.id;
-            }
-          }
-
-          // C. Reconcile temporary ID with persisted Supabase ID
-          if (savedId) {
-            setCollections((prev) => {
-              const reconciled = prev.map((item) =>
-                item.id === tempId ? ({ ...item, id: savedId!, is_offline: false, _unsynced: false, _modifiedAt: Date.now() } as Collection) : item
-              );
-              saveCollections(reconciled);
-              return reconciled;
-            });
-          }
-
-          // D. Requirement 1: Automatically update the corresponding customer's current_due in Supabase
-          if (customer) {
-            try {
-              const cleanCust = sanitizeCustomerPayload({
-                current_due: updatedCustDue,
-                due_status: updatedCustStatus,
-              });
-              const { error: custErr } = await supabase
-                .from("customers")
-                .update(cleanCust)
-                .eq("id", customer.id);
-              if (custErr) console.warn("Supabase customer due update notice:", custErr.message);
-            } catch (custEx) {
-              console.warn("Supabase customer update exception:", custEx);
-            }
-          }
-
-          // E. Update order in Supabase if linked
-          if (order) {
-            try {
-              const cleanOrd = sanitizeOrderPayload({
-                paid_amount: updatedOrderPaid,
-                due_amount: updatedOrderDue,
-                payment_status: updatedOrderStatus,
-              });
-              const { error: ordErr } = await supabase
-                .from("orders")
-                .update(cleanOrd)
-                .eq("id", order.id);
-              if (ordErr) console.warn("Supabase order paid/due update notice:", ordErr.message);
-            } catch (ordEx) {
-              console.warn("Supabase order update exception:", ordEx);
-            }
-          }
-
-          window.dispatchEvent(new Event("sales_erp_storage_update"));
-          dispatchGlobalStateUpdate({ type: "expense_created" });
-          dispatchGlobalStateUpdate({ customerId: form.customer_id, type: "collection_updated" });
-        } catch (syncErr: any) {
-          console.warn("Supabase collection persistence exception (persisted locally):", syncErr?.message || syncErr);
-        }
       } catch (e: any) { toast.error(e.message); } finally { setSaving(false); }
     } else {
       if (!form.category || !form.amount) { toast.error("Category and amount required"); return; }
@@ -985,7 +955,7 @@ export function AccountsPage() {
           category: form.category,
           description: form.description?.trim() || null,
           amount: amt,
-          expense_date: form.expense_date || new Date().toISOString().slice(0, 10),
+          expense_date: form.expense_date || getDhakaTodayDateKey(),
           recorded_by: profile?.id ?? null,
           recorded_by_name: getUserName(profile?.id) || null,
           notes: form.notes?.trim() || null,

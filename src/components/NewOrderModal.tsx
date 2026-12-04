@@ -7,10 +7,21 @@ import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Plus, X, Loader2, HelpCircle } from "lucide-react";
-import { formatBDT, cn } from "@/lib/utils";
-import { r2, getProducts, getLocalData, getCustomerCurrentBalance, STORAGE_KEYS, getDeletedIds } from "@/utils/localStore";
+import { formatBDT, cn, getDhakaDateKey, getDhakaTodayDateKey, parseDhakaDateTimeToIso } from "@/lib/utils";
+import {
+  r2,
+  getProducts,
+  getOrders,
+  getCollections,
+  getLocalData,
+  getCustomerCurrentBalance,
+  deduplicateOrderItems,
+  getProductReservedStockMap,
+  STORAGE_KEYS,
+  getDeletedIds,
+} from "@/utils/localStore";
 import { pullFreshCloudStateToLocalStore } from "@/utils/cloudSync";
-import { sanitizeFormulaInput, formatTierLabel, filterActiveProducts, canonicalizeCategoryName } from "@/utils/productUtils";
+import { sanitizeFormulaInput, formatTierLabel, normalizeTierKey, matchPriceTier, filterActiveProducts, canonicalizeCategoryName } from "@/utils/productUtils";
 import { useI18n } from "@/lib/i18n";
 import { SearchableSelect, type SearchableOption } from "@/components/SearchableSelect";
 import { Badge } from "@/components/ui/badge";
@@ -275,45 +286,45 @@ export function NewOrderModal({
       if (order) {
         setCustomerId(order.customer_id || "");
         setStatus(order.status || "Pending");
-        setOrderDate(order.order_date ? order.order_date.slice(0, 10) : new Date().toISOString().slice(0, 10));
-        setDeliveryDate(order.delivery_date ? order.delivery_date.slice(0, 10) : "");
+        setOrderDate(order.order_date ? getDhakaDateKey(order.order_date) : getDhakaTodayDateKey());
+        setDeliveryDate(order.delivery_date ? getDhakaDateKey(order.delivery_date) : "");
         setNotes(order.notes || "");
         setOrderDiscount(Number(order.discount) || 0);
 
         const currentPaid = Number(order.paid_amount ?? (order as any).paidAmount ?? 0);
         const currentTotal = Number(order.total_amount ?? (order as any).total ?? 0);
+        const existingAdvApplied = Number((order as any).advance_applied || 0);
+        const linkedColsForOrder = getCollections().filter(
+          (c: any) => String(c.order_id || "").trim() === String(order.id).trim()
+        );
+        const existingCashPaid =
+          linkedColsForOrder.length > 0
+            ? r2(linkedColsForOrder.reduce((s: number, c: any) => s + Number(c.amount || 0), 0))
+            : Math.max(0, r2(currentPaid - existingAdvApplied));
+
+        // CALC-06: On edit, never auto-consume external advance credit unless this order explicitly used advance
+        setUseAdvance(existingAdvApplied > 0);
 
         if (currentPaid >= currentTotal && currentTotal > 0) {
           setPaymentStatusType("Full Paid");
-          setPaidAmount(currentTotal);
+          setPaidAmount(existingCashPaid > 0 ? existingCashPaid : currentTotal);
         } else if (currentPaid > 0) {
           setPaymentStatusType("Partial Payment");
-          setPaidAmount(currentPaid);
+          setPaidAmount(existingCashPaid);
         } else {
           setPaymentStatusType("Full Due");
           setPaidAmount(0);
         }
         setPaymentMethod((order as any).payment_method || "Cash");
 
-        // Explicitly load editing order items directly without appending to previous modal state
+        // Explicitly load editing order items directly without dropping legitimate multi-line items (CALC-16)
         const sourceItems: any[] = (order as any).items ? [...(order as any).items] : order.order_items ? [...order.order_items] : [];
         if (sourceItems.length > 0) {
-          // De-duplicate items if any duplicates exist (e.g. same product ID, price, tier)
-          const seen = new Set<string>();
-          const cleanItems = sourceItems.filter((it: any) => {
-            const key = it.product_id
-              ? `${it.product_id}-${it.unit_price}-${it.price_tier || "Custom"}`
-              : it.id
-              ? String(it.id)
-              : `${it.quantity}-${it.unit_price}`;
-            if (seen.has(key)) return false;
-            seen.add(key);
-            return true;
-          });
+          const cleanItems = deduplicateOrderItems(sourceItems);
 
           setItems(
             cleanItems.map((it: any, i: number) => {
-              const qty = Math.max(1, Number(it.quantity) || 1);
+              const qty = Math.max(1, Math.round(Number(it.quantity) || 1));
               const uPrice = Math.max(0, r2(Number(it.unit_price) || 0));
               const disc = Math.max(0, r2(Number(it.discount) || 0));
               return {
@@ -324,7 +335,8 @@ export function NewOrderModal({
                 price_tier: it.price_tier || "Custom",
                 unit_price: uPrice,
                 discount: disc,
-                subtotal: Math.max(0, r2(qty * uPrice - disc)),
+                // CALC-03: Unified per-unit discount formula matching updateItem & handleFormSubmit
+                subtotal: Math.max(0, r2((uPrice - disc) * qty)),
               };
             })
           );
@@ -335,13 +347,14 @@ export function NewOrderModal({
         // Reset for new order
         setCustomerId("");
         setStatus("Draft");
-        setOrderDate(new Date().toISOString().slice(0, 10));
+        setOrderDate(getDhakaTodayDateKey());
         setDeliveryDate("");
         setNotes("");
         setOrderDiscount(0);
         setPaymentStatusType("Full Due");
         setPaidAmount(0);
         setPaymentMethod("Cash");
+        setUseAdvance(true);
         setItems([
           {
             _rowId: "nom-init-1",
@@ -420,12 +433,12 @@ export function NewOrderModal({
 
   const [useAdvance, setUseAdvance] = useState(true);
 
-  // Automatically enable useAdvance when customer changes and has advance balance
+  // Automatically enable useAdvance ONLY for new orders when customer has advance balance (CALC-06)
   useEffect(() => {
-    if (availableAdvance > 0) {
+    if (!isEditing && availableAdvance > 0) {
       setUseAdvance((prev) => (prev ? prev : true));
     }
-  }, [customerId, availableAdvance]);
+  }, [customerId, availableAdvance, isEditing]);
 
   const customerDefaultTier = useMemo(() => {
     return getTierForCustomerType(selectedCustomer?.customer_type);
@@ -466,19 +479,17 @@ export function NewOrderModal({
         let newUnitPrice = 0;
         let appliedTier = defaultTier;
 
-        if (dynamicTiers.length > 0) {
-          const matched = dynamicTiers.find(
-            (dt: any) =>
-              formatTierLabel(dt?.name).toLowerCase() === defaultTier.toLowerCase() ||
-              dt?.name?.toLowerCase().trim() === defaultTier.toLowerCase().trim() ||
-              dt?.name?.toLowerCase().includes(defaultTier.toLowerCase())
-          );
+        if (normalizeTierKey(defaultTier) === "DP") {
+          appliedTier = "DP";
+          newUnitPrice = baseDP;
+        } else if (dynamicTiers.length > 0) {
+          const matched = matchPriceTier(dynamicTiers, defaultTier);
           if (matched) {
             appliedTier = formatTierLabel(matched.name);
-            newUnitPrice = Number(matched.price) || 0;
+            newUnitPrice = Number(matched.price) || priceForTier(baseDP, defaultTier);
           } else {
-            appliedTier = formatTierLabel(dynamicTiers[0]?.name);
-            newUnitPrice = Number(dynamicTiers[0]?.price) || 0;
+            appliedTier = defaultTier;
+            newUnitPrice = priceForTier(baseDP, defaultTier);
           }
         } else {
           newUnitPrice = priceForTier(baseDP, defaultTier);
@@ -561,34 +572,25 @@ export function NewOrderModal({
           const baseDP = getProductUnitPrice(selectedProd);
           const dynamicTiers = getProductPriceTiers(selectedProd) || [];
 
-          if (dynamicTiers.length > 0) {
-            const targetTierName = formatTierLabel(current.price_tier || customerDefaultTier);
-            const matchedTier = dynamicTiers.find(
-              (dt: any) =>
-                formatTierLabel(dt?.name).toLowerCase() === targetTierName.toLowerCase() ||
-                dt?.name?.toLowerCase().trim() === targetTierName.toLowerCase().trim() ||
-                dt?.name?.toLowerCase().includes(targetTierName.toLowerCase())
-            );
-
+          const targetTierName = formatTierLabel(current.price_tier || customerDefaultTier);
+          const targetKey = normalizeTierKey(targetTierName);
+          if (current.price_tier === "Custom" && current.unit_price) {
+            // keep custom override
+          } else if (targetKey === "DP" || !targetKey) {
+            current.price_tier = "DP";
+            current.unit_price = baseDP;
+          } else if (dynamicTiers.length > 0) {
+            const matchedTier = matchPriceTier(dynamicTiers, targetTierName);
             if (matchedTier) {
               current.price_tier = formatTierLabel(matchedTier.name);
-              current.unit_price = Number(matchedTier.price) || 0;
-            } else if (current.price_tier === "Custom" && current.unit_price) {
-              // keep custom override
-            } else if (targetTierName === "DP") {
-              current.price_tier = "DP";
-              current.unit_price = baseDP;
+              current.unit_price = Number(matchedTier.price) || priceForTier(baseDP, targetTierName);
             } else {
-              current.price_tier = formatTierLabel(dynamicTiers[0]?.name);
-              current.unit_price = Number(dynamicTiers[0]?.price) || 0;
+              current.price_tier = targetTierName;
+              current.unit_price = priceForTier(baseDP, targetTierName);
             }
           } else {
-            const tierToApply =
-              current.price_tier && current.price_tier !== "Custom"
-                ? formatTierLabel(current.price_tier)
-                : "DP";
-            current.price_tier = tierToApply;
-            current.unit_price = tierToApply === "DP" ? baseDP : priceForTier(baseDP, tierToApply);
+            current.price_tier = targetTierName;
+            current.unit_price = priceForTier(baseDP, targetTierName);
           }
         } else {
           current.unit_price = 0;
@@ -605,19 +607,15 @@ export function NewOrderModal({
           const selectedProd = allProductsMap.get(current.product_id) || (allProducts || []).find((p) => p?.id === current.product_id);
           if (selectedProd) {
             const dynamicTiers = getProductPriceTiers(selectedProd) || [];
-            const matchedCustom = dynamicTiers.find(
-              (dt: any) =>
-                formatTierLabel(dt?.name).toLowerCase() === cleanVal.toLowerCase() ||
-                dt?.name === value
-            );
+            const matchedCustom = matchPriceTier(dynamicTiers, cleanVal) || matchPriceTier(dynamicTiers, value);
 
-            if (matchedCustom) {
-              // Selecting a Tier Name automatically updates the Unit Price field
-              current.price_tier = formatTierLabel(matchedCustom.name);
-              current.unit_price = Number(matchedCustom.price) || 0;
-            } else if (cleanVal === "DP" || value === "DP") {
+            if (normalizeTierKey(cleanVal) === "DP" || normalizeTierKey(value) === "DP") {
               current.price_tier = "DP";
               current.unit_price = getProductUnitPrice(selectedProd);
+            } else if (matchedCustom) {
+              // Selecting a Tier Name automatically updates the Unit Price field
+              current.price_tier = formatTierLabel(matchedCustom.name);
+              current.unit_price = Number(matchedCustom.price) || priceForTier(getProductUnitPrice(selectedProd), cleanVal);
             } else if (cleanVal !== "Custom" && value !== "Custom") {
               const baseDP = getProductUnitPrice(selectedProd);
               current.unit_price = priceForTier(baseDP, cleanVal);
@@ -661,11 +659,13 @@ export function NewOrderModal({
   }, [subtotal, orderDiscount]);
 
   const appliedAdvance = useMemo(() => {
+    // CALC-19: Never apply advance credit to unconfirmed Draft or Cancelled orders
+    if (status === "Draft" || status === "Cancelled") return 0;
     if (!useAdvance || (Number(availableAdvance) || 0) <= 0) return 0;
     const tot = Number(total) || 0;
     const adv = Number(availableAdvance) || 0;
     return r2(Math.min(tot, adv));
-  }, [useAdvance, availableAdvance, total]);
+  }, [status, useAdvance, availableAdvance, total]);
 
   const remainingAfterAdvance = useMemo(() => {
     const tot = Number(total) || 0;
@@ -726,66 +726,106 @@ export function NewOrderModal({
       return;
     }
 
-    // Real-time stock validation check (Strict validation for non-Draft statuses: Pending, Approved, Delivered)
-    if (status !== "Draft") {
+    // 1. Build sanitized line items FIRST so header totals & stock validation use the exact clamped values (CALC-16)
+    const sanitizedItems = validItems.map((it) => {
+      const qty = Math.max(1, Math.round(Number(it.quantity) || 1));
+      const uPrice = Math.max(0, r2(Number(it.unit_price) || 0));
+      const disc = Math.max(0, r2(Number(it.discount) || 0));
+      const { category: _omitCategory, ...cleanItem } = it;
+      return {
+        ...cleanItem,
+        quantity: qty,
+        unit_price: uPrice,
+        discount: disc,
+        subtotal: Math.max(0, r2((uPrice - disc) * qty)),
+      };
+    });
+
+    const finalSubtotal = r2(sanitizedItems.reduce((sum, it) => sum + it.subtotal, 0));
+    const finalDiscount = Math.max(0, r2(Number(orderDiscount) || 0));
+    const finalTotal = Math.max(0, r2(finalSubtotal - finalDiscount));
+
+    // Evaluate Draft-to-Pending promotion BEFORE stock validation (CALC-01)
+    const tentativeAdv =
+      status === "Draft" || status === "Cancelled" || !useAdvance || (Number(availableAdvance) || 0) <= 0
+        ? 0
+        : r2(Math.min(finalTotal, Number(availableAdvance) || 0));
+    const tentativeRemAfterAdv = Math.max(0, r2(finalTotal - tentativeAdv));
+    const tentativeAdditionalCash =
+      finalTotal <= 0
+        ? 0
+        : paymentStatusType === "Full Paid"
+        ? tentativeRemAfterAdv
+        : paymentStatusType === "Full Due"
+        ? 0
+        : Math.min(tentativeRemAfterAdv, Math.max(0, r2(Number(paidAmount) || 0)));
+
+    const isDraftWithPayment = status === "Draft" && tentativeAdditionalCash > 0;
+    const finalOrderStatus = isDraftWithPayment ? "Pending" : status;
+
+    const finalAppliedAdvance =
+      finalOrderStatus === "Draft" || finalOrderStatus === "Cancelled" || !useAdvance || (Number(availableAdvance) || 0) <= 0
+        ? 0
+        : r2(Math.min(finalTotal, Number(availableAdvance) || 0));
+    const finalRemAfterAdv = Math.max(0, r2(finalTotal - finalAppliedAdvance));
+    let finalAdditionalCash = 0;
+    let finalPaid = 0;
+    let finalDue = 0;
+    if (finalTotal > 0) {
+      if (paymentStatusType === "Full Paid") {
+        finalAdditionalCash = finalRemAfterAdv;
+        finalPaid = finalTotal;
+        finalDue = 0;
+      } else if (paymentStatusType === "Full Due") {
+        finalAdditionalCash = 0;
+        finalPaid = finalAppliedAdvance;
+        finalDue = finalRemAfterAdv;
+      } else {
+        finalAdditionalCash = Math.min(finalRemAfterAdv, Math.max(0, r2(Number(paidAmount) || 0)));
+        finalPaid = r2(finalAppliedAdvance + finalAdditionalCash);
+        finalDue = Math.max(0, r2(finalRemAfterAdv - finalAdditionalCash));
+      }
+    }
+
+    // 2. Aggregated real-time stock validation for active billable statuses ONLY (CALC-01 & CALC-15)
+    //    - Runs AFTER Draft-to-Pending promotion so promoted orders cannot bypass stock checks
+    //    - Skips Draft and Cancelled (never blocks cancelling out-of-stock orders)
+    //    - Sums duplicate product_id lines and subtracts existing Pending/Approved reserved stock
+    const isEnforcingStock = ["Pending", "Approved", "Delivered"].includes(finalOrderStatus);
+    if (isEnforcingStock) {
       const productQuantities = new Map<string, number>();
-      for (const it of validItems) {
-        const currentSum = productQuantities.get(it.product_id) || 0;
-        productQuantities.set(it.product_id, currentSum + (Number(it.quantity) || 0));
+      for (const it of sanitizedItems) {
+        productQuantities.set(it.product_id, (productQuantities.get(it.product_id) || 0) + it.quantity);
       }
 
-      // Check individual items against product stock
-      for (const it of validItems) {
-        const prod = allProducts.find((p) => p.id === it.product_id);
-        const prodName = prod?.name || "Product";
-        const baseStock = Math.max(0, Number(prod?.stock_quantity ?? (prod as any)?.stock ?? 0));
-        const origQty = order && order.status === "Delivered"
-          ? Number(order.order_items?.find((o: any) => o.product_id === it.product_id)?.quantity || 0)
-          : 0;
-        const availableStock = baseStock + origQty;
-        const requestedQty = Number(it.quantity) || 0;
+      const reservedMap = getProductReservedStockMap(getOrders(), isEditing ? order?.id : undefined);
+      const origItemsList = order ? (order.order_items || (order as any).items || []) : [];
 
-        if (availableStock <= 0 || requestedQty > availableStock) {
-          toast.error(`Insufficient stock available for ${prodName}`);
-          return;
-        }
-      }
-
-      // Check accumulated product quantities across lines
       for (const [prodId, totalRequested] of productQuantities.entries()) {
         const prod = allProducts.find((p) => p.id === prodId);
         const prodName = prod?.name || "Product";
         const baseStock = Math.max(0, Number(prod?.stock_quantity ?? (prod as any)?.stock ?? 0));
-        const origQty = order && order.status === "Delivered"
-          ? Number(order.order_items?.find((o: any) => o.product_id === prodId)?.quantity || 0)
-          : 0;
-        const availableStock = baseStock + origQty;
+        // Sum across ALL duplicate lines in the original Delivered order (not .find())
+        const origDeliveredQty =
+          order && order.status === "Delivered"
+            ? origItemsList
+                .filter((o: any) => String(o?.product_id || "") === String(prodId))
+                .reduce((s: number, o: any) => s + Math.max(0, Number(o?.quantity || 0)), 0)
+            : 0;
+        const otherReserved = reservedMap.get(String(prodId)) || 0;
+        const availableStock = Math.max(0, baseStock + origDeliveredQty - otherReserved);
 
         if (availableStock <= 0 || totalRequested > availableStock) {
-          toast.error(`Insufficient stock available for ${prodName}`);
+          toast.error(
+            `Insufficient available stock for ${prodName} (need ${totalRequested}, available ${availableStock}${
+              otherReserved > 0 ? `, ${otherReserved} reserved by other Pending/Approved orders` : ""
+            })`
+          );
           return;
         }
       }
     }
 
-    const sanitizedItems = validItems
-      .map((it) => {
-        const qty = Math.max(1, Math.round(Number(it.quantity) || 1));
-        const uPrice = Math.max(0, r2(Number(it.unit_price) || 0));
-        const disc = Math.max(0, r2(Number(it.discount) || 0));
-        const { category: _omitCategory, ...cleanItem } = it;
-        return {
-          ...cleanItem,
-          quantity: qty,
-          unit_price: uPrice,
-          discount: disc,
-          subtotal: Math.max(0, r2((uPrice - disc) * qty)),
-        };
-      });
-
-    const finalPaid = r2(Number(calculatedPaid) || 0);
-    const finalDue = r2(Number(calculatedDue) || 0);
-    const finalTotal = r2(Number(total) || 0);
     const finalDbPaymentStatus: "Paid" | "Partial" | "Unpaid" =
       paymentStatusType === "Full Paid" || (finalDue <= 0 && finalTotal > 0)
         ? "Paid"
@@ -793,19 +833,15 @@ export function NewOrderModal({
         ? "Partial"
         : "Unpaid";
 
-    // CRIT-003: Prevent draft order advance collection asymmetry
-    const isDraftWithPayment = status === "Draft" && Number(additionalCashPaid) > 0;
-    const finalOrderStatus = isDraftWithPayment ? "Pending" : status;
-
     isDirtyRef.current = false;
     onSave({
       customer_id: customerId,
       status: finalOrderStatus,
-      order_date: orderDate?.trim() ? new Date(orderDate.trim()).toISOString() : new Date().toISOString(),
+      order_date: orderDate?.trim() ? parseDhakaDateTimeToIso(orderDate.trim()) : new Date().toISOString(),
       delivery_date: deliveryDate?.trim() ? deliveryDate.trim() : null,
       notes: sanitizeFormulaInput(notes),
-      discount: r2(Number(orderDiscount) || 0),
-      subtotal: r2(Number(subtotal) || 0),
+      discount: finalDiscount,
+      subtotal: finalSubtotal,
       total: finalTotal,
       payment_status: finalDbPaymentStatus,
       paymentStatus: paymentStatusType,
@@ -815,8 +851,8 @@ export function NewOrderModal({
       dueAmount: finalDue,
       payment_method: paymentMethod,
       items: sanitizedItems,
-      advance_applied: r2(Number(appliedAdvance) || 0),
-      additional_paid: r2(Number(additionalCashPaid) || 0),
+      advance_applied: finalAppliedAdvance,
+      additional_paid: finalAdditionalCash,
     });
   }
 

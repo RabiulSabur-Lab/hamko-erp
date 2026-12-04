@@ -886,24 +886,46 @@ export async function pushAllLocalDataToSupabase(
       const remoteExistingId = colNumToRemoteId.get(cleanColNumber.toLowerCase());
       const resolvedColId = remoteExistingId || (isValidUUID(col.id) ? col.id : generateUUID());
 
+      const settlementDisc = Number((col as any).settlement_discount || 0);
+      const settlementReason = (col as any).settlement_reason ? String((col as any).settlement_reason).trim() : null;
+      const baseColNotes = col.notes || null;
       const colPayload = sanitizeCollectionPayload({
         id: resolvedColId,
         collection_number: cleanColNumber,
         customer_id: custId,
         order_id: isValidUUID(col.order_id) ? col.order_id : null,
         amount: colAmount,
+        settlement_discount: settlementDisc > 0 ? settlementDisc : 0,
+        settlement_reason: settlementReason,
         payment_method: normalizePaymentMethod(col.payment_method),
         collection_date: col.collection_date || new Date().toISOString().slice(0, 10),
         collected_by: isValidUUID((col as any).collected_by) ? (col as any).collected_by : null,
-        notes: col.notes || null,
+        notes: baseColNotes,
       });
 
-      // Primary strategy: upsert on primary key `id` (guaranteed to have a PRIMARY KEY constraint in PostgreSQL)
+      // Primary strategy: upsert on primary key `id` (with pre-migration fallback if settlement_discount column is absent)
       let { error: colError } = await safeTimedQuery(
         supabase.from("collections").upsert(colPayload, { onConflict: "id" }),
         10000,
         `Collection upsert (${cleanColNumber})`,
       );
+      if (
+        colError &&
+        (colError.code === "PGRST204" ||
+          String(colError.message || "").includes("settlement_discount") ||
+          String(colError.message || "").includes("settlement_reason"))
+      ) {
+        const { settlement_discount: _sd, settlement_reason: _sr, ...legacyColPayload } = colPayload;
+        if (settlementDisc > 0 && !String(legacyColPayload.notes || "").includes("[SETTLEMENT_DISCOUNT:")) {
+          legacyColPayload.notes = `${legacyColPayload.notes ? `${legacyColPayload.notes} ` : ""}[SETTLEMENT_DISCOUNT:${settlementDisc}${settlementReason ? `|${settlementReason}` : ""}]`;
+        }
+        const retryLegacy = await safeTimedQuery(
+          supabase.from("collections").upsert(legacyColPayload, { onConflict: "id" }),
+          10000,
+          `Collection legacy upsert (${cleanColNumber})`,
+        );
+        colError = retryLegacy.error;
+      }
 
       // Secondary strategy: if duplicate collection_number exists under another id (23505) or onConflict fallback needed
       if (colError) {

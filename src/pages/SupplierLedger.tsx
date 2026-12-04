@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { createPortal } from "react-dom";
 import { supabase } from "@/lib/supabase";
+import { fetchAllPaginated } from "@/lib/supabaseQuery";
 
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -116,15 +117,31 @@ export function SupplierLedger() {
     if (isManual) setLoading(true);
     try {
       const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("SupplierLedger fetch timeout")), 6000)
+        setTimeout(() => reject(new Error("SupplierLedger fetch timeout")), 15000)
       );
+      // CALC-14: Paginated fetches beyond PostgREST's 1,000-row cap so lifetime supplier payables remain exact
       const [supRes, invRes, payRes, txRes, expRes] = await Promise.race([
         Promise.all([
-          supabase.from("suppliers").select("*").order("name"),
-          supabase.from("purchase_invoices").select("*").order("invoice_date", { ascending: false }),
-          supabase.from("supplier_payments").select("*").order("payment_date", { ascending: false }),
-          supabase.from("stock_transactions").select("*").order("transaction_date", { ascending: false }).limit(2500),
-          supabase.from("expenses").select("*").order("expense_date", { ascending: false }).limit(2000),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("suppliers").select("*").order("name").range(from, to),
+            { label: "SupplierLedger suppliers" },
+          ),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("purchase_invoices").select("*").order("invoice_date", { ascending: false }).range(from, to),
+            { label: "SupplierLedger purchase_invoices" },
+          ),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("supplier_payments").select("*").order("payment_date", { ascending: false }).range(from, to),
+            { label: "SupplierLedger supplier_payments" },
+          ),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("stock_transactions").select("*").order("transaction_date", { ascending: false }).range(from, to),
+            { label: "SupplierLedger stock_transactions" },
+          ),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("expenses").select("*").order("expense_date", { ascending: false }).range(from, to),
+            { label: "SupplierLedger expenses" },
+          ),
         ]),
         timeoutPromise,
       ]);

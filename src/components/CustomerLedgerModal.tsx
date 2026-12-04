@@ -1,13 +1,14 @@
 import { useEffect, useState, useMemo } from "react";
 import { createPortal } from "react-dom";
 import { type Customer, type Order, type Collection, supabase } from "@/lib/supabase";
+import { fetchAllPaginated } from "@/lib/supabaseQuery";
 import { useI18n } from "@/lib/i18n";
 import { Dialog } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { EmptyState } from "@/components/ui/empty";
-import { formatBDT, formatDate, toBnDigit } from "@/lib/utils";
+import { formatBDT, formatDate, toBnDigit, getDhakaDateKey } from "@/lib/utils";
 import { exportToExcel, printElementOrDocument } from "@/lib/export";
 import {
   getOrders,
@@ -93,10 +94,17 @@ function getCustomerOrdersAndCollections(targetCustomer: Customer | null) {
       return Boolean(targetName && oName && oName === targetName);
     });
 
+  const draftOrderIds = new Set<string>();
+  (Array.isArray(allOrders) ? allOrders : []).forEach((o: any) => {
+    if (o && o.status === "Draft" && o.id) draftOrderIds.add(String(o.id).trim());
+  });
+
   const deletedColIds = getDeletedIds(STORAGE_KEYS.DELETED_COLLECTIONS);
   const allCollections: Collection[] = getCollections();
   const customerCollections: Collection[] = (Array.isArray(allCollections) ? allCollections : [])
     .filter((c: Collection) => !deletedColIds.has(c.id))
+    // CALC-19: Exclude collections tied to unconfirmed Draft orders symmetrically
+    .filter((c: Collection) => !c.order_id || !draftOrderIds.has(String(c.order_id).trim()))
     .filter((c: Collection) => {
       const cId = String(c.customer_id || (c as any).customer?.id || "").trim();
       if (targetId) return cId === targetId;
@@ -174,27 +182,36 @@ export function CustomerLedgerModal({ open, onClose, customer }: CustomerLedgerM
         const targetName = String(currentCust.name || "").trim().toLowerCase();
         if (!targetId && !targetName) return;
 
-        // Fetch orders for this customer from Supabase (all non-cancelled, non-draft orders)
+        // CALC-14: Paginated fetches for this customer's complete lifetime orders & collections
         const targetParty = String(currentCust?.party_code || "").trim();
-        const { data: remoteOrders } = await supabase
-          .from("orders")
-          .select(
-            "*, order_items(*, product:products(name, sku_code, unit_price)), customer:customers(name, phone, current_due)"
-          )
-          .or(
-            targetId
-              ? `customer_id.eq.${targetId}`
-              : `party_code.eq.${targetParty},customer_name.eq.${targetName}`
-          )
-          .not("status", "in", '("Cancelled","Draft")')
-          .order("order_date", { ascending: false });
+        const { data: remoteOrders } = await fetchAllPaginated<Order>(
+          (from, to) =>
+            supabase
+              .from("orders")
+              .select(
+                "*, order_items(*, product:products(name, sku_code, unit_price)), customer:customers(name, phone, current_due)"
+              )
+              .or(
+                targetId
+                  ? `customer_id.eq.${targetId}`
+                  : `party_code.eq.${targetParty},customer_name.eq.${targetName}`
+              )
+              .not("status", "in", '("Cancelled","Draft")')
+              .order("order_date", { ascending: false })
+              .range(from, to) as unknown as PromiseLike<{ data: Order[] | null; error: any }>,
+          { label: "CustomerLedger orders" },
+        );
 
-        // Fetch collections for this customer from Supabase
-        const { data: remoteCols } = await supabase
-          .from("collections")
-          .select("*")
-          .eq("customer_id", targetId)
-          .order("collection_date", { ascending: false });
+        const { data: remoteCols } = await fetchAllPaginated<Collection>(
+          (from, to) =>
+            supabase
+              .from("collections")
+              .select("*")
+              .eq("customer_id", targetId)
+              .order("collection_date", { ascending: false })
+              .range(from, to) as unknown as PromiseLike<{ data: Collection[] | null; error: any }>,
+          { label: "CustomerLedger collections" },
+        );
 
         if (cancelled) return;
 
@@ -249,25 +266,63 @@ export function CustomerLedgerModal({ open, onClose, customer }: CustomerLedgerM
       };
     }
 
-    const { entries, summary } = recalculateCustomerLedger(
+    const { entries, summary: fullSummary } = recalculateCustomerLedger(
       currentCust,
       orders,
       deduplicateCollections(collections),
       { persist: false }
     );
 
+    const effStart = startDate && endDate && startDate > endDate ? endDate : startDate;
+    const effEnd = startDate && endDate && startDate > endDate ? startDate : endDate;
+
     const filtered = entries.filter((e: RecalculatedLedgerEntry) => {
-      if (!startDate && !endDate) return true;
-      const d = e.date.slice(0, 10);
-      if (startDate && d < startDate) return false;
-      if (endDate && d > endDate) return false;
+      if (!effStart && !effEnd) return true;
+      const d = getDhakaDateKey(e.date);
+      if (effStart && d && d < effStart) return false;
+      if (effEnd && d && d > effEnd) return false;
       return true;
     });
+
+    // CALC-19: When date filters are active, reflect the filtered period's opening, invoiced, collected & closing balances
+    let computedSummary = fullSummary;
+    if (effStart || effEnd) {
+      let periodOpening = fullSummary.openingBalance;
+      if (effStart) {
+        const beforeStart = entries.filter((e) => {
+          const d = getDhakaDateKey(e.date);
+          return e.type !== "Opening" && d && d < effStart;
+        });
+        if (beforeStart.length > 0) {
+          periodOpening = beforeStart[beforeStart.length - 1].runningBalance;
+        }
+      }
+      const periodInvoiced = filtered
+        .filter((e) => e.type === "Order")
+        .reduce((s, e) => s + Number(e.invoiceAmount || 0), 0);
+      const periodCollected = filtered
+        .filter((e) => e.type === "Collection" || e.type === "Payment" || e.type === "Return")
+        .reduce((s, e) => s + Number(e.paymentAmount || 0), 0);
+      const periodClosing =
+        filtered.length > 0
+          ? filtered[filtered.length - 1].runningBalance
+          : periodOpening;
+
+      computedSummary = {
+        openingBalance: Math.round(periodOpening * 100) / 100,
+        totalInvoiced: Math.round(periodInvoiced * 100) / 100,
+        totalCollected: Math.round(periodCollected * 100) / 100,
+        closingBalance: Math.round(periodClosing * 100) / 100,
+        currentDue: Math.max(0, Math.round(periodClosing * 100) / 100),
+        advanceDeposit: periodClosing < 0 ? Math.abs(Math.round(periodClosing * 100) / 100) : 0,
+        totalInvoices: filtered.filter((e) => e.type === "Order").length,
+      };
+    }
 
     return {
       allEntries: entries,
       filteredEntries: filtered,
-      summary,
+      summary: computedSummary,
     };
   }, [currentCust, orders, collections, startDate, endDate]);
 

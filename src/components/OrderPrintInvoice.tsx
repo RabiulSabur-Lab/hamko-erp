@@ -1,6 +1,6 @@
 import { createPortal } from "react-dom";
 import { type Order } from "@/lib/supabase";
-import { STORAGE_KEYS, getLocalData, r2, getOrderLedgerBalanceSnapshot } from "@/utils/localStore";
+import { STORAGE_KEYS, getLocalData, r2, getOrderLedgerBalanceSnapshot, deduplicateOrderItems } from "@/utils/localStore";
 import { resolveOrderProduct, formatTierLabel } from "@/utils/productUtils";
 import { useUsers } from "@/context/UsersContext";
 
@@ -74,18 +74,8 @@ export function OrderPrintInvoice({ order }: { order: Order }) {
     order.sales_rep?.full_name || order.sales_rep_name || (order as any).created_by_name || "Sales Officer"
   );
   const rawItems: any[] = order.order_items ?? (order as any).items ?? [];
-  // Deduplicate items if identical (same product_id, unit_price, and price_tier)
-  const seenItems = new Set<string>();
-  const items: any[] = rawItems.filter((it: any) => {
-    const key = it.product_id
-      ? `${it.product_id}-${it.unit_price}-${it.price_tier || "Custom"}`
-      : it.id
-      ? String(it.id)
-      : `${it.quantity}-${it.unit_price}`;
-    if (seenItems.has(key)) return false;
-    seenItems.add(key);
-    return true;
-  });
+  // Non-destructive deduplication (CALC-16): removes only duplicate row IDs, preserving legitimate multi-line items
+  const items: any[] = deduplicateOrderItems(rawItems);
   const totalQty = items.reduce((s: number, it: any) => s + (Number(it.quantity) || 0), 0);
 
   // Look up latest customer record from local cache or order.customer

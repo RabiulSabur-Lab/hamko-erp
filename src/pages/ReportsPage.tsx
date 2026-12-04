@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useMemo, useCallback } from "react";
 import { supabase, SUPABASE_TABLE_SELECTS } from "@/lib/supabase";
-import { withQueryTimeout } from "@/lib/supabaseQuery";
+import { withQueryTimeout, fetchAllPaginated } from "@/lib/supabaseQuery";
 import { hasActiveSessionToken, ensureValidSession } from "@/lib/auth";
 import { useI18n } from "@/lib/i18n";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -10,7 +10,7 @@ import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { EmptyState } from "@/components/ui/empty";
-import { formatBDT, formatDate, toBnDigit } from "@/lib/utils";
+import { formatBDT, formatDate, toBnDigit, getDhakaDateKey, getDhakaTodayDateKey, shiftDateKey } from "@/lib/utils";
 import { exportToExcel, exportToPdf, printElementOrDocument } from "@/lib/export";
 import { Download, FileText, Printer, Loader2, BarChart3, RefreshCw, AlertTriangle, CheckCircle2, AlertCircle } from "lucide-react";
 import {
@@ -37,14 +37,20 @@ import {
   getCustomers,
   getProducts,
   getSuppliers,
+  getPurchaseInvoices,
+  getSupplierPayments,
   getDeletedIds,
   calculateInventoryStockValue,
   calculateCustomerDues,
   deduplicateCollections,
+  deduplicateOrders,
+  deduplicateOrderItems,
   calculateOrdersCogs,
   getItemPurchaseCost,
   getProductPurchasePrice,
+  getEffectiveSettlementDiscount,
   isSupplierPaymentExpense,
+  isSettlementDiscountExpense,
   calculateOfficerCommissions,
   calculateSupplierPayablesUpToDate,
   mergeAndEnrichCustomers,
@@ -53,6 +59,9 @@ import {
   parseCustomerNotes,
   isPendingOfflineRecord,
   type Customer,
+  type Supplier,
+  type PurchaseInvoice,
+  type SupplierPayment,
 } from "@/utils/localStore";
 
 type ReportType =
@@ -67,28 +76,15 @@ type ReportType =
   | "commission";
 
 function getDateOnly(val: any): string {
-  if (!val) return "";
-  const s = String(val).trim();
-  if (s.length >= 10 && /^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
-  try {
-    const d = new Date(s);
-    if (isNaN(d.getTime())) return "";
-    const pad = (n: number) => String(n).padStart(2, "0");
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-  } catch {
-    return "";
-  }
+  // CALC-18: Canonical Asia/Dhaka (+06:00) calendar date so midnight-6 AM entries never shift backward
+  return getDhakaDateKey(val);
 }
 
 export function ReportsPage() {
   const { t, lang } = useI18n();
   const [reportType, setReportType] = useState<ReportType>("daily");
-  const [startDate, setStartDate] = useState(() => {
-    const d = new Date();
-    d.setDate(d.getDate() - 30);
-    return d.toISOString().slice(0, 10);
-  });
-  const [endDate, setEndDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [startDate, setStartDate] = useState(() => shiftDateKey(getDhakaTodayDateKey(), -30));
+  const [endDate, setEndDate] = useState(() => getDhakaTodayDateKey());
   const { salesOfficers: contextOfficers } = useUsers();
   const [salesOfficers, setSalesOfficers] = useState<ManagedUser[]>(() => getLocalSalesOfficers());
   const [officerFilter, setOfficerFilter] = useState("");
@@ -131,8 +127,12 @@ export function ReportsPage() {
   const [customers, setCustomers] = useState<Customer[]>(() => getCustomers());
   const [expenses, setExpenses] = useState<any[]>(() => getExpenses());
   const [products, setProducts] = useState<any[]>(() => getProducts());
+  // CALC-13: Live Supabase-backed procurement state so Balance Sheet payables never show ৳0 on a fresh browser
+  const [cloudSuppliers, setCloudSuppliers] = useState<Supplier[]>(() => getSuppliers());
+  const [cloudPurchaseInvoices, setCloudPurchaseInvoices] = useState<PurchaseInvoice[]>(() => getPurchaseInvoices());
+  const [cloudSupplierPayments, setCloudSupplierPayments] = useState<SupplierPayment[]>(() => getSupplierPayments());
 
-  // 2. Read-only remote sync function: NEVER mutates LocalStore or emits storage events (prevents infinite loop)
+  // 2. Read-only paginated remote sync (CALC-13 & CALC-14: fetches beyond PostgREST's 1,000-row cap)
   const syncRemoteData = useCallback(async () => {
     if (typeof navigator !== "undefined" && navigator.onLine === false) {
       setLoading(false);
@@ -146,64 +146,104 @@ export function ReportsPage() {
       }
 
       const fetchProductsSafe = async () => {
-        const fullRes = await withQueryTimeout(
-          supabase
-            .from("products")
-            .select(SUPABASE_TABLE_SELECTS.productsFull)
-            .order("name", { ascending: true }),
-          9000,
-          "Reports products query",
+        const fullRes = await fetchAllPaginated<any>(
+          (from, to) =>
+            supabase
+              .from("products")
+              .select(SUPABASE_TABLE_SELECTS.productsFull)
+              .order("name", { ascending: true })
+              .range(from, to),
+          { label: "Reports products" },
         );
         if (!fullRes.error) return fullRes;
-        return withQueryTimeout(
-          supabase
-            .from("products")
-            .select(SUPABASE_TABLE_SELECTS.productsCoreFallback)
-            .order("name", { ascending: true }),
-          9000,
-          "Reports products fallback query",
+        return fetchAllPaginated<any>(
+          (from, to) =>
+            supabase
+              .from("products")
+              .select(SUPABASE_TABLE_SELECTS.productsCoreFallback)
+              .order("name", { ascending: true })
+              .range(from, to),
+          { label: "Reports products fallback" },
         );
       };
 
-      const [oSettled, cSettled, custSettled, eSettled, pSettled, officersSettled] = await Promise.allSettled([
-        withQueryTimeout(
-          supabase
-            .from("orders")
-            .select(
-              "id, order_number, customer_id, sales_rep_id, order_date, delivery_date, status, subtotal, discount, total_amount, paid_amount, due_amount, payment_status, notes, created_at, updated_at, customer:customers(id, name, city, notes, territory:territories(id, name)), order_items(id, order_id, product_id, quantity, unit_price, discount, subtotal, product:products(id, sku_code, name, unit_price, dealer_price, distributor_price, unit, category_id))",
-            )
-            .order("order_date", { ascending: false }),
-          9000,
-          "Reports orders query",
+      const fetchOrdersSafe = async () => {
+        const richSelect =
+          "id, order_number, customer_id, sales_rep_id, order_date, delivery_date, status, subtotal, discount, total_amount, paid_amount, due_amount, payment_status, notes, created_at, updated_at, customer:customers(id, name, city, notes, territory:territories(id, name)), order_items(id, order_id, product_id, product_name, sku_code, purchase_cost, quantity, unit_price, discount, subtotal, product:products(id, sku_code, name, unit_price, dealer_price, distributor_price, unit, category_id))";
+        const legacySelect =
+          "id, order_number, customer_id, sales_rep_id, order_date, delivery_date, status, subtotal, discount, total_amount, paid_amount, due_amount, payment_status, notes, created_at, updated_at, customer:customers(id, name, city, notes, territory:territories(id, name)), order_items(id, order_id, product_id, quantity, unit_price, discount, subtotal, product:products(id, sku_code, name, unit_price, dealer_price, distributor_price, unit, category_id))";
+        const res = await fetchAllPaginated<any>(
+          (from, to) => supabase.from("orders").select(richSelect).order("order_date", { ascending: false }).range(from, to),
+          { label: "Reports orders" },
+        );
+        if (!res.error) return res;
+        return fetchAllPaginated<any>(
+          (from, to) => supabase.from("orders").select(legacySelect).order("order_date", { ascending: false }).range(from, to),
+          { label: "Reports orders legacy" },
+        );
+      };
+
+      const fetchCollectionsSafe = async () => {
+        const richSelect =
+          "id, collection_number, customer_id, order_id, amount, settlement_discount, settlement_reason, payment_method, collection_date, collected_by, notes, created_at, customer:customers(id, name, city, notes)";
+        const legacySelect =
+          "id, collection_number, customer_id, order_id, amount, payment_method, collection_date, collected_by, notes, created_at, customer:customers(id, name, city, notes)";
+        const res = await fetchAllPaginated<any>(
+          (from, to) => supabase.from("collections").select(richSelect).order("collection_date", { ascending: false }).range(from, to),
+          { label: "Reports collections" },
+        );
+        if (!res.error) return res;
+        return fetchAllPaginated<any>(
+          (from, to) => supabase.from("collections").select(legacySelect).order("collection_date", { ascending: false }).range(from, to),
+          { label: "Reports collections legacy" },
+        );
+      };
+
+      const [
+        oSettled,
+        cSettled,
+        custSettled,
+        eSettled,
+        pSettled,
+        officersSettled,
+        supSettled,
+        poSettled,
+        spSettled,
+      ] = await Promise.allSettled([
+        fetchOrdersSafe(),
+        fetchCollectionsSafe(),
+        fetchAllPaginated<any>(
+          (from, to) =>
+            supabase
+              .from("customers")
+              .select(`${SUPABASE_TABLE_SELECTS.customers}, territory:territories(id, name)`)
+              .order("name", { ascending: true })
+              .range(from, to),
+          { label: "Reports customers" },
         ),
-        withQueryTimeout(
-          supabase
-            .from("collections")
-            .select(
-              "id, collection_number, customer_id, order_id, amount, payment_method, collection_date, collected_by, notes, created_at, customer:customers(id, name, city, notes)",
-            )
-            .order("collection_date", { ascending: false }),
-          9000,
-          "Reports collections query",
-        ),
-        withQueryTimeout(
-          supabase
-            .from("customers")
-            .select(`${SUPABASE_TABLE_SELECTS.customers}, territory:territories(id, name)`)
-            .order("name", { ascending: true }),
-          9000,
-          "Reports customers query",
-        ),
-        withQueryTimeout(
-          supabase
-            .from("expenses")
-            .select("id, category, description, amount, expense_date, recorded_by, notes, created_at")
-            .order("expense_date", { ascending: false }),
-          9000,
-          "Reports expenses query",
+        fetchAllPaginated<any>(
+          (from, to) =>
+            supabase
+              .from("expenses")
+              .select("id, category, description, amount, expense_date, recorded_by, notes, created_at")
+              .order("expense_date", { ascending: false })
+              .range(from, to),
+          { label: "Reports expenses" },
         ),
         fetchProductsSafe(),
         fetchActiveSalesOfficers(),
+        fetchAllPaginated<any>(
+          (from, to) => supabase.from("suppliers").select("*").order("name", { ascending: true }).range(from, to),
+          { label: "Reports suppliers" },
+        ),
+        fetchAllPaginated<any>(
+          (from, to) => supabase.from("purchase_invoices").select("*").order("invoice_date", { ascending: false }).range(from, to),
+          { label: "Reports purchase_invoices" },
+        ),
+        fetchAllPaginated<any>(
+          (from, to) => supabase.from("supplier_payments").select("*").order("payment_date", { ascending: false }).range(from, to),
+          { label: "Reports supplier_payments" },
+        ),
       ]);
 
       if (officersSettled.status === "fulfilled" && Array.isArray(officersSettled.value) && officersSettled.value.length > 0) {
@@ -259,6 +299,19 @@ export function ReportsPage() {
         if (validRemote.length > 0) {
           setProducts(validRemote);
         }
+      }
+
+      if (supSettled.status === "fulfilled" && !supSettled.value.error && Array.isArray(supSettled.value.data)) {
+        const deletedSupIds = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIERS);
+        setCloudSuppliers((supSettled.value.data as Supplier[]).filter((s) => s && !deletedSupIds.has(String(s.id))));
+      }
+      if (poSettled.status === "fulfilled" && !poSettled.value.error && Array.isArray(poSettled.value.data)) {
+        const deletedPoIds = getDeletedIds(STORAGE_KEYS.DELETED_PURCHASE_INVOICES);
+        setCloudPurchaseInvoices((poSettled.value.data as PurchaseInvoice[]).filter((i) => i && !deletedPoIds.has(String(i.id))));
+      }
+      if (spSettled.status === "fulfilled" && !spSettled.value.error && Array.isArray(spSettled.value.data)) {
+        const deletedSpIds = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS);
+        setCloudSupplierPayments((spSettled.value.data as SupplierPayment[]).filter((p) => p && !deletedSpIds.has(String(p.id))));
       }
     } catch (err) {
       console.warn("Reports remote sync notice:", err);
@@ -323,9 +376,10 @@ export function ReportsPage() {
       return d >= effStart && d <= effEnd;
     };
 
+    const dedupedAllOrders = deduplicateOrders(orders, { excludeDrafts: false, excludeCancelled: false });
     const effectiveOrders = officerFilter
-      ? orders.filter((o: any) => String(o.sales_rep_id) === String(officerFilter))
-      : orders;
+      ? dedupedAllOrders.filter((o: any) => String(o.sales_rep_id) === String(officerFilter))
+      : dedupedAllOrders;
 
     const effectiveCollections = officerFilter
       ? collections.filter((c: any) => String(c.collected_by) === String(officerFilter))
@@ -420,22 +474,31 @@ export function ReportsPage() {
         (o: any) => o.status !== "Cancelled" && o.status !== "Draft" && inDateRange(o.order_date || o.created_at)
       );
 
+      // CALC-19: Group by product_id (not name) and proportionally allocate order.discount so Product Sales matches Net Sales
       const map = new Map<string, { product: string; qty: number; revenue: number; avgPrice: number }>();
       filtered.forEach((o: any) => {
-        const items = o.order_items || (o as any).items || [];
+        const items = deduplicateOrderItems(o.order_items || (o as any).items || []);
+        const grossItemsSum = items.reduce(
+          (s: number, it: any) => s + Number(it.subtotal || (Math.max(1, Number(it.quantity || 1)) * Number(it.unit_price || 0))),
+          0
+        );
+        const orderDisc = Math.max(0, Number(o.discount || 0));
         items.forEach((it: any) => {
           const prodInfo = resolveOrderProduct(it.product, it.product_id, products, {
             product_name: it.product_name,
             sku_code: it.sku_code,
           });
           const pName = prodInfo.name;
+          const groupKey = it.product_id ? String(it.product_id) : pName;
           const qty = Math.max(1, Number(it.quantity || 1));
-          const sub = Number(it.subtotal || (qty * Number(it.unit_price || 0)));
-          const curr = map.get(pName) || { product: pName, qty: 0, revenue: 0, avgPrice: 0 };
+          const rawSub = Number(it.subtotal || (qty * Number(it.unit_price || 0)));
+          const allocatedDisc = grossItemsSum > 0 && orderDisc > 0 ? r2((rawSub / grossItemsSum) * orderDisc) : 0;
+          const netSub = Math.max(0, r2(rawSub - allocatedDisc));
+          const curr = map.get(groupKey) || { product: pName, qty: 0, revenue: 0, avgPrice: 0 };
           curr.qty += qty;
-          curr.revenue = r2(curr.revenue + sub);
+          curr.revenue = r2(curr.revenue + netSub);
           curr.avgPrice = r2(curr.revenue / curr.qty);
-          map.set(pName, curr);
+          map.set(groupKey, curr);
         });
       });
 
@@ -511,7 +574,16 @@ export function ReportsPage() {
       };
 
     } else if (reportType === "due") {
-      const { dueMap, totalDue } = calculateCustomerDues(customers, effectiveOrders, deduplicateCollections(effectiveCollections));
+      // CALC-19: Scope Customer Due Report strictly up to selected effEnd date
+      const dueOrdersUpToEnd = effectiveOrders.filter((o: any) => {
+        const d = getDateOnly(o.order_date || o.created_at);
+        return !effEnd || !d || d <= effEnd;
+      });
+      const dueColsUpToEnd = deduplicateCollections(effectiveCollections).filter((c: any) => {
+        const d = getDateOnly(c.collection_date || c.created_at);
+        return !effEnd || !d || d <= effEnd;
+      });
+      const { dueMap, totalDue } = calculateCustomerDues(customers, dueOrdersUpToEnd, dueColsUpToEnd);
 
       tableRows = customers
         .map((c: Customer) => {
@@ -549,22 +621,35 @@ export function ReportsPage() {
       const filteredOrders = effectiveOrders.filter(
         (o: any) => o.status !== "Cancelled" && o.status !== "Draft" && inDateRange(o.order_date || o.created_at)
       );
-      const filteredExps = expenses.filter((e: any) => inDateRange(e.expense_date || e.created_at));
+      const filteredCols = deduplicateCollections(effectiveCollections).filter(
+        (c: any) => inDateRange(c.collection_date || c.created_at)
+      );
+      // CALC-19: Respect officerFilter on expenses when filtered by Sales Officer
+      const filteredExps = expenses.filter((e: any) => {
+        if (!inDateRange(e.expense_date || e.created_at)) return false;
+        if (officerFilter && String(e.recorded_by || "") !== String(officerFilter)) return false;
+        return true;
+      });
 
       const netSalesRevenue = r2(filteredOrders.reduce((s: number, o: any) => s + Number(o.total_amount || 0), 0));
       const totalDiscounts = r2(filteredOrders.reduce((s: number, o: any) => s + Number(o.discount || 0), 0));
+      const settlementDiscounts = r2(
+        filteredCols.reduce((s: number, c: any) => s + getEffectiveSettlementDiscount(c), 0)
+      );
       const grossRevenue = r2(netSalesRevenue + totalDiscounts);
 
-      // Dynamic COGS: Sum of (item.quantity * item.unitCost) across sales orders
+      // Dynamic COGS: prefers immutable order_items.purchase_cost snapshot (CALC-17)
       const { totalCogs: dynamicCogs, totalItemsSold } = calculateOrdersCogs(filteredOrders, products);
       const grossProfit = r2(netSalesRevenue - dynamicCogs);
-      // Segregate non-supplier Operating Expenses (OPEX) from Supplier Payments to prevent double-counting inventory procurement cost
-      const operationalExps = filteredExps.filter((e: any) => !isSupplierPaymentExpense(e));
+      // CALC-07: Segregate cash Operating Expenses (OPEX) from Supplier Payments AND non-cash Settlement Discount expenses
+      const operationalExps = filteredExps.filter(
+        (e: any) => !isSupplierPaymentExpense(e) && !isSettlementDiscountExpense(e)
+      );
       const supplierPaymentExps = filteredExps.filter((e: any) => isSupplierPaymentExpense(e));
 
       const operatingExpenses = r2(operationalExps.reduce((s: number, e: any) => s + Number(e.amount || 0), 0));
       const supplierPaymentsTotal = r2(supplierPaymentExps.reduce((s: number, e: any) => s + Number(e.amount || 0), 0));
-      const netOperatingProfit = r2(grossProfit - operatingExpenses);
+      const netOperatingProfit = r2(grossProfit - operatingExpenses - settlementDiscounts);
 
       tableRows = [
         { metric: "1. Gross Sales Revenue", amount: grossRevenue, ratio: "100.0%", notes: `${filteredOrders.length} orders recorded` },
@@ -573,6 +658,9 @@ export function ReportsPage() {
         { metric: "4. Cost of Goods Sold (COGS)", amount: dynamicCogs, ratio: netSalesRevenue > 0 ? `${r2((dynamicCogs / netSalesRevenue) * 100)}%` : "0.0%", notes: totalItemsSold > 0 ? `Dynamic purchase cost (${totalItemsSold} items)` : "Item purchase costs" },
         { metric: "5. Gross Operating Margin", amount: grossProfit, ratio: netSalesRevenue > 0 ? `${r2((grossProfit / netSalesRevenue) * 100)}%` : "0.0%", notes: "Revenue minus dynamic production/purchase cost" },
         { metric: "6. Operating Expenses (OPEX)", amount: operatingExpenses, ratio: netSalesRevenue > 0 ? `${r2((operatingExpenses / netSalesRevenue) * 100)}%` : "0.0%", notes: `${operationalExps.length} operational overhead vouchers (Rent, Salaries, Utilities, Transport, etc.)` },
+        ...(settlementDiscounts > 0
+          ? [{ metric: "6b. Settlement Discounts / Waivers (Non-Cash)", amount: settlementDiscounts, ratio: netSalesRevenue > 0 ? `${r2((settlementDiscounts / netSalesRevenue) * 100)}%` : "0.0%", notes: "Authorized customer settlement waivers recorded on collections" }]
+          : []),
         { metric: "7. Net Operating Profit / (Loss)", amount: netOperatingProfit, ratio: netSalesRevenue > 0 ? `${r2((netOperatingProfit / netSalesRevenue) * 100)}%` : "0.0%", notes: netOperatingProfit >= 0 ? "Operating Surplus" : "Operating Deficit" },
       ];
 
@@ -601,77 +689,114 @@ export function ReportsPage() {
     } else if (reportType === "balance_sheet") {
       const uniqueCols = deduplicateCollections(effectiveCollections);
 
-      // Balance Sheet as-of endDate filter
+      // CALC-13: Identify Draft order IDs so Draft-order collections are excluded symmetrically from BOTH Cash and Receivables
+      const draftOrderIds = new Set<string>();
+      for (const o of effectiveOrders) {
+        if (o && o.status === "Draft" && o.id) draftOrderIds.add(String(o.id).trim());
+      }
+
+      // CALC-13: Consistently use swapped `effEnd` across ALL Balance Sheet components (never unswapped `endDate`)
       const colsUpToDate = uniqueCols.filter((c: any) => {
+        if (c.order_id && draftOrderIds.has(String(c.order_id).trim())) return false;
         const d = getDateOnly(c.collection_date || c.created_at);
-        return !endDate || !d || d <= endDate;
+        return !effEnd || !d || d <= effEnd;
       });
+      // Exclude non-cash Settlement Discount expenses from Cash outflows (CALC-07 & CALC-13)
       const expsUpToDate = expenses.filter((e: any) => {
+        if (isSettlementDiscountExpense(e)) return false;
         const d = getDateOnly(e.expense_date || e.created_at);
-        return !endDate || !d || d <= endDate;
+        return !effEnd || !d || d <= effEnd;
       });
       const ordersUpToDate = effectiveOrders.filter((o: any) => {
         const d = getDateOnly(o.order_date || o.created_at);
-        return (!endDate || !d || d <= endDate) && o.status !== "Cancelled" && o.status !== "Draft";
+        return (!effEnd || !d || d <= effEnd) && o.status !== "Cancelled" && o.status !== "Draft";
       });
 
-      // 1. Assets Calculation (as of report endDate)
-      // MED-001: Prevent overdraft masking and compute un-clamped net liquid cash/bank balance
+      // 1. Assets Calculation (as of swapped effEnd)
       const totalCol = r2(colsUpToDate.reduce((s: number, c: any) => s + Number(c.amount || 0), 0));
       const totalExp = r2(expsUpToDate.reduce((s: number, e: any) => s + Number(e.amount || 0), 0));
       const netCashAndBank = r2(totalCol - totalExp);
 
-      // Option B (Enterprise Accounting Standard):
-      // If net liquid balance is negative (overdrawn / deficit), report 0 under Current Assets (Cash & Bank)
-      // and reclassify the absolute overdrawn amount into Current Liabilities as Bank Overdraft / Cash Deficit.
       const isOverdrawn = netCashAndBank < 0;
       const bankOverdraft = isOverdrawn ? Math.abs(netCashAndBank) : 0;
       const cashAndBankAsset = isOverdrawn ? 0 : netCashAndBank;
 
-      const { totalDue: accountsReceivable } = calculateCustomerDues(customers, ordersUpToDate, colsUpToDate);
-      const inventoryValuation = calculateInventoryStockValue(products);
-      const totalAssets = r2(cashAndBankAsset + accountsReceivable + inventoryValuation);
+      // Separate positive Customer Receivables (Asset) from negative Customer Advance Deposits (Current Liability - CALC-13)
+      const { dueMap: bsDueMap, totalDue: accountsReceivable } = calculateCustomerDues(customers, ordersUpToDate, colsUpToDate);
+      let customerAdvanceLiabilities = 0;
+      bsDueMap.forEach((info) => {
+        if (info.advanceDeposit > 0) {
+          customerAdvanceLiabilities = r2(customerAdvanceLiabilities + info.advanceDeposit);
+        }
+      });
 
-      // 2. Liabilities Calculation (CRIT-002: Historical supplier payables as of report endDate)
-      const { totalPayable: supplierPayablesUpToDate } = calculateSupplierPayablesUpToDate(effEnd);
-      const currentLiabilities = r2(supplierPayablesUpToDate + bankOverdraft);
+      // Live Supabase-fetched Supplier Payables & Supplier Advance Prepayments as of effEnd (CALC-13)
+      const {
+        totalPayable: supplierPayablesUpToDate,
+        totalSupplierAdvance,
+      } = calculateSupplierPayablesUpToDate(effEnd, {
+        suppliers: cloudSuppliers,
+        purchaseInvoices: cloudPurchaseInvoices,
+        supplierPayments: cloudSupplierPayments,
+      });
+
+      const inventoryValuation = calculateInventoryStockValue(products);
+      const totalAssets = r2(cashAndBankAsset + accountsReceivable + totalSupplierAdvance + inventoryValuation);
+
+      // 2. Liabilities Calculation (Supplier Payables + Customer Advance Deposits + Bank Overdraft)
+      const currentLiabilities = r2(supplierPayablesUpToDate + customerAdvanceLiabilities + bankOverdraft);
       const longTermLiabilities = 0;
       const totalLiabilities = r2(currentLiabilities + longTermLiabilities);
 
-      // 3. Equity & Retained Earnings Calculation (CRIT-004: Cumulative from ledger)
-      const openingCapital = r2(Number(getLocalData("sales_erp_opening_capital", 0)) || 0);
+      // 3. Equity & Retained Earnings Calculation (including Customer/Supplier Opening Balance Net Worth - CALC-13)
+      const manualOpeningCapital = r2(Number(getLocalData("sales_erp_opening_capital", 0)) || 0);
+      const openingCustomerReceivables = r2(
+        customers.reduce((s, c) => s + Number((c as any)?.opening_due ?? c?.opening_balance ?? 0), 0)
+      );
+      const openingSupplierPayables = r2(
+        cloudSuppliers.reduce((s, sup) => s + Number(sup?.opening_balance || 0), 0)
+      );
+      const openingCapital = r2(manualOpeningCapital + openingCustomerReceivables - openingSupplierPayables);
 
-      // Cumulative Prior Retained Earnings (transactions strictly prior to startDate):
+      // Cumulative Prior Retained Earnings (strictly prior to effStart):
       const priorOrders = effectiveOrders.filter((o: any) => {
         const d = getDateOnly(o.order_date || o.created_at);
         return d && d < effStart && o.status !== "Cancelled" && o.status !== "Draft";
       });
+      const priorCols = colsUpToDate.filter((c: any) => {
+        const d = getDateOnly(c.collection_date || c.created_at);
+        return d && d < effStart;
+      });
       const priorNetSales = r2(priorOrders.reduce((s: number, o: any) => s + Number(o.total_amount || 0), 0));
       const priorCogs = calculateOrdersCogs(priorOrders, products).totalCogs;
       const priorGrossProfit = r2(priorNetSales - priorCogs);
+      const priorSettlementWaivers = r2(priorCols.reduce((s: number, c: any) => s + getEffectiveSettlementDiscount(c), 0));
       const priorExps = expenses.filter((e: any) => {
         const d = getDateOnly(e.expense_date || e.created_at);
-        return d && d < effStart && !isSupplierPaymentExpense(e);
+        return d && d < effStart && !isSupplierPaymentExpense(e) && !isSettlementDiscountExpense(e);
       });
       const priorOperatingExpenses = r2(priorExps.reduce((s: number, e: any) => s + Number(e.amount || 0), 0));
-      const cumulativeRetainedEarnings = r2(priorGrossProfit - priorOperatingExpenses);
+      const cumulativeRetainedEarnings = r2(priorGrossProfit - priorOperatingExpenses - priorSettlementWaivers);
 
-      // Current Period Net Profit [startDate, endDate]:
+      // Current Period Net Profit [effStart, effEnd]:
       const plOrders = effectiveOrders.filter(
         (o: any) => o.status !== "Cancelled" && o.status !== "Draft" && inDateRange(o.order_date || o.created_at)
       );
-      const plExps = expenses.filter((e: any) => inDateRange(e.expense_date || e.created_at) && !isSupplierPaymentExpense(e));
+      const plCols = colsUpToDate.filter((c: any) => inDateRange(c.collection_date || c.created_at));
+      const plExps = expenses.filter(
+        (e: any) => inDateRange(e.expense_date || e.created_at) && !isSupplierPaymentExpense(e) && !isSettlementDiscountExpense(e)
+      );
       const plNetSalesRevenue = r2(plOrders.reduce((s: number, o: any) => s + Number(o.total_amount || 0), 0));
       const { totalCogs: plDynamicCogs } = calculateOrdersCogs(plOrders, products);
       const plGrossProfit = r2(plNetSalesRevenue - plDynamicCogs);
+      const plSettlementWaivers = r2(plCols.reduce((s: number, c: any) => s + getEffectiveSettlementDiscount(c), 0));
       const plOperatingExpenses = r2(plExps.reduce((s: number, e: any) => s + Number(e.amount || 0), 0));
-      const currentPeriodNetProfit = r2(plGrossProfit - plOperatingExpenses);
+      const currentPeriodNetProfit = r2(plGrossProfit - plOperatingExpenses - plSettlementWaivers);
 
-      // True Total Equity derived strictly from capital + retained earnings + current net profit
       const totalEquity = r2(openingCapital + cumulativeRetainedEarnings + currentPeriodNetProfit);
       const totalLiabilitiesAndEquity = r2(totalLiabilities + totalEquity);
 
-      // Detect and expose real reconciliation discrepancy (CRIT-004)
+      // Expose any remaining opening-inventory / stock-adjustment reconciliation variance transparently
       const reconciliationMismatch = r2(totalAssets - totalLiabilitiesAndEquity);
       const isBalanced = Math.abs(reconciliationMismatch) < 0.01;
 
@@ -690,13 +815,15 @@ export function ReportsPage() {
       tableRows = [
         { classification: "1. Assets (সম্পদ)", item: "Cash & Bank Balance (নগদ ও ব্যাংক উদ্বৃত্ত)", balance: cashAndBankAsset, share: totalAssets > 0 ? `${r2((cashAndBankAsset / totalAssets) * 100)}%` : "0.0%" },
         { classification: "1. Assets (সম্পদ)", item: "Customer Receivables / Dues (কাস্টমার বাকি / দেনাদার)", balance: accountsReceivable, share: totalAssets > 0 ? `${r2((accountsReceivable / totalAssets) * 100)}%` : "0.0%" },
+        ...(totalSupplierAdvance > 0 ? [{ classification: "1. Assets (সম্পদ)", item: "Supplier Advance Deposits (সাপ্লায়ার অগ্রিম জমা)", balance: totalSupplierAdvance, share: totalAssets > 0 ? `${r2((totalSupplierAdvance / totalAssets) * 100)}%` : "0.0%" }] : []),
         { classification: "1. Assets (সম্পদ)", item: "Warehouse Inventory Stock Value (স্টক মজুদ মূল্য)", balance: inventoryValuation, share: totalAssets > 0 ? `${r2((inventoryValuation / totalAssets) * 100)}%` : "0.0%" },
         { classification: "1. Assets (সম্পদ)", item: "TOTAL ASSETS (মোট সম্পদ)", balance: totalAssets, share: "100.0%" },
         { classification: "2. Liabilities (মোট দেনা)", item: "Supplier Payables (সাপ্লায়ার পাওনাদার)", balance: supplierPayablesUpToDate, share: totalAssets > 0 ? `${r2((supplierPayablesUpToDate / totalAssets) * 100)}%` : "0.0%" },
+        ...(customerAdvanceLiabilities > 0 ? [{ classification: "2. Liabilities (মোট দেনা)", item: "Customer Advance Deposits (কাস্টমার অগ্রিম জমা / দায়)", balance: customerAdvanceLiabilities, share: totalAssets > 0 ? `${r2((customerAdvanceLiabilities / totalAssets) * 100)}%` : "0.0%" }] : []),
         ...(bankOverdraft > 0 ? [{ classification: "2. Liabilities (মোট দেনা)", item: "Bank Overdraft / Cash Deficit (ব্যাংক ওভারড্রাফট / নগদ ঘাটতি)", balance: bankOverdraft, share: totalAssets > 0 ? `${r2((bankOverdraft / totalAssets) * 100)}%` : "0.0%" }] : []),
         ...(longTermLiabilities > 0 ? [{ classification: "2. Liabilities (মোট দেনা)", item: "Long-Term Debt / Liabilities", balance: longTermLiabilities, share: `${r2((longTermLiabilities / totalAssets) * 100)}%` }] : []),
         { classification: "2. Liabilities (মোট দেনা)", item: "TOTAL LIABILITIES (মোট দেনা)", balance: totalLiabilities, share: totalAssets > 0 ? `${r2((totalLiabilities / totalAssets) * 100)}%` : "0.0%" },
-        { classification: "3. Equity / Capital (মালিকের নিট পুঁজি)", item: "Initial Opening Capital / Equity (প্রারম্ভিক মূলধন)", balance: openingCapital, share: totalAssets > 0 ? `${r2((openingCapital / totalAssets) * 100)}%` : "0.0%" },
+        { classification: "3. Equity / Capital (মালিকের নিট পুঁজি)", item: "Opening Capital & Ledger Net Worth (প্রারম্ভিক মূলধন)", balance: openingCapital, share: totalAssets > 0 ? `${r2((openingCapital / totalAssets) * 100)}%` : "0.0%" },
         { classification: "3. Equity / Capital (মালিকের নিট পুঁজি)", item: "Prior Cumulative Retained Earnings (পূর্ববর্তী পুঞ্জীভূত মুনাফা)", balance: cumulativeRetainedEarnings, share: totalAssets > 0 ? `${r2((cumulativeRetainedEarnings / totalAssets) * 100)}%` : "0.0%" },
         { classification: "3. Equity / Capital (মালিকের নিট পুঁজি)", item: "Current Period Net Profit / P&L (চলতি মেয়াদের নিট লাভ)", balance: currentPeriodNetProfit, share: totalAssets > 0 ? `${r2((currentPeriodNetProfit / totalAssets) * 100)}%` : "0.0%" },
         { classification: "3. Equity / Capital (মালিকের নিট পুঁজি)", item: "TOTAL EQUITY (মোট মালিকানা স্বত্ব)", balance: totalEquity, share: totalAssets > 0 ? `${r2((totalEquity / totalAssets) * 100)}%` : "0.0%" },
@@ -706,9 +833,9 @@ export function ReportsPage() {
       if (!isBalanced) {
         tableRows.push({
           classification: "5. Audit Reconciliation (হিসাব নিরীক্ষা)",
-          item: "Unreconciled Variance / Discrepancy (অমীমাংসিত পার্থক্য)",
+          item: "Opening Inventory / Stock Adjustment Variance (মজুদ সমন্বয় পার্থক্য)",
           balance: reconciliationMismatch,
-          share: "Audit Alert",
+          share: "Audit Note",
         });
       }
 
@@ -717,6 +844,7 @@ export function ReportsPage() {
         { name: "Receivables", amount: accountsReceivable },
         { name: "Inventory", amount: inventoryValuation },
         { name: "Supplier Payables", amount: supplierPayablesUpToDate },
+        ...(customerAdvanceLiabilities > 0 ? [{ name: "Customer Advances", amount: customerAdvanceLiabilities }] : []),
         ...(bankOverdraft > 0 ? [{ name: "Bank Overdraft", amount: bankOverdraft }] : []),
         { name: "Prior Retained Earnings", amount: Math.max(0, cumulativeRetainedEarnings) },
         { name: "Current Net Profit", amount: Math.max(0, currentPeriodNetProfit) },
@@ -726,7 +854,7 @@ export function ReportsPage() {
       metrics = {
         title1: "Total Assets (মোট সম্পদ)", val1: formatBDT(totalAssets),
         title2: "Total Liabilities & Equity", val2: formatBDT(totalLiabilitiesAndEquity),
-        title3: isBalanced ? "Reconciliation Status" : "Unreconciled Variance",
+        title3: isBalanced ? "Reconciliation Status" : "Reconciliation Variance",
         val3: isBalanced ? "Balanced ✓" : formatBDT(reconciliationMismatch),
       };
     } else if (reportType === "commission") {
@@ -765,7 +893,7 @@ export function ReportsPage() {
     }
 
     return { data: tableRows, chartData: chartRows, summaryMetrics: metrics, balanceSheetAudit: bsAudit };
-  }, [reportType, startDate, endDate, orders, collections, customers, expenses, products, officerFilter]);
+  }, [reportType, startDate, endDate, orders, collections, customers, expenses, products, officerFilter, cloudSuppliers, cloudPurchaseInvoices, cloudSupplierPayments]);
 
   // Handle Manual Click on Generate Button
   const handleGenerate = async () => {

@@ -217,9 +217,16 @@ export function InventoryPage() {
     const handleLocalStorageSync = () => {
       if (!mountedRef.current) return;
       const pendingMap = pendingQtyMapRef.current;
+      // CALC-15: Recompute pending stock map dynamically on storage sync instead of reusing stale mount-time ref
+      const freshPendingMap = computePendingStockMap(
+        getLocalData<any[]>(STORAGE_KEYS.ORDERS, []),
+        getLocalData<any[]>(STORAGE_KEYS.PURCHASE_INVOICES, []),
+        getDeletedIds(STORAGE_KEYS.DELETED_ORDERS),
+      );
+      pendingQtyMapRef.current = freshPendingMap;
       const syncedLocal = attachPendingQuantities(
         filterActiveProducts(getProducts(), getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS)),
-        pendingMap,
+        freshPendingMap,
       ).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
       if (syncedLocal.length > 0) {
         setProducts(syncedLocal);
@@ -348,8 +355,12 @@ export function InventoryPage() {
         const activeList = filterActiveProducts(rawProductList as Product[], deletedIds);
 
         const enriched = activeList.map((p: any) => {
-          const directStock = getEffectiveStockQuantity(p);
-          const remoteStock = directStock > 0 ? directStock : (invByProduct.get(String(p.id)) ?? directStock);
+          // CALC-02: Trust explicit products.stock_quantity (including legitimate sold-out 0) so stale warehouse rows never resurrect sold-out stock
+          const hasExplicitDirectStock =
+            p.stock_quantity !== null && p.stock_quantity !== undefined && p.stock_quantity !== "";
+          const remoteStock = hasExplicitDirectStock
+            ? getEffectiveStockQuantity(p)
+            : (invByProduct.get(String(p.id)) ?? 0);
           const resolvedCost = getProductPurchasePrice(p);
           const effectiveReorder = getEffectiveReorderLevel(p);
           const pendingInfo = pendingByProduct.get(String(p.id)) || { pendingIn: 0, reservedOut: 0, totalPending: 0 };
@@ -362,6 +373,7 @@ export function InventoryPage() {
             cost_price: resolvedCost > 0 ? resolvedCost : null,
             stock_quantity: remoteStock,
             stock: remoteStock,
+            net_available_stock: Math.max(0, remoteStock - pendingInfo.reservedOut),
             reorder_level: effectiveReorder,
             pending_in_qty: pendingInfo.pendingIn,
             reserved_out_qty: pendingInfo.reservedOut,
@@ -472,7 +484,78 @@ export function InventoryPage() {
     setSaving(true);
     try {
       const delta = txType === "Stock In" ? qty : -qty;
-      adjustProductStock(form.product_id, delta, "Main Warehouse", { skipRemoteProductUpdate: true });
+      const nowIso = new Date().toISOString();
+      const txId = generateUuid();
+      const curStockBefore = Math.max(0, Math.round(Number(targetProduct.stock_quantity ?? 0)));
+      if ((txType === "Stock Out" || txType === "Damage") && qty > curStockBefore) {
+        toast.error(`Insufficient stock available for ${targetProduct.name} (current ${curStockBefore}, requested ${qty})`);
+        return;
+      }
+
+      // 1. Persist atomically in Supabase FIRST (RPC with FOR UPDATE lock + single fallback) - eliminates CALC-15 double-path race!
+      const { error: rpcErr } = await supabase.rpc("record_stock_transaction", {
+        p_tx: {
+          id: txId,
+          product_id: form.product_id,
+          transaction_type: txType,
+          quantity: qty,
+          from_warehouse: "Main",
+          to_warehouse: "Main",
+          reference: form.reference?.trim() ?? "",
+          notes: form.notes?.trim() ?? "",
+          performed_by: profile?.id ?? "",
+          transaction_date: nowIso,
+        },
+      });
+
+      if (rpcErr) {
+        // Surface strict business validation / RBAC errors directly without falling back
+        const errMsg = String(rpcErr.message || "");
+        if (
+          rpcErr.code === "42501" ||
+          rpcErr.code === "22023" ||
+          errMsg.toLowerCase().includes("insufficient stock") ||
+          errMsg.toLowerCase().includes("forbidden")
+        ) {
+          toast.error(errMsg || "Stock adjustment rejected by server");
+          return;
+        }
+
+        // Only fall back to direct table writes if RPC function is missing/incompatible
+        const nextStock = String(txType) === "Adjustment" ? Math.max(0, qty) : Math.max(0, curStockBefore + delta);
+        const cleanTx = sanitizeStockTxPayload({
+          id: txId,
+          product_id: form.product_id,
+          transaction_type: txType,
+          quantity: qty,
+          from_warehouse: "Main",
+          to_warehouse: "Main",
+          reference: form.reference?.trim() || null,
+          notes: form.notes?.trim() || null,
+          performed_by: profile?.id ?? null,
+          transaction_date: nowIso,
+        }, true);
+
+        const { error: insErr } = await supabase.from("stock_transactions").insert(cleanTx);
+        if (insErr) {
+          toast.error(`Stock transaction failed: ${insErr.message}`);
+          return;
+        }
+        const { error: prodErr } = await supabase
+          .from("products")
+          .update({ stock_quantity: nextStock, updated_at: nowIso })
+          .eq("id", form.product_id);
+        if (prodErr) {
+          toast.error(`Product stock update failed: ${prodErr.message}`);
+          return;
+        }
+        await supabase
+          .from("inventory")
+          .upsert({ product_id: form.product_id, warehouse: "Main", quantity: nextStock, updated_at: nowIso }, { onConflict: "product_id,warehouse" });
+      }
+
+      // 2. Confirmed in Supabase: mirror exact synced state into localStorage & React state (skipping duplicate remote write)
+      adjustProductStock(form.product_id, delta, "Main", { skipRemoteProductUpdate: true });
       const sorted = attachPendingQuantities(
         filterActiveProducts(
           getProducts(),
@@ -482,86 +565,30 @@ export function InventoryPage() {
       ).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
       setProducts(sorted);
 
-      const nowIso = new Date().toISOString();
       const newTxRecord = {
-        id: generateUuid(),
+        id: txId,
         product_id: form.product_id,
         transaction_type: txType,
         quantity: qty,
-        from_warehouse: "Main Warehouse",
-        to_warehouse: "Main Warehouse",
+        from_warehouse: "Main",
+        to_warehouse: "Main",
         reference: form.reference?.trim() || null,
         notes: form.notes?.trim() || null,
         performed_by: profile?.id ?? null,
         transaction_date: nowIso,
         created_at: nowIso,
         product: targetProduct,
-        _unsynced: true,
+        _unsynced: false,
         _modifiedAt: Date.now(),
-        is_offline: true,
+        is_offline: false,
       };
       const existingTx = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
-      setLocalData(STORAGE_KEYS.TRANSACTIONS, [newTxRecord, ...(Array.isArray(existingTx) ? existingTx : [])]);
+      setLocalData(STORAGE_KEYS.TRANSACTIONS, [newTxRecord, ...(Array.isArray(existingTx) ? existingTx.filter((t) => t?.id !== txId) : [])]);
 
       toast.success(`${txType} updated successfully`);
       setDialogOpen(false);
       window.dispatchEvent(new Event("sales_erp_storage_update"));
       dispatchGlobalStateUpdate({ type: "inventory_adjusted", recordId: form.product_id });
-
-      // 3. Record stock transaction in Supabase via RPC or direct table insert fallback
-      try {
-        const { error } = await supabase.rpc("record_stock_transaction", {
-          p_tx: {
-            product_id: form.product_id,
-            transaction_type: txType,
-            quantity: qty,
-            from_warehouse: "Main Warehouse",
-            to_warehouse: "Main Warehouse",
-            reference: form.reference?.trim() ?? "",
-            notes: form.notes?.trim() ?? "",
-            performed_by: profile?.id ?? "",
-          },
-        });
-
-        if (error) {
-          console.warn("RPC record_stock_transaction notice, using direct table fallback:", error.message);
-          const cleanTx = sanitizeStockTxPayload({
-            product_id: form.product_id,
-            transaction_type: txType,
-            quantity: qty,
-            from_warehouse: "Main Warehouse",
-            to_warehouse: "Main Warehouse",
-            reference: form.reference?.trim() || null,
-            notes: form.notes?.trim() || null,
-            performed_by: profile?.id ?? null,
-            transaction_date: nowIso,
-          }, true);
-          await supabase
-            .from("stock_transactions")
-            .insert(cleanTx)
-            .then(undefined, (insErr) => console.warn("Direct stock_transactions insert notice:", insErr));
-
-          // Also ensure remote product stock is updated in fallback
-          const curStock = Math.max(0, Number(targetProduct.stock_quantity ?? 0));
-          const nextStock = Math.max(0, curStock + delta);
-          await supabase
-            .from("products")
-            .update({ stock_quantity: nextStock, updated_at: nowIso })
-            .eq("id", form.product_id)
-            .then(undefined, (prodErr) => console.warn("Direct product stock fallback notice:", prodErr));
-        }
-
-        // Mark local transaction record as synced
-        const storedTx = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
-        if (Array.isArray(storedTx)) {
-          setLocalData(
-            STORAGE_KEYS.TRANSACTIONS,
-            storedTx.map((tx: any) => (tx.id === newTxRecord.id ? { ...tx, _unsynced: false, is_offline: false } : tx))
-          );
-        }
-      } catch (rpcErr) {
-        console.warn("Stock transaction remote sync notice (persisted locally with unsynced protection):", rpcErr);
-      }
     } catch (e: any) {
       toast.error(e.message);
     } finally {

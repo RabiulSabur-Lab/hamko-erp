@@ -100,11 +100,15 @@ export function numberToWords(
   amount: number | null | undefined,
   lang: "en" | "bn" = "en"
 ): string {
-  if (!amount || isNaN(Number(amount))) {
+  const numeric = Number(amount);
+  if (!Number.isFinite(numeric) || numeric === 0) {
     return lang === "bn" ? "শূন্য টাকা মাত্র" : "Zero Taka Only";
   }
-  const num = Math.floor(Math.abs(Number(amount)));
-  if (num === 0) {
+
+  const totalPaisa = Math.round(Math.abs(numeric) * 100);
+  const wholeTaka = Math.floor(totalPaisa / 100);
+  const paisa = totalPaisa % 100;
+  if (wholeTaka === 0 && paisa === 0) {
     return lang === "bn" ? "শূন্য টাকা মাত্র" : "Zero Taka Only";
   }
 
@@ -139,22 +143,28 @@ export function numberToWords(
       return res;
     };
 
-    const crore = Math.floor(num / 10000000);
-    let remainder = num % 10000000;
-    const lakh = Math.floor(remainder / 100000);
-    remainder = remainder % 100000;
-    const thousand = Math.floor(remainder / 1000);
-    remainder = remainder % 1000;
-    const hundredAndLess = remainder;
+    // Recursively handles arbitrarily large amounts (>= 10^10)
+    const convertIntegerBn = (n: number): string => {
+      if (n <= 0) return "";
+      const crore = Math.floor(n / 10000000);
+      let remainder = n % 10000000;
+      const lakh = Math.floor(remainder / 100000);
+      remainder = remainder % 100000;
+      const thousand = Math.floor(remainder / 1000);
+      remainder = remainder % 1000;
+      const parts: string[] = [];
+      if (crore > 0) parts.push(`${crore >= 1000 ? convertIntegerBn(crore) : convertThreeDigitsBn(crore)} কোটি`);
+      if (lakh > 0) parts.push(`${convertTwoDigitsBn(lakh)} লক্ষ`);
+      if (thousand > 0) parts.push(`${convertTwoDigitsBn(thousand)} হাজার`);
+      if (remainder > 0) parts.push(convertThreeDigitsBn(remainder));
+      return parts.filter(Boolean).join(" ").trim();
+    };
 
-    const parts: string[] = [];
-    if (crore > 0) parts.push(convertThreeDigitsBn(crore) + " কোটি");
-    if (lakh > 0) parts.push(convertTwoDigitsBn(lakh) + " লক্ষ");
-    if (thousand > 0) parts.push(convertTwoDigitsBn(thousand) + " হাজার");
-    if (hundredAndLess > 0) parts.push(convertThreeDigitsBn(hundredAndLess));
-
-    const res = parts.filter(Boolean).join(" ").trim();
-    return (res || "শূন্য") + " টাকা মাত্র";
+    const takaWords = convertIntegerBn(wholeTaka);
+    const paisaWords = paisa > 0 ? convertTwoDigitsBn(paisa) : "";
+    if (takaWords && paisaWords) return `${takaWords} টাকা ${paisaWords} পয়সা মাত্র`;
+    if (paisaWords) return `${paisaWords} পয়সা মাত্র`;
+    return `${takaWords || "শূন্য"} টাকা মাত্র`;
   }
 
   // English words converter
@@ -168,7 +178,7 @@ export function numberToWords(
   ];
 
   const convertTwoDigits = (n: number): string => {
-    if (n < 20) return ones[n];
+    if (n < 20) return ones[n] || "";
     const unit = n % 10;
     return tens[Math.floor(n / 10)] + (unit ? " " + ones[unit] : "");
   };
@@ -182,22 +192,27 @@ export function numberToWords(
     return res;
   };
 
-  const crore = Math.floor(num / 10000000);
-  let remainder = num % 10000000;
-  const lakh = Math.floor(remainder / 100000);
-  remainder = remainder % 100000;
-  const thousand = Math.floor(remainder / 1000);
-  remainder = remainder % 1000;
-  const hundredAndLess = remainder;
+  const convertIntegerEn = (n: number): string => {
+    if (n <= 0) return "";
+    const crore = Math.floor(n / 10000000);
+    let remainder = n % 10000000;
+    const lakh = Math.floor(remainder / 100000);
+    remainder = remainder % 100000;
+    const thousand = Math.floor(remainder / 1000);
+    remainder = remainder % 1000;
+    const parts: string[] = [];
+    if (crore > 0) parts.push(`${crore >= 1000 ? convertIntegerEn(crore) : convertThreeDigits(crore)} Crore`);
+    if (lakh > 0) parts.push(`${convertTwoDigits(lakh)} Lakh`);
+    if (thousand > 0) parts.push(`${convertTwoDigits(thousand)} Thousand`);
+    if (remainder > 0) parts.push(convertThreeDigits(remainder));
+    return parts.filter(Boolean).join(" ").trim();
+  };
 
-  const parts: string[] = [];
-  if (crore > 0) parts.push(convertThreeDigits(crore) + " Crore");
-  if (lakh > 0) parts.push(convertTwoDigits(lakh) + " Lakh");
-  if (thousand > 0) parts.push(convertTwoDigits(thousand) + " Thousand");
-  if (hundredAndLess > 0) parts.push(convertThreeDigits(hundredAndLess));
-
-  const res = parts.filter(Boolean).join(" ").trim();
-  return (res || "Zero") + " Taka Only";
+  const takaWords = convertIntegerEn(wholeTaka);
+  const paisaWords = paisa > 0 ? convertTwoDigits(paisa) : "";
+  if (takaWords && paisaWords) return `${takaWords} Taka and ${paisaWords} Paisa Only`;
+  if (paisaWords) return `${paisaWords} Paisa Only`;
+  return `${takaWords || "Zero"} Taka Only`;
 }
 
 export function CollectionDetailsModal({

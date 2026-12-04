@@ -8,7 +8,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
 import { Plus, Trash2, ArrowLeft, Loader2, DollarSign, Info, Sparkles, Mic, HelpCircle } from "lucide-react";
-import { formatBDT, cn } from "@/lib/utils";
+import { formatBDT, cn, getDhakaTodayDateKey, parseDhakaDateTimeToIso } from "@/lib/utils";
 import { useRouter } from "@/router";
 import { useI18n } from "@/lib/i18n";
 import { useAuth, resolveVerifiedRole } from "@/lib/auth";
@@ -40,6 +40,7 @@ import {
   deduplicateCollections,
   getCustomerLedgerDetails,
   getCustomerCurrentBalance,
+  getProductReservedStockMap,
   adjustProductStock,
   generateOrderNumber,
   generateCollectionNumber,
@@ -48,7 +49,17 @@ import {
   reconcileProductsWithRemote,
 } from "@/utils/localStore";
 import { normalizePaymentMethod } from "@/utils/cloudSync";
-import { sanitizeFormulaInput, formatTierLabel, calculateDefaultPriceTiers, DEFAULT_TIER_NAMES, filterActiveProducts, canonicalizeCategoryName } from "@/utils/productUtils";
+import {
+  sanitizeFormulaInput,
+  formatTierLabel,
+  normalizeTierKey,
+  matchPriceTier,
+  firstPositivePrice,
+  calculateDefaultPriceTiers,
+  DEFAULT_TIER_NAMES,
+  filterActiveProducts,
+  canonicalizeCategoryName,
+} from "@/utils/productUtils";
 import {
   sanitizeOrderPayload,
   sanitizeOrderItemPayload,
@@ -76,16 +87,27 @@ export interface OrderItemRow {
  */
 export function getProductDistributorPrice(product?: Product | null): number {
   if (!product) return 0;
-  return Number(product.distributor_price ?? product.purchase_price ?? 0);
+  return firstPositivePrice(
+    (product as any).purchase_cost,
+    product.distributor_price,
+    (product as any).purchase_price,
+    (product as any).cost_price,
+  );
 }
 
 /**
- * Resolves the DP (Selling Base Rate) for a product.
- * Base selling price used for order creation and customer tier discounts = product.unit_price.
+ * Resolves the DP (Selling Base Rate) for a product (CALC-05 / CALC-17).
+ * Uses `firstPositivePrice` so `unit_price: 0` cleanly falls back to `dealer_price` instead of triggering legacy markup columns.
  */
 export function getProductUnitPrice(product?: Product | null): number {
   if (!product) return 0;
-  return Number(product.unit_price ?? 0);
+  return firstPositivePrice(
+    product.unit_price,
+    (product as any).dp_price,
+    (product as any).selling_price,
+    product.dealer_price,
+    (product as any).price,
+  );
 }
 
 /**
@@ -94,6 +116,7 @@ export function getProductUnitPrice(product?: Product | null): number {
  */
 export function getProductPriceTiers(product?: any | null): { name: string; price: number }[] {
   if (!product) return [];
+  const dpVal = getProductUnitPrice(product);
   let tiers = product?.price_tiers;
   if (typeof tiers === "string") {
     try {
@@ -103,7 +126,6 @@ export function getProductPriceTiers(product?: any | null): { name: string; pric
     }
   }
   if (Array.isArray(tiers) && tiers.length > 0) {
-    const dpVal = Number(product?.unit_price ?? product?.dp_price ?? product?.selling_price ?? product?.dealer_price ?? 0);
     const resolved = tiers
       .filter((t: any) => t && (t?.name != null || t?.tier_name != null))
       .map((t: any) => {
@@ -131,16 +153,26 @@ export function getProductPriceTiers(product?: any | null): { name: string; pric
       price: Number(price) || 0,
     }));
   }
-  const dpRate = Number(product?.unit_price ?? product?.dp_price ?? product?.selling_price ?? product?.dealer_price ?? 0);
-  if (dpRate > 0) {
-    return calculateDefaultPriceTiers(dpRate).map(t => ({ name: t.name, price: t.price }));
+  if (dpVal > 0) {
+    return calculateDefaultPriceTiers(dpVal).map((t) => ({ name: t.name, price: t.price }));
   }
-  // Fallback to legacy fields if present on product
+  // Fallback to legacy columns ONLY when sane (guard against CALC-05 inverted +10%/+12% markups > base dealer_price)
+  const legacyBase = firstPositivePrice(product?.dealer_price, product?.unit_price);
   const legacy: { name: string; price: number }[] = [];
-  if (product?.d10_price && Number(product.d10_price) > 0) legacy.push({ name: "D10", price: Number(product.d10_price) });
-  if (product?.b12_price && Number(product.b12_price) > 0) legacy.push({ name: "B12", price: Number(product.b12_price) });
-  if (product?.d12_price && Number(product.d12_price) > 0) legacy.push({ name: "D12", price: Number(product.d12_price) });
-  if (product?.b14_price && Number(product.b14_price) > 0) legacy.push({ name: "B14", price: Number(product.b14_price) });
+  const pushSafeLegacy = (tierName: string, rawVal: any) => {
+    const num = Number(rawVal);
+    if (!Number.isFinite(num) || num <= 0) return;
+    if (legacyBase > 0 && num > legacyBase) {
+      // Inverted legacy markup detected: replace with true discounted tier price
+      legacy.push({ name: tierName, price: priceForTier(legacyBase, tierName) });
+    } else {
+      legacy.push({ name: tierName, price: r2(num) });
+    }
+  };
+  pushSafeLegacy("D10", product?.d10_price);
+  pushSafeLegacy("B12", product?.b12_price);
+  pushSafeLegacy("D12", product?.d12_price);
+  pushSafeLegacy("B14", product?.b14_price);
   return legacy;
 }
 
@@ -173,7 +205,7 @@ export function getTierForCustomerType(customerType?: string | null): string {
  */
 export function priceForTier(baseDistributorPrice: number, tier: string): number {
   const dp = Math.max(0, Number(baseDistributorPrice) || 0);
-  const cleanTier = formatTierLabel(tier).toUpperCase();
+  const cleanTier = normalizeTierKey(tier);
   switch (cleanTier) {
     case "D6":
       return r2(dp * 0.94);
@@ -181,13 +213,18 @@ export function priceForTier(baseDistributorPrice: number, tier: string): number
       return r2(dp * 0.94 * 0.98);
     case "D8":
       return r2(dp * 0.92);
+    case "B10":
+      return r2(dp * 0.92 * 0.98);
     case "D10":
       return r2(dp * 0.9);
     case "B12":
+      return r2(dp * 0.92 * 0.96);
+    case "D1B12":
       return r2(dp * 0.9 * 0.98);
     case "D12":
       return r2(dp * 0.88);
     case "B14":
+    case "D1B14":
       return r2(dp * 0.88 * 0.98);
     case "DP":
     default:
@@ -525,19 +562,17 @@ export function OrderCreate() {
         let newUnitPrice = 0;
         let appliedTier = defaultTier;
 
-        if (dynamicTiers.length > 0) {
-          const matched = dynamicTiers.find(
-            (dt: any) =>
-              formatTierLabel(dt?.name).toLowerCase() === defaultTier.toLowerCase() ||
-              dt?.name?.toLowerCase().trim() === defaultTier.toLowerCase().trim() ||
-              dt?.name?.toLowerCase().includes(defaultTier.toLowerCase())
-          );
+        if (normalizeTierKey(defaultTier) === "DP") {
+          appliedTier = "DP";
+          newUnitPrice = baseDP;
+        } else if (dynamicTiers.length > 0) {
+          const matched = matchPriceTier(dynamicTiers, defaultTier);
           if (matched) {
             appliedTier = formatTierLabel(matched.name);
-            newUnitPrice = Number(matched.price) || 0;
+            newUnitPrice = Number(matched.price) || priceForTier(baseDP, defaultTier);
           } else {
-            appliedTier = formatTierLabel(dynamicTiers[0]?.name);
-            newUnitPrice = Number(dynamicTiers[0]?.price) || 0;
+            appliedTier = defaultTier;
+            newUnitPrice = priceForTier(baseDP, defaultTier);
           }
         } else {
           newUnitPrice = priceForTier(baseDP, defaultTier);
@@ -583,12 +618,12 @@ export function OrderCreate() {
         const appliedTier = item.tier || formatTierLabel(customerDefaultTier) || "DP";
 
         let unitPrice = baseDP;
-        if (dynamicTiers.length > 0) {
-          const matched = dynamicTiers.find(
-            (dt: any) => formatTierLabel(dt?.name).toUpperCase() === appliedTier.toUpperCase()
-          );
+        if (normalizeTierKey(appliedTier) === "DP") {
+          unitPrice = baseDP;
+        } else if (dynamicTiers.length > 0) {
+          const matched = matchPriceTier(dynamicTiers, appliedTier);
           if (matched) {
-            unitPrice = Number(matched.price) || baseDP;
+            unitPrice = Number(matched.price) || priceForTier(baseDP, appliedTier);
           } else {
             unitPrice = priceForTier(baseDP, appliedTier);
           }
@@ -656,34 +691,25 @@ export function OrderCreate() {
           const baseDP = getProductUnitPrice(prod);
           const dynamicTiers = getProductPriceTiers(prod) || [];
 
-          if (dynamicTiers.length > 0) {
-            const targetTierName = formatTierLabel(current.price_tier || customerDefaultTier);
-            const matchedTier = dynamicTiers.find(
-              (dt: any) =>
-                formatTierLabel(dt?.name).toLowerCase() === targetTierName.toLowerCase() ||
-                dt?.name?.toLowerCase().trim() === targetTierName.toLowerCase().trim() ||
-                dt?.name?.toLowerCase().includes(targetTierName.toLowerCase())
-            );
-
+          const targetTierName = formatTierLabel(current.price_tier || customerDefaultTier);
+          const targetKey = normalizeTierKey(targetTierName);
+          if (current.price_tier === "Custom" && current.unit_price) {
+            // keep custom override
+          } else if (targetKey === "DP" || !targetKey) {
+            current.price_tier = "DP";
+            current.unit_price = baseDP;
+          } else if (dynamicTiers.length > 0) {
+            const matchedTier = matchPriceTier(dynamicTiers, targetTierName);
             if (matchedTier) {
               current.price_tier = formatTierLabel(matchedTier.name);
-              current.unit_price = Number(matchedTier.price) || 0;
-            } else if (current.price_tier === "Custom" && current.unit_price) {
-              // keep custom override
-            } else if (targetTierName === "DP") {
-              current.price_tier = "DP";
-              current.unit_price = baseDP;
+              current.unit_price = Number(matchedTier.price) || priceForTier(baseDP, targetTierName);
             } else {
-              current.price_tier = formatTierLabel(dynamicTiers[0]?.name);
-              current.unit_price = Number(dynamicTiers[0]?.price) || 0;
+              current.price_tier = targetTierName;
+              current.unit_price = priceForTier(baseDP, targetTierName);
             }
           } else {
-            const tierToApply =
-              current.price_tier && current.price_tier !== "Custom"
-                ? formatTierLabel(current.price_tier)
-                : "DP";
-            current.price_tier = tierToApply;
-            current.unit_price = tierToApply === "DP" ? baseDP : priceForTier(baseDP, tierToApply);
+            current.price_tier = targetTierName;
+            current.unit_price = priceForTier(baseDP, targetTierName);
           }
         } else {
           current.unit_price = 0;
@@ -700,18 +726,14 @@ export function OrderCreate() {
           const prod = productsMap.get(current.product_id) || (products || []).find((p) => p?.id === current.product_id);
           if (prod) {
             const dynamicTiers = getProductPriceTiers(prod) || [];
-            const matchedCustom = dynamicTiers.find(
-              (dt: any) =>
-                formatTierLabel(dt?.name).toLowerCase() === cleanVal.toLowerCase() ||
-                dt?.name === value
-            );
+            const matchedCustom = matchPriceTier(dynamicTiers, cleanVal) || matchPriceTier(dynamicTiers, value);
 
-            if (matchedCustom) {
-              current.price_tier = formatTierLabel(matchedCustom.name);
-              current.unit_price = Number(matchedCustom.price) || 0;
-            } else if (cleanVal === "DP" || value === "DP") {
+            if (normalizeTierKey(cleanVal) === "DP" || normalizeTierKey(value) === "DP") {
               current.price_tier = "DP";
               current.unit_price = getProductUnitPrice(prod);
+            } else if (matchedCustom) {
+              current.price_tier = formatTierLabel(matchedCustom.name);
+              current.unit_price = Number(matchedCustom.price) || priceForTier(getProductUnitPrice(prod), cleanVal);
             } else if (cleanVal !== "Custom" && value !== "Custom") {
               const baseDP = getProductUnitPrice(prod);
               current.unit_price = priceForTier(baseDP, cleanVal);
@@ -753,13 +775,14 @@ export function OrderCreate() {
     return Math.max(0, r2((Number(subtotal) || 0) - disc));
   }, [subtotal, orderDiscount]);
 
-  // Advance balance applied to reduce due
+  // Advance balance applied to reduce due (CALC-19: never apply advance credit to unconfirmed Draft/Cancelled orders)
   const appliedAdvance = useMemo(() => {
+    if (String(status) === "Draft" || String(status) === "Cancelled") return 0;
     if (!useAdvance || (Number(availableAdvance) || 0) <= 0) return 0;
     const tot = Number(total) || 0;
     const adv = Number(availableAdvance) || 0;
     return r2(Math.min(tot, adv));
-  }, [useAdvance, availableAdvance, total]);
+  }, [status, useAdvance, availableAdvance, total]);
 
   const remainingAfterAdvance = useMemo(() => {
     const tot = Number(total) || 0;
@@ -821,34 +844,103 @@ export function OrderCreate() {
       return;
     }
 
-    // Backend/submission handler re-validates stock before inserting non-Draft orders
-    if (status !== "Draft") {
-      const freshProducts = products;
+    const orderId = generateUuid();
+    const nowIso = new Date().toISOString();
+
+    // 1. Build sanitized line items FIRST so header totals & stock validation use the exact clamped values (CALC-16)
+    const sanitizedItems = validItems.map((it) => {
+      const qty = Math.max(1, Math.round(Number(it.quantity) || 1));
+      const uPrice = Math.max(0, r2(Number(it.unit_price) || 0));
+      const disc = Math.max(0, r2(Number(it.discount) || 0));
+      const prod = products.find((p) => p.id === it.product_id);
+      const prodCost = prod
+        ? Math.max(0, r2(Number((prod as any).purchase_cost || prod.distributor_price || 0)))
+        : 0;
+      return {
+        id: generateUuid(),
+        order_id: orderId,
+        product_id: it.product_id,
+        product_name: prod?.name || null,
+        sku_code: prod?.sku_code || null,
+        purchase_cost: prodCost > 0 ? prodCost : null,
+        quantity: qty,
+        unit_price: uPrice,
+        discount: disc,
+        subtotal: Math.max(0, r2((uPrice - disc) * qty)),
+        price_tier: it.price_tier || "DP",
+        created_at: nowIso,
+        product: prod,
+      };
+    });
+
+    const finalSubtotal = r2(sanitizedItems.reduce((sum, it) => sum + it.subtotal, 0));
+    const finalDiscount = Math.max(0, r2(Number(orderDiscount) || 0));
+    const finalTotal = Math.max(0, r2(finalSubtotal - finalDiscount));
+
+    // Evaluate Draft-to-Pending promotion BEFORE stock validation (CALC-01)
+    const tentativeAdv =
+      String(status) === "Draft" || String(status) === "Cancelled" || !useAdvance || (Number(availableAdvance) || 0) <= 0
+        ? 0
+        : r2(Math.min(finalTotal, Number(availableAdvance) || 0));
+    const tentativeRemAfterAdv = Math.max(0, r2(finalTotal - tentativeAdv));
+    const tentativeAdditionalCash =
+      finalTotal <= 0
+        ? 0
+        : paymentStatusType === "Full Paid"
+        ? tentativeRemAfterAdv
+        : paymentStatusType === "Full Due"
+        ? 0
+        : Math.min(tentativeRemAfterAdv, Math.max(0, r2(Number(paidAmount) || 0)));
+
+    const isDraftWithPayment = status === "Draft" && tentativeAdditionalCash > 0;
+    const finalOrderStatus = isDraftWithPayment ? "Pending" : status;
+
+    const finalAppliedAdvance =
+      String(finalOrderStatus) === "Draft" || String(finalOrderStatus) === "Cancelled" || !useAdvance || (Number(availableAdvance) || 0) <= 0
+        ? 0
+        : r2(Math.min(finalTotal, Number(availableAdvance) || 0));
+    const finalRemAfterAdv = Math.max(0, r2(finalTotal - finalAppliedAdvance));
+    let finalAdditionalCash = 0;
+    let finalPaid = 0;
+    let finalDue = 0;
+    if (finalTotal > 0) {
+      if (paymentStatusType === "Full Paid") {
+        finalAdditionalCash = finalRemAfterAdv;
+        finalPaid = finalTotal;
+        finalDue = 0;
+      } else if (paymentStatusType === "Full Due") {
+        finalAdditionalCash = 0;
+        finalPaid = finalAppliedAdvance;
+        finalDue = finalRemAfterAdv;
+      } else {
+        finalAdditionalCash = Math.min(finalRemAfterAdv, Math.max(0, r2(Number(paidAmount) || 0)));
+        finalPaid = r2(finalAppliedAdvance + finalAdditionalCash);
+        finalDue = Math.max(0, r2(finalRemAfterAdv - finalAdditionalCash));
+      }
+    }
+
+    // 2. Aggregated real-time stock validation accounting for existing Pending/Approved reserved stock (CALC-01)
+    if (["Pending", "Approved", "Delivered"].includes(finalOrderStatus)) {
+      const freshProducts = getProducts().length > 0 ? getProducts() : products;
       const productQuantities = new Map<string, number>();
-      for (const it of validItems) {
-        const currentSum = productQuantities.get(it.product_id) || 0;
-        productQuantities.set(it.product_id, currentSum + (Number(it.quantity) || 0));
+      for (const it of sanitizedItems) {
+        productQuantities.set(it.product_id, (productQuantities.get(it.product_id) || 0) + it.quantity);
       }
 
-      for (const it of validItems) {
-        const prod = freshProducts.find((p) => p.id === it.product_id) || products.find((p) => p.id === it.product_id);
-        const prodName = prod?.name || "Product";
-        const baseStock = Math.max(0, Number(prod?.stock_quantity ?? (prod as any)?.stock ?? 0));
-        const requestedQty = Number(it.quantity) || 0;
-
-        if (baseStock <= 0 || requestedQty > baseStock) {
-          toast.error(`Insufficient stock available for ${prodName}`);
-          return;
-        }
-      }
-
+      const reservedMap = getProductReservedStockMap(getOrders());
       for (const [prodId, totalRequested] of productQuantities.entries()) {
         const prod = freshProducts.find((p) => p.id === prodId) || products.find((p) => p.id === prodId);
         const prodName = prod?.name || "Product";
         const baseStock = Math.max(0, Number(prod?.stock_quantity ?? (prod as any)?.stock ?? 0));
+        const reservedByOthers = reservedMap.get(String(prodId)) || 0;
+        const availableStock = Math.max(0, baseStock - reservedByOthers);
 
-        if (baseStock <= 0 || totalRequested > baseStock) {
-          toast.error(`Insufficient stock available for ${prodName}`);
+        if (availableStock <= 0 || totalRequested > availableStock) {
+          toast.error(
+            `Insufficient available stock for ${prodName} (need ${totalRequested}, available ${availableStock}${
+              reservedByOthers > 0 ? `, ${reservedByOthers} reserved by Pending/Approved orders` : ""
+            })`
+          );
           return;
         }
       }
@@ -857,8 +949,6 @@ export function OrderCreate() {
     setSaving(true);
     try {
       const orderNumber = generateOrderNumber();
-      const orderId = generateUuid();
-      const nowIso = new Date().toISOString();
 
       let formattedDeliveryDate: string | null = null;
       if (deliveryDate) {
@@ -867,43 +957,21 @@ export function OrderCreate() {
         if (m) formattedDeliveryDate = m[1];
       }
 
-      const sanitizedItems = validItems.map((it) => {
-        const qty = Math.max(1, Math.round(Number(it.quantity) || 1));
-        const uPrice = Math.max(0, r2(Number(it.unit_price) || 0));
-        const disc = Math.max(0, r2(Number(it.discount) || 0));
-        const prod = products.find((p) => p.id === it.product_id);
-        return {
-          id: generateUuid(),
-          order_id: orderId,
-          product_id: it.product_id,
-          product_name: prod?.name || null,
-          sku_code: prod?.sku_code || null,
-          quantity: qty,
-          unit_price: uPrice,
-          discount: disc,
-          subtotal: Math.max(0, r2((uPrice - disc) * qty)),
-          price_tier: it.price_tier || "DP",
-          created_at: nowIso,
-          product: prod,
-        };
-      });
-
       const finalDbPaymentStatus: "Paid" | "Partial" | "Unpaid" =
-        paymentStatusType === "Full Paid" || (calculatedDue <= 0 && total > 0)
+        paymentStatusType === "Full Paid" || (finalDue <= 0 && finalTotal > 0)
           ? "Paid"
-          : calculatedPaid > 0
+          : finalPaid > 0
           ? "Partial"
           : "Unpaid";
 
       const currentUserId = (isValidUuid(profile?.id) ? profile?.id : null) || (isValidUuid(user?.id) ? user?.id : null);
       const currentUserName = getUserName(profile?.id || user?.id, "Sales Officer");
 
-      // CRIT-003: Prevent draft order advance collection asymmetry
-      const isDraftWithPayment = status === "Draft" && Number(additionalCashPaid) > 0;
-      const finalOrderStatus = isDraftWithPayment ? "Pending" : status;
       if (isDraftWithPayment) {
         toast.info("Advance cash received: Order promoted from Draft to Pending to maintain symmetric ledger balance.");
       }
+
+      const normalizedOrderIso = orderDate ? parseDhakaDateTimeToIso(orderDate) : nowIso;
 
       const newOrderRecord: Order & { items?: any[] } = {
         id: orderId,
@@ -913,16 +981,16 @@ export function OrderCreate() {
         sales_rep_name: currentUserName,
         created_by_name: currentUserName,
         sales_rep: profile ? ({ id: profile.id, full_name: profile.full_name, email: profile.email } as any) : undefined,
-        order_date: orderDate ? new Date(orderDate).toISOString() : nowIso,
+        order_date: normalizedOrderIso,
         delivery_date: formattedDeliveryDate,
         status: finalOrderStatus as any,
-        subtotal: r2(Number(subtotal) || 0),
-        discount: r2(Number(orderDiscount) || 0),
-        total_amount: r2(Number(total) || 0),
-        due_amount: r2(Number(calculatedDue) || 0),
-        dueAmount: r2(Number(calculatedDue) || 0),
-        paid_amount: r2(Number(calculatedPaid) || 0),
-        paidAmount: r2(Number(calculatedPaid) || 0),
+        subtotal: finalSubtotal,
+        discount: finalDiscount,
+        total_amount: finalTotal,
+        due_amount: finalDue,
+        dueAmount: finalDue,
+        paid_amount: finalPaid,
+        paidAmount: finalPaid,
         payment_status: finalDbPaymentStatus,
         paymentStatus: paymentStatusType,
         payment_method: paymentMethod,
@@ -932,24 +1000,24 @@ export function OrderCreate() {
         customer: selectedCustomer,
         order_items: sanitizedItems,
         items: Array.from(sanitizedItems),
-        advance_applied: r2(Number(appliedAdvance) || 0),
-        additional_paid: r2(Number(additionalCashPaid) || 0),
+        advance_applied: finalAppliedAdvance,
+        additional_paid: finalAdditionalCash,
       };
 
-      // 1. Direct Supabase Central Database Insert: Order FIRST
+      // 1. Direct Supabase Central Database Insert: Order FIRST (using exact sanitized header totals)
       const cleanOrderPayload = sanitizeOrderPayload({
         id: orderId,
         order_number: orderNumber,
         customer_id: customerId,
         sales_rep_id: currentUserId,
-        order_date: newOrderRecord.order_date,
+        order_date: normalizedOrderIso,
         delivery_date: formattedDeliveryDate,
         status: finalOrderStatus,
-        subtotal: subtotal,
-        discount: newOrderRecord.discount,
-        total_amount: total,
-        due_amount: calculatedDue,
-        paid_amount: calculatedPaid,
+        subtotal: finalSubtotal,
+        discount: finalDiscount,
+        total_amount: finalTotal,
+        due_amount: finalDue,
+        paid_amount: finalPaid,
         payment_status: finalDbPaymentStatus,
         notes: newOrderRecord.notes,
         created_at: nowIso,
@@ -962,7 +1030,7 @@ export function OrderCreate() {
         return;
       }
 
-      // 2. Insert line items (preserving product_name & sku_code snapshot with pre-migration fallback)
+      // 2. Insert line items (preserving product_name, sku_code, purchase_cost snapshot with pre-migration fallback)
       const cleanItemsPayload = sanitizedItems.map((it) =>
         sanitizeOrderItemPayload({
           id: it.id,
@@ -970,6 +1038,7 @@ export function OrderCreate() {
           product_id: it.product_id,
           product_name: it.product_name || it.product?.name || null,
           sku_code: it.sku_code || it.product?.sku_code || null,
+          purchase_cost: it.purchase_cost ?? null,
           quantity: it.quantity,
           unit_price: it.unit_price,
           discount: it.discount,
@@ -983,9 +1052,12 @@ export function OrderCreate() {
         itemsErr &&
         (itemsErr.code === "PGRST204" ||
           String(itemsErr.message || "").includes("product_name") ||
-          String(itemsErr.message || "").includes("sku_code"))
+          String(itemsErr.message || "").includes("sku_code") ||
+          String(itemsErr.message || "").includes("purchase_cost"))
       ) {
-        const legacyItemsPayload = cleanItemsPayload.map(({ product_name: _pn, sku_code: _sk, ...rest }) => rest);
+        const legacyItemsPayload = cleanItemsPayload.map(
+          ({ product_name: _pn, sku_code: _sk, purchase_cost: _pc, ...rest }) => rest
+        );
         const retryRes = await supabase.from("order_items").insert(legacyItemsPayload);
         itemsErr = retryRes.error;
       }
@@ -999,15 +1071,15 @@ export function OrderCreate() {
       const colNumber = generateCollectionNumber(getCollections());
       const colCreatedIso = new Date(Date.now() + 1000).toISOString();
 
-      if (additionalCashPaid > 0) {
+      if (finalAdditionalCash > 0) {
         const cleanColPayload = sanitizeCollectionPayload({
           id: colId,
           collection_number: colNumber,
           customer_id: customerId,
           order_id: orderId,
-          amount: additionalCashPaid,
+          amount: finalAdditionalCash,
           payment_method: paymentMethod,
-          collection_date: newOrderRecord.order_date || nowIso,
+          collection_date: normalizedOrderIso,
           collected_by: currentUserId,
           notes: `Payment for order ${orderNumber} (${paymentStatusType})`,
           created_at: colCreatedIso,
@@ -1025,15 +1097,15 @@ export function OrderCreate() {
       saveOrders(updatedOrdersList);
 
       let updatedCollectionsList = getCollections();
-      if (additionalCashPaid > 0) {
+      if (finalAdditionalCash > 0) {
         const newCollection: Collection = {
           id: colId,
           collection_number: colNumber,
           customer_id: customerId,
           order_id: orderId,
-          amount: additionalCashPaid,
+          amount: finalAdditionalCash,
           payment_method: paymentMethod as any,
-          collection_date: newOrderRecord.order_date || nowIso,
+          collection_date: normalizedOrderIso,
           collected_by: currentUserId || null,
           collector_name: currentUserName,
           collected_by_name: currentUserName,
@@ -1041,10 +1113,10 @@ export function OrderCreate() {
           notes: `Payment for order ${orderNumber} (${paymentStatusType})`,
           created_at: colCreatedIso,
           customer: selectedCustomer ? { ...selectedCustomer } : undefined,
-          previous_due: r2(signedPreviousBalance + (finalOrderStatus === "Draft" ? 0 : total)),
-          remaining_due: r2(signedPreviousBalance + (finalOrderStatus === "Draft" ? 0 : total) - additionalCashPaid),
-          previousDue: r2(signedPreviousBalance + (finalOrderStatus === "Draft" ? 0 : total)),
-          remainingDue: r2(signedPreviousBalance + (finalOrderStatus === "Draft" ? 0 : total) - additionalCashPaid),
+          previous_due: r2(signedPreviousBalance + (finalOrderStatus === "Draft" ? 0 : finalTotal)),
+          remaining_due: r2(signedPreviousBalance + (finalOrderStatus === "Draft" ? 0 : finalTotal) - finalAdditionalCash),
+          previousDue: r2(signedPreviousBalance + (finalOrderStatus === "Draft" ? 0 : finalTotal)),
+          remainingDue: r2(signedPreviousBalance + (finalOrderStatus === "Draft" ? 0 : finalTotal) - finalAdditionalCash),
         };
         updatedCollectionsList = deduplicateCollections([newCollection, ...updatedCollectionsList]);
         saveCollections(updatedCollectionsList);
@@ -1071,14 +1143,34 @@ export function OrderCreate() {
         })
         .eq("id", customerId);
 
-      // 6. Stock reduction if delivered
+      // 6. Stock reduction + audit stock_transactions log if created directly as Delivered (CALC-15)
       if (finalOrderStatus === "Delivered") {
-        for (const it of validItems) {
-          const qty = Number(it.quantity) || 0;
-          if (qty > 0) {
-            adjustProductStock(it.product_id, -qty, "Main Warehouse");
-          }
+        const perProductQty = new Map<string, number>();
+        for (const it of sanitizedItems) {
+          perProductQty.set(it.product_id, (perProductQty.get(it.product_id) || 0) + it.quantity);
         }
+        perProductQty.forEach((qty, pid) => {
+          if (qty > 0) adjustProductStock(pid, -qty, "Main Warehouse");
+        });
+        const newTxs = sanitizedItems.map((it) => ({
+          id: generateUuid(),
+          product_id: it.product_id,
+          transaction_type: "Stock Out" as const,
+          quantity: it.quantity,
+          from_warehouse: "Main",
+          to_warehouse: "Main",
+          reference: orderNumber,
+          notes: `Order ${orderNumber} created as Delivered`,
+          performed_by: currentUserId,
+          transaction_date: nowIso,
+          product: it.product,
+        }));
+        const existingTx = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
+        setLocalData(STORAGE_KEYS.TRANSACTIONS, [...newTxs, ...(Array.isArray(existingTx) ? existingTx : [])]);
+        const dbTxRows = newTxs.map(({ product: _p, ...tx }) => tx);
+        await supabase.from("stock_transactions").insert(dbTxRows).then(undefined, (err) => {
+          console.warn("Supabase delivered order stock_transactions insert notice:", err);
+        });
       }
 
       dispatchGlobalStateUpdate({ customerId, type: "order_created" });

@@ -152,22 +152,40 @@ export function DebitNoteModal({
     setSaving(true);
     try {
       const finalDnNumber = debitNoteNumber.trim() || generateDebitNoteNumber();
-      const combinedNotes = notes.trim()
+      const baseNotes = notes.trim()
         ? `${reasonCategory}: ${notes.trim()}`
         : reasonCategory;
+      // CALC-12: Embed [DEBIT_NOTE] marker so cloud sync never converts a Debit Note into a fake Cash Expense
+      const combinedNotes = /\[DEBIT_NOTE\]/i.test(baseNotes) ? baseNotes : `[DEBIT_NOTE] ${baseNotes}`;
 
       const paymentId = generateUuid();
-      const { error: dnErr } = await supabase.from("supplier_payments").insert({
+      let { error: dnErr } = await supabase.from("supplier_payments").insert({
         id: paymentId,
         payment_number: finalDnNumber,
         reference_no: finalDnNumber,
         supplier_id: selectedSupplier.id,
         supplier_name: selectedSupplier.name,
         amount: returnAmount,
-        payment_method: "cash",
+        payment_method: "debit_note",
         payment_date: returnDate,
         notes: combinedNotes,
       });
+
+      // Fallback if DB CHECK constraint restricts payment_method to cash/bank/cheque
+      if (dnErr && (dnErr.code === "23514" || String(dnErr.message || "").toLowerCase().includes("check constraint"))) {
+        const retryRes = await supabase.from("supplier_payments").insert({
+          id: paymentId,
+          payment_number: finalDnNumber,
+          reference_no: finalDnNumber,
+          supplier_id: selectedSupplier.id,
+          supplier_name: selectedSupplier.name,
+          amount: returnAmount,
+          payment_method: "cash",
+          payment_date: returnDate,
+          notes: combinedNotes,
+        });
+        dnErr = retryRes.error;
+      }
 
       const isTableCacheNotice =
         dnErr &&

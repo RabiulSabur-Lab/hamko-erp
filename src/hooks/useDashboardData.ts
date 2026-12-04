@@ -11,11 +11,13 @@ import {
 import { useAuth, hasActiveSessionToken } from "@/lib/auth";
 import {
   withQueryTimeout,
+  fetchAllPaginated,
   classifySupabaseError,
   isRlsOrPermissionError,
   DASHBOARD_QUERY_TIMEOUT_MS,
   type SupabaseFailureKind,
 } from "@/lib/supabaseQuery";
+import { getDhakaDateKey, getDhakaTodayDateKey, shiftDateKey } from "@/lib/utils";
 import { useAutoSync } from "@/hooks/useAutoSync";
 import {
   STORAGE_KEYS,
@@ -24,6 +26,7 @@ import {
   getCollections,
   getCustomers,
   getProducts,
+  calculateCustomerDues,
   reconcileProductsWithRemote,
   reconcileOrdersWithRemote,
   reconcileCollectionsWithRemote,
@@ -65,8 +68,6 @@ interface SafeQueryResult<T> {
 
 const SKELETON_HARD_CAP_MS = 3500;
 const MIN_AUTO_FETCH_INTERVAL_MS = 1500;
-const MAX_LOCAL_CACHE_ORDERS = 400;
-const MAX_LOCAL_CACHE_COLLECTIONS = 800;
 
 /**
  * Yields control back to the browser's main thread so rendering and user input never freeze.
@@ -161,33 +162,43 @@ function scheduleIdleTask(cb: () => void): void {
 }
 
 function computePreviousMetrics(
+  ordersList: Order[],
   collectionsList: Collection[],
   customersList: Customer[],
   prevMonthStart: string,
   monthStart: string,
-  prevWeekEndIso: string,
+  prevWeekEndDateKey: string,
 ): PrevDashboardMetrics {
   let prevCollection = 0;
   for (let i = 0; i < collectionsList.length; i++) {
     const c = collectionsList[i];
-    const cDate = String(c?.collection_date || c?.created_at || "").slice(0, 10);
-    if (cDate >= prevMonthStart && cDate < monthStart) {
+    const cDate = getDhakaDateKey(c?.collection_date || c?.created_at);
+    if (cDate && cDate >= prevMonthStart && cDate < monthStart) {
       prevCollection += Number(c?.amount || 0);
     }
   }
 
-  const prevWeekCutoffMs = new Date(prevWeekEndIso).getTime();
-  let prevDue = 0;
-  let prevCustCount = 0;
-  for (let i = 0; i < customersList.length; i++) {
-    const cust = customersList[i];
-    if (!cust || cust.is_active === false || cust.status === "Inactive") continue;
-    const createdMs = cust.created_at ? new Date(cust.created_at).getTime() : 0;
-    if (createdMs > 0 && createdMs < prevWeekCutoffMs) {
-      prevCustCount++;
-      prevDue += Number(cust.current_due || 0);
-    }
-  }
+  // CALC-19: Compute true historical customer due as of 7 days ago instead of summing today's current_due
+  const ordersUpToPrevWeek = (Array.isArray(ordersList) ? ordersList : []).filter((o: any) => {
+    const d = getDhakaDateKey(o?.order_date || o?.created_at);
+    return !d || d <= prevWeekEndDateKey;
+  });
+  const colsUpToPrevWeek = (Array.isArray(collectionsList) ? collectionsList : []).filter((c: any) => {
+    const d = getDhakaDateKey(c?.collection_date || c?.created_at);
+    return !d || d <= prevWeekEndDateKey;
+  });
+  const activeCustomersThen = (Array.isArray(customersList) ? customersList : []).filter((cust) => {
+    if (!cust || cust.is_active === false || cust.status === "Inactive") return false;
+    const createdKey = getDhakaDateKey(cust.created_at);
+    return !createdKey || createdKey <= prevWeekEndDateKey;
+  });
+
+  const prevCustCount = activeCustomersThen.length;
+  const { totalDue: prevDue } = calculateCustomerDues(
+    activeCustomersThen,
+    ordersUpToPrevWeek,
+    colsUpToPrevWeek,
+  );
 
   return { prevCollection, prevDue, prevCustCount };
 }
@@ -268,12 +279,13 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
             console.warn("[Dashboard] Session token absent or expired; proceeding with public cloud read.");
           }
 
-          const now = new Date();
-          const pad = (n: number) => String(n).padStart(2, "0");
-          const monthStart = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-01`;
-          const prevMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-          const prevMonthStart = `${prevMonth.getFullYear()}-${pad(prevMonth.getMonth() + 1)}-01`;
-          const prevWeekEnd = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+          const todayDhaka = getDhakaTodayDateKey();
+          const [todayYr, todayMo] = todayDhaka.split("-").map(Number);
+          const monthStart = `${todayYr}-${String(todayMo).padStart(2, "0")}-01`;
+          const prevMoYear = todayMo === 1 ? todayYr - 1 : todayYr;
+          const prevMoNum = todayMo === 1 ? 12 : todayMo - 1;
+          const prevMonthStart = `${prevMoYear}-${String(prevMoNum).padStart(2, "0")}-01`;
+          const prevWeekEnd = shiftDateKey(todayDhaka, -7);
 
           const isSchemaOrRelationErr = (err: any): boolean => {
             if (!err) return false;
@@ -290,94 +302,94 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
             );
           };
 
-          // 2. Schema-verified, bounded queries with explicit 9s timeout & try/catch per query.
+          // 2. Paginated cloud queries (CALC-14: cleanly fetches beyond PostgREST's 1,000-row cap)
           const fetchProductsSafe = async (): Promise<SafeQueryResult<Product>> => {
-            const fullRes = await executeTimedQuery<Product>(
-              () =>
+            const fullRes = await fetchAllPaginated<Product>(
+              (from, to) =>
                 supabase
                   .from("products")
                   .select(SUPABASE_TABLE_SELECTS.productsFull)
                   .order("name", { ascending: true })
-                  .limit(2000) as unknown as PromiseLike<{ data: Product[] | null; error: any }>,
-              "Products query",
+                  .range(from, to) as unknown as PromiseLike<{ data: Product[] | null; error: any }>,
+              { label: "Dashboard products", timeoutMs: 12000 },
             );
             if (!fullRes.error && Array.isArray(fullRes.data) && fullRes.data.length > 0) return fullRes;
 
-            const coreRes = await executeTimedQuery<Product>(
-              () =>
+            const coreRes = await fetchAllPaginated<Product>(
+              (from, to) =>
                 supabase
                   .from("products")
                   .select(SUPABASE_TABLE_SELECTS.productsCoreFallback)
                   .order("name", { ascending: true })
-                  .limit(2000) as unknown as PromiseLike<{ data: Product[] | null; error: any }>,
-              "Products fallback query",
+                  .range(from, to) as unknown as PromiseLike<{ data: Product[] | null; error: any }>,
+              { label: "Dashboard products fallback", timeoutMs: 12000 },
             );
             if (!coreRes.error && Array.isArray(coreRes.data) && coreRes.data.length > 0) return coreRes;
 
-            return executeTimedQuery<Product>(
-              () =>
+            return fetchAllPaginated<Product>(
+              (from, to) =>
                 supabase
                   .from("products")
                   .select(SUPABASE_TABLE_SELECTS.productsFlatFallback)
                   .order("name", { ascending: true })
-                  .limit(2000) as unknown as PromiseLike<{ data: Product[] | null; error: any }>,
-              "Products flat fallback query",
+                  .range(from, to) as unknown as PromiseLike<{ data: Product[] | null; error: any }>,
+              { label: "Dashboard products flat fallback", timeoutMs: 12000 },
             );
           };
 
           const fetchOrdersSafe = async (): Promise<SafeQueryResult<Order>> => {
-            const fullRes = await executeTimedQuery<Order>(
-              () =>
+            const fullRes = await fetchAllPaginated<Order>(
+              (from, to) =>
                 supabase
                   .from("orders")
                   .select(SUPABASE_TABLE_SELECTS.ordersWithItemsAndCustomer)
                   .order("order_date", { ascending: false })
-                  .limit(1000) as unknown as PromiseLike<{ data: Order[] | null; error: any }>,
-              "Orders query",
+                  .range(from, to) as unknown as PromiseLike<{ data: Order[] | null; error: any }>,
+              { label: "Dashboard orders", timeoutMs: 12000 },
             );
             if (!fullRes.error && Array.isArray(fullRes.data) && fullRes.data.length > 0) return fullRes;
 
-            const coreRes = await executeTimedQuery<Order>(
-              () =>
+            const coreRes = await fetchAllPaginated<Order>(
+              (from, to) =>
                 supabase
                   .from("orders")
                   .select(SUPABASE_TABLE_SELECTS.ordersCoreFallback)
                   .order("order_date", { ascending: false })
-                  .limit(1000) as unknown as PromiseLike<{ data: Order[] | null; error: any }>,
-              "Orders fallback query",
+                  .range(from, to) as unknown as PromiseLike<{ data: Order[] | null; error: any }>,
+              { label: "Dashboard orders fallback", timeoutMs: 12000 },
             );
             if (!coreRes.error && Array.isArray(coreRes.data) && coreRes.data.length > 0) return coreRes;
 
-            return executeTimedQuery<Order>(
-              () =>
+            return fetchAllPaginated<Order>(
+              (from, to) =>
                 supabase
                   .from("orders")
                   .select(SUPABASE_TABLE_SELECTS.ordersFlatFallback)
                   .order("order_date", { ascending: false })
-                  .limit(1000) as unknown as PromiseLike<{ data: Order[] | null; error: any }>,
-              "Orders flat fallback query",
+                  .range(from, to) as unknown as PromiseLike<{ data: Order[] | null; error: any }>,
+              { label: "Dashboard orders flat fallback", timeoutMs: 12000 },
             );
           };
 
           const [oRes, colRes, custRes, prodRes] = await Promise.all([
             fetchOrdersSafe(),
-            executeTimedQuery<Collection>(
-              () =>
+            fetchAllPaginated<Collection>(
+              (from, to) =>
                 supabase
                   .from("collections")
                   .select(SUPABASE_TABLE_SELECTS.collections)
                   .order("collection_date", { ascending: false })
-                  .limit(2000) as unknown as PromiseLike<{ data: Collection[] | null; error: any }>,
-              "Collections query",
+                  .range(from, to) as unknown as PromiseLike<{ data: Collection[] | null; error: any }>,
+              { label: "Dashboard collections", timeoutMs: 12000 },
             ),
-            executeTimedQuery<Customer>(
-              () =>
+            fetchAllPaginated<Customer>(
+              (from, to) =>
                 supabase
                   .from("customers")
                   .select(SUPABASE_TABLE_SELECTS.customers)
                   .order("name", { ascending: true })
-                  .limit(2000) as unknown as PromiseLike<{ data: Customer[] | null; error: any }>,
-              "Customers query",
+                  .range(from, to) as unknown as PromiseLike<{ data: Customer[] | null; error: any }>,
+              { label: "Dashboard customers", timeoutMs: 12000 },
             ),
             fetchProductsSafe(),
           ]);
@@ -433,9 +445,11 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
             recordFailure("products", prodRes.error);
           }
 
+          const effectiveOrdersForPrev = resolvedOrders ?? getOrders();
           const effectiveCollectionsForPrev = resolvedCollections ?? getCollections();
           const effectiveCustomersForPrev = resolvedCustomers ?? getCustomers();
           const computedPrev = computePreviousMetrics(
+            effectiveOrdersForPrev,
             effectiveCollectionsForPrev,
             effectiveCustomersForPrev,
             prevMonthStart,
@@ -461,13 +475,13 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
             setPrevMetrics(computedPrev);
           });
 
-          // Warm persistent localStore in browser idle time so offline reloads & Android APK never lose synced state
+          // Warm persistent localStore in browser idle time WITHOUT truncating lifetime orders/collections (CALC-14)
           scheduleIdleTask(() => {
             if (resolvedOrders && resolvedOrders.length > 0) {
-              reconcileOrdersWithRemote(resolvedOrders.slice(0, MAX_LOCAL_CACHE_ORDERS) as any, { persist: true });
+              reconcileOrdersWithRemote(resolvedOrders as any, { persist: true });
             }
             if (resolvedCollections && resolvedCollections.length > 0) {
-              reconcileCollectionsWithRemote(resolvedCollections.slice(0, MAX_LOCAL_CACHE_COLLECTIONS) as any, { persist: true });
+              reconcileCollectionsWithRemote(resolvedCollections as any, { persist: true });
             }
             if (resolvedCustomers && resolvedCustomers.length > 0) {
               mergeAndEnrichCustomers(resolvedCustomers as any, { persist: true });

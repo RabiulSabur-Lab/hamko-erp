@@ -105,6 +105,66 @@ export const formatTierLabel = (tierName?: string | null): string => {
   return cleaned || tierName.trim();
 };
 
+/**
+ * Canonical normalized tier lookup key (CALC-04):
+ * Normalizes dotted/hyphenated/spaced Excel tier names (`"D.6"`, `"D.10"`, `"D.12"`, `"B.12"`, `"D1B.12"`, `"D1B.14"`)
+ * into canonical uppercase tokens (`"D6"`, `"D10"`, `"D12"`, `"B12"`, `"D1B12"`, `"D1B14"`, `"DP"`).
+ */
+export function normalizeTierKey(tierName?: string | null): string {
+  const label = formatTierLabel(tierName);
+  if (!label) return "";
+  return label.replace(/[\s._-]+/g, "").toUpperCase();
+}
+
+/**
+ * Matches a requested target tier against a product's dynamic `price_tiers` list (CALC-04).
+ * - Never matches `"DP"` against discounted tiers (Retailers always receive Base DP rate).
+ * - Handles dotted Excel names (`"D.10"` <-> `"D10"`, `"D.12"` <-> `"D12"`, `"B.12"` <-> `"B12"`,
+ *   `"D1B.12"` <-> `"B12"` / `"D1B12"`, `"D1B.14"` <-> `"B14"` / `"D1B14"`).
+ */
+export function matchPriceTier<T extends { name?: string | null; price?: number | string | null }>(
+  dynamicTiers: T[] | null | undefined,
+  targetTier?: string | null
+): T | undefined {
+  if (!Array.isArray(dynamicTiers) || dynamicTiers.length === 0 || !targetTier) return undefined;
+  const targetKey = normalizeTierKey(targetTier);
+  if (!targetKey || targetKey === "DP" || targetKey === "CUSTOM") return undefined;
+
+  // 1. Exact canonical match (`D.10` === `D10`, `D.12` === `D12`, `D.6` === `D6`, `B.12` === `B12`, etc.)
+  const exact = dynamicTiers.find((dt) => normalizeTierKey(dt?.name) === targetKey);
+  if (exact) return exact;
+
+  // 2. Known Excel/ERP alias equivalences (e.g. `B12` <-> `D1B12`, `B14` <-> `D1B14`)
+  const aliasMap: Record<string, string[]> = {
+    B12: ["D1B12", "B12"],
+    D1B12: ["D1B12", "B12"],
+    B14: ["D1B14", "B14"],
+    D1B14: ["D1B14", "B14"],
+  };
+  const aliases = aliasMap[targetKey];
+  if (aliases) {
+    for (const alias of aliases) {
+      const aliasHit = dynamicTiers.find((dt) => normalizeTierKey(dt?.name) === alias);
+      if (aliasHit) return aliasHit;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Returns the first strictly positive finite number from candidates, or 0 if none exist (CALC-05 / CALC-17).
+ * Eliminates `0 ?? fallback` bugs where a `0` value blocks valid fallback fields.
+ */
+export function firstPositivePrice(...candidates: unknown[]): number {
+  for (const raw of candidates) {
+    if (raw === null || raw === undefined || raw === "") continue;
+    const n = Number(raw);
+    if (Number.isFinite(n) && n > 0) return r2(n);
+  }
+  return 0;
+}
+
 export interface ResolvedProductInfo {
   name: string;
   sku_code?: string;
@@ -476,13 +536,19 @@ export function getEffectiveReorderLevel(p: any): number {
 export function classifyProductStock(p: any): ProductStockStatus {
   const stock = getEffectiveStockQuantity(p);
   const reorder = getEffectiveReorderLevel(p);
-  const sellingDp = Math.max(
-    0,
-    Number(p?.unit_price ?? p?.dealer_price ?? p?.dp_price ?? p?.selling_price ?? p?.price ?? 0) || 0,
+  // CALC-17: Use firstPositivePrice so a `0` field never blocks valid fallback pricing
+  const sellingDp = firstPositivePrice(
+    p?.unit_price,
+    p?.dealer_price,
+    p?.dp_price,
+    p?.selling_price,
+    p?.price,
   );
-  const purchaseCost = Math.max(
-    0,
-    Number(p?.purchase_cost ?? p?.distributor_price ?? p?.purchase_price ?? p?.cost_price ?? 0) || 0,
+  const purchaseCost = firstPositivePrice(
+    p?.purchase_cost,
+    p?.distributor_price,
+    p?.purchase_price,
+    p?.cost_price,
   );
 
   if (stock === 0 && sellingDp === 0 && purchaseCost === 0) {

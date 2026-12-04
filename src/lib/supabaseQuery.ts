@@ -216,3 +216,54 @@ export function classifySupabaseError(err: unknown): ClassifiedSupabaseError {
     rawMessage,
   };
 }
+
+/**
+ * Paginated Supabase PostgREST fetcher (CALC-14):
+ * Transparently fetches ALL rows beyond PostgREST's 1,000-row default response cap
+ * using `.range(from, to)` chunks. Tables with < 1,000 rows complete in a single request.
+ */
+export async function fetchAllPaginated<T>(
+  queryFactory: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: any }>,
+  options?: {
+    pageSize?: number;
+    maxRows?: number;
+    timeoutMs?: number;
+    label?: string;
+  },
+): Promise<{ data: T[] | null; error: any }> {
+  const pageSize = Math.max(100, Math.min(1000, options?.pageSize ?? 1000));
+  const maxRows = Math.max(pageSize, options?.maxRows ?? 25000);
+  const timeoutMs = options?.timeoutMs ?? 12000;
+  const label = options?.label ?? "Paginated Supabase query";
+
+  const accumulated: T[] = [];
+  let offset = 0;
+
+  while (offset < maxRows) {
+    const to = Math.min(offset + pageSize - 1, maxRows - 1);
+    try {
+      const res = await withQueryTimeout(queryFactory(offset, to), timeoutMs, `${label} [${offset}-${to}]`);
+      if (res.error) {
+        if (accumulated.length === 0) {
+          return { data: null, error: res.error };
+        }
+        console.warn(`[fetchAllPaginated] ${label} stopped at offset ${offset}:`, res.error.message || res.error);
+        break;
+      }
+      const chunk = Array.isArray(res.data) ? res.data : [];
+      accumulated.push(...chunk);
+      if (chunk.length < pageSize) {
+        break;
+      }
+      offset += pageSize;
+    } catch (err) {
+      if (accumulated.length === 0) {
+        return { data: null, error: err };
+      }
+      console.warn(`[fetchAllPaginated] ${label} interrupted at offset ${offset}:`, err);
+      break;
+    }
+  }
+
+  return { data: accumulated, error: null };
+}

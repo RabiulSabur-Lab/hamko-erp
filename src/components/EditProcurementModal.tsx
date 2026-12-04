@@ -55,8 +55,9 @@ export function EditProcurementModal({
   const [amount, setAmount] = useState<number | string>("");
   const [notes, setNotes] = useState("");
 
-  // Invoice-specific fields
+  // Invoice-specific fields (CALC-09: allow editing line items so total_amount & SKU stock always stay synchronized)
   const [invoiceNumber, setInvoiceNumber] = useState("");
+  const [invoiceItems, setInvoiceItems] = useState<any[]>([]);
 
   // Payment-specific fields
   const [voucherNumber, setVoucherNumber] = useState("");
@@ -94,6 +95,16 @@ export function EditProcurementModal({
         setAmount(inv.total_amount || 0);
         setInvoiceNumber(inv.invoice_number || "");
         setNotes(inv.notes || "");
+        setInvoiceItems(
+          Array.isArray(inv.items)
+            ? inv.items.map((it: any) => ({
+                ...it,
+                quantity: Math.max(1, Math.round(Number(it.quantity) || 1)),
+                purchase_rate: Math.max(0, r2(Number(it.purchase_rate) || 0)),
+                subtotal: r2((Math.max(1, Math.round(Number(it.quantity) || 1))) * Math.max(0, r2(Number(it.purchase_rate) || 0))),
+              }))
+            : []
+        );
       } else if (item.type === "payment" && item.payment) {
         const pay = item.payment;
         setDate(pay.payment_date || (pay.created_at ? pay.created_at.slice(0, 10) : ""));
@@ -120,7 +131,11 @@ export function EditProcurementModal({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const numAmount = r2(Number(amount));
+    const hasEditableItems = item.type === "invoice" && invoiceItems.length > 0;
+    const computedItemsTotal = hasEditableItems
+      ? r2(invoiceItems.reduce((sum, it) => sum + r2((Number(it.quantity) || 0) * (Number(it.purchase_rate) || 0)), 0))
+      : r2(Number(amount));
+    const numAmount = hasEditableItems ? computedItemsTotal : r2(Number(amount));
 
     if (isNaN(numAmount) || numAmount <= 0) {
       toast.error("Please enter a valid positive amount");
@@ -139,6 +154,7 @@ export function EditProcurementModal({
           invoice_date: date,
           invoice_number: invoiceNumber.trim() || item.invoice.invoice_number,
           total_amount: numAmount,
+          ...(hasEditableItems ? { items: invoiceItems } : {}),
           notes: notes.trim() || undefined,
         });
 
@@ -254,8 +270,13 @@ export function EditProcurementModal({
               type="number"
               step="0.01"
               min="0.01"
-              value={amount}
+              value={
+                item.type === "invoice" && invoiceItems.length > 0
+                  ? r2(invoiceItems.reduce((s, it) => s + r2((Number(it.quantity) || 0) * (Number(it.purchase_rate) || 0)), 0))
+                  : amount
+              }
               onChange={(e) => setAmount(e.target.value)}
+              readOnly={item.type === "invoice" && invoiceItems.length > 0}
               placeholder="0.00"
               required
               className="text-xs font-mono font-bold"
@@ -263,17 +284,72 @@ export function EditProcurementModal({
           </div>
         </div>
 
-        {/* Invoice-Specific: Invoice Number */}
+        {/* Invoice-Specific: Invoice Number & Itemized Stock Quantities (CALC-09) */}
         {item.type === "invoice" && (
-          <div className="space-y-1.5">
-            <Label className="text-xs font-medium">Chalan / Invoice Number</Label>
-            <Input
-              type="text"
-              value={invoiceNumber}
-              onChange={(e) => setInvoiceNumber(e.target.value)}
-              required
-              className="text-xs font-mono font-semibold"
-            />
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <Label className="text-xs font-medium">Chalan / Invoice Number</Label>
+              <Input
+                type="text"
+                value={invoiceNumber}
+                onChange={(e) => setInvoiceNumber(e.target.value)}
+                required
+                className="text-xs font-mono font-semibold"
+              />
+            </div>
+
+            {invoiceItems.length > 0 && (
+              <div className="space-y-1.5 rounded-lg border p-2.5 bg-muted/20">
+                <Label className="text-xs font-semibold">Itemized Quantities &amp; Rates (auto-adjusts SKU stock)</Label>
+                <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                  {invoiceItems.map((it, idx) => (
+                    <div key={it.product_id || idx} className="grid grid-cols-12 gap-2 items-center text-xs">
+                      <div className="col-span-5 truncate font-medium" title={it.product_name || it.sku_code || "Product"}>
+                        {it.product_name || it.sku_code || "Product"}
+                      </div>
+                      <div className="col-span-3">
+                        <Input
+                          type="number"
+                          min="1"
+                          step="1"
+                          value={it.quantity}
+                          onChange={(e) => {
+                            const nextQty = Math.max(1, Math.round(Number(e.target.value) || 1));
+                            setInvoiceItems((prev) =>
+                              prev.map((row, i) =>
+                                i === idx
+                                  ? { ...row, quantity: nextQty, subtotal: r2(nextQty * (Number(row.purchase_rate) || 0)) }
+                                  : row
+                              )
+                            );
+                          }}
+                          className="h-7 text-xs font-mono"
+                        />
+                      </div>
+                      <div className="col-span-4">
+                        <Input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={it.purchase_rate}
+                          onChange={(e) => {
+                            const nextRate = Math.max(0, r2(Number(e.target.value) || 0));
+                            setInvoiceItems((prev) =>
+                              prev.map((row, i) =>
+                                i === idx
+                                  ? { ...row, purchase_rate: nextRate, subtotal: r2((Number(row.quantity) || 1) * nextRate) }
+                                  : row
+                              )
+                            );
+                          }}
+                          className="h-7 text-xs font-mono"
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 

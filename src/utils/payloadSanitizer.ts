@@ -7,26 +7,36 @@
  * - UUID: Non-empty valid string or null
  */
 
+import { getDhakaDateKey, parseDhakaDateTimeToIso } from "@/lib/utils";
+
 /**
- * Sanitizes input value to a strict 'YYYY-MM-DD' date string or null if empty/invalid.
+ * Sanitizes input value to a strict 'YYYY-MM-DD' Asia/Dhaka (+06:00) date string or null if empty/invalid.
  */
 export function sanitizeDate(val: string | Date | null | undefined): string | null {
   if (!val) return null;
   if (typeof val === "string" && val.trim() === "") return null;
-  const d = typeof val === "string" ? new Date(val) : val;
-  if (isNaN(d.getTime())) return null;
-  return d.toISOString().split("T")[0];
+  const key = getDhakaDateKey(val);
+  return /^\d{4}-\d{2}-\d{2}$/.test(key) ? key : null;
 }
 
 /**
- * Sanitizes input value to a full ISO 8601 timestamp string or null if empty/invalid.
+ * Sanitizes input value to a full ISO 8601 timestamp string (respecting Asia/Dhaka +06:00 for local inputs) or null.
  */
 export function sanitizeTimestamp(val: string | Date | null | undefined): string | null {
   if (!val) return null;
   if (typeof val === "string" && val.trim() === "") return null;
-  const d = typeof val === "string" ? new Date(val) : val;
-  if (isNaN(d.getTime())) return null;
-  return d.toISOString();
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    const testDate = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+      ? new Date(`${trimmed}T12:00:00+06:00`)
+      : /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?$/.test(trimmed)
+      ? new Date(`${trimmed.replace(" ", "T")}${trimmed.length === 16 ? ":00" : ""}+06:00`)
+      : new Date(trimmed);
+    if (isNaN(testDate.getTime())) return null;
+    return parseDhakaDateTimeToIso(trimmed);
+  }
+  if (isNaN(val.getTime())) return null;
+  return val.toISOString();
 }
 
 /**
