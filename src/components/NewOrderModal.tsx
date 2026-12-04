@@ -33,7 +33,7 @@ import {
   getTierForCustomerType,
   priceForTier,
 } from "@/pages/OrderCreate";
-import type { Order, Customer, Product } from "@/lib/supabase";
+import { supabase, type Order, type Customer, type Product } from "@/lib/supabase";
 
 export interface OrderItemForm {
   _rowId?: string;
@@ -133,20 +133,35 @@ export function NewOrderModal({
   // Subscribe to storage change events so dropdowns update in real-time (only active when modal is open)
   useEffect(() => {
     if (!open) return;
+    let isMounted = true;
     const current = getProducts();
+    const cachedCats = getLocalData<Array<{ id: string; name: string }>>(STORAGE_KEYS.CATEGORIES, []);
     setLocalProducts(current);
-    setLocalCategories(getLocalData<Array<{ id: string; name: string }>>(STORAGE_KEYS.CATEGORIES, []));
+    setLocalCategories(cachedCats);
     if (current.length === 0) {
       void pullFreshCloudStateToLocalStore({ force: true, silent: true }).then(() => {
+        if (!isMounted) return;
         setLocalProducts(getProducts());
         setLocalCategories(getLocalData<Array<{ id: string; name: string }>>(STORAGE_KEYS.CATEGORIES, []));
       });
+    } else if (cachedCats.length === 0) {
+      void supabase
+        .from("categories")
+        .select("id, name")
+        .order("name", { ascending: true })
+        .limit(500)
+        .then(({ data, error }) => {
+          if (isMounted && !error && Array.isArray(data) && data.length > 0) {
+            setLocalCategories(data as Array<{ id: string; name: string }>);
+          }
+        }, () => {});
     }
 
     let timeoutId: any;
     const refresh = () => {
       clearTimeout(timeoutId);
       timeoutId = setTimeout(() => {
+        if (!isMounted) return;
         setLocalProducts(getProducts());
         setLocalCategories(getLocalData<Array<{ id: string; name: string }>>(STORAGE_KEYS.CATEGORIES, []));
       }, 100);
@@ -154,6 +169,7 @@ export function NewOrderModal({
     window.addEventListener("sales_erp_storage_update", refresh);
     window.addEventListener("storage", refresh);
     return () => {
+      isMounted = false;
       clearTimeout(timeoutId);
       window.removeEventListener("sales_erp_storage_update", refresh);
       window.removeEventListener("storage", refresh);
@@ -206,18 +222,20 @@ export function NewOrderModal({
     return { id: "", name: "" };
   };
 
-  // Sorted category options for the per-row Category filter dropdown
+  // Sorted category options with live product counts for the per-row Category filter dropdown
   const categoryFilterOptions = useMemo(() => {
-    const seen = new Map<string, string>();
+    const grouped = new Map<string, { id: string; name: string; productCount: number }>();
     (allProducts || []).forEach((p) => {
       const { id, name } = resolveProductCategoryKey(p);
-      if (id && name && !seen.has(id)) {
-        seen.set(id, name);
+      if (!id || !name) return;
+      const existing = grouped.get(id);
+      if (existing) {
+        existing.productCount += 1;
+      } else {
+        grouped.set(id, { id, name, productCount: 1 });
       }
     });
-    return Array.from(seen.entries())
-      .map(([id, name]) => ({ id, name }))
-      .sort((a, b) => a.name.localeCompare(b.name));
+    return Array.from(grouped.values()).sort((a, b) => a.name.localeCompare(b.name));
   }, [allProducts, categoryNameById]);
 
   // Pre-sorted active products with resolved category metadata for fast per-row filtering
@@ -1064,7 +1082,7 @@ export function NewOrderModal({
                           </option>
                           {categoryFilterOptions.map((cat) => (
                             <option key={cat.id} value={cat.id}>
-                              {cat.name}
+                              {cat.name} ({cat.productCount})
                             </option>
                           ))}
                         </Select>
@@ -1288,7 +1306,7 @@ export function NewOrderModal({
                               </option>
                               {categoryFilterOptions.map((cat) => (
                                 <option key={cat.id} value={cat.id}>
-                                  {cat.name}
+                                  {cat.name} ({cat.productCount})
                                 </option>
                               ))}
                             </Select>

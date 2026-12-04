@@ -153,10 +153,46 @@ export function ProductsPage() {
       .on("postgres_changes", { event: "*", schema: "public", table: "stock_transactions" }, scheduleRealtimeReload)
       .subscribe();
 
+    let storageSyncTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleStorageSync = (e: Event) => {
+      const detailKey = (e as CustomEvent)?.detail?.key;
+      const detailTable = (e as CustomEvent)?.detail?.table;
+      if (
+        detailKey &&
+        detailKey !== STORAGE_KEYS.PRODUCTS &&
+        detailKey !== STORAGE_KEYS.DELETED_PRODUCTS &&
+        detailKey !== STORAGE_KEYS.CATEGORIES &&
+        detailTable !== "products" &&
+        detailTable !== "categories"
+      ) {
+        return;
+      }
+      if (storageSyncTimer) clearTimeout(storageSyncTimer);
+      storageSyncTimer = setTimeout(() => {
+        if (!mountedRef.current) return;
+        const deletedIds = getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS);
+        const latestCats = getLocalData<Category[]>(STORAGE_KEYS.CATEGORIES, []);
+        const catMap = new Map<string, Category>(latestCats.map((c) => [c.id, c]));
+        if (latestCats.length > 0) setCategories(latestCats);
+        const latestProducts = filterActiveProducts(getProducts() as Product[], deletedIds)
+          .map((p: any) => ({
+            ...p,
+            category: p.category_id && catMap.has(p.category_id) ? catMap.get(p.category_id) : (p.category || null),
+          }))
+          .sort((a: Product, b: Product) => (a.name || "").localeCompare(b.name || ""));
+        if (latestProducts.length > 0) setProducts(latestProducts);
+      }, 150);
+    };
+    window.addEventListener("sales_erp_storage_update", handleStorageSync);
+    window.addEventListener("storage", handleStorageSync);
+
     return () => {
       mountedRef.current = false;
       clearTimeout(watchdog);
       if (realtimeReloadTimer) clearTimeout(realtimeReloadTimer);
+      if (storageSyncTimer) clearTimeout(storageSyncTimer);
+      window.removeEventListener("sales_erp_storage_update", handleStorageSync);
+      window.removeEventListener("storage", handleStorageSync);
       try {
         if (prodChannel && supabase?.removeChannel) {
           supabase.removeChannel(prodChannel);
@@ -315,14 +351,19 @@ export function ProductsPage() {
     }
   }
 
-  // Lookup map of all DB categories by ID
+  // Lookup map of all DB categories by ID (with embedded product.category fallback)
   const categoriesByIdMap = useMemo(() => {
     const map = new Map<string, { id: string; name: string }>();
     (categories || []).forEach((c) => {
       if (c?.id && c?.name) map.set(String(c.id), { id: String(c.id), name: String(c.name) });
     });
+    (products || []).forEach((p) => {
+      const cid = p?.category_id ? String(p.category_id) : (p?.category && typeof p.category === "object" && p.category.id ? String(p.category.id) : "");
+      const cname = p?.category && typeof p.category === "object" && p.category.name ? String(p.category.name).trim() : "";
+      if (cid && cname && !map.has(cid)) map.set(cid, { id: cid, name: cname });
+    });
     return map;
-  }, [categories]);
+  }, [categories, products]);
 
   // Dynamically derive unique, trimmed, case-insensitive, typo-normalized categories directly from active products
   const filterCategoryOptions = useMemo(() => {

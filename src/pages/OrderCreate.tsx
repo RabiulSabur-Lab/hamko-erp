@@ -344,14 +344,43 @@ export function OrderCreate() {
           .on("postgres_changes", { event: "*", schema: "public", table: "products" }, () => {
             if (isMounted) fetchLive();
           })
+          .on("postgres_changes", { event: "*", schema: "public", table: "categories" }, () => {
+            if (isMounted) fetchLive();
+          })
           .subscribe();
       }
     } catch (e) {
       console.warn("OrderCreate realtime setup notice:", e);
     }
 
+    const handleLocalCatalogSync = (e: Event) => {
+      const detailKey = (e as CustomEvent)?.detail?.key;
+      if (
+        detailKey &&
+        detailKey !== STORAGE_KEYS.PRODUCTS &&
+        detailKey !== STORAGE_KEYS.DELETED_PRODUCTS &&
+        detailKey !== STORAGE_KEYS.CATEGORIES
+      ) {
+        return;
+      }
+      clearTimeout(timeoutId);
+      timeoutId = setTimeout(() => {
+        if (!isMounted) return;
+        const deletedProdIds = getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS);
+        const latestProducts = filterActiveProducts(getProducts(), deletedProdIds);
+        if (latestProducts.length > 0) setProducts(latestProducts);
+        const latestCats = getLocalData<Array<{ id: string; name: string }>>(STORAGE_KEYS.CATEGORIES, []);
+        if (latestCats.length > 0) setCategories(latestCats);
+      }, 120);
+    };
+    window.addEventListener("sales_erp_storage_update", handleLocalCatalogSync);
+    window.addEventListener("storage", handleLocalCatalogSync);
+
     return () => {
       isMounted = false;
+      clearTimeout(timeoutId);
+      window.removeEventListener("sales_erp_storage_update", handleLocalCatalogSync);
+      window.removeEventListener("storage", handleLocalCatalogSync);
       try {
         if (orderCreateChannel && supabase?.removeChannel) {
           supabase.removeChannel(orderCreateChannel);
@@ -482,14 +511,18 @@ export function OrderCreate() {
   }, [products]);
 
   const categoryFilterOptions = useMemo(() => {
-    const seen = new Map<string, string>();
+    const grouped = new Map<string, { id: string; name: string; productCount: number }>();
     activeCleanProducts.forEach((p) => {
       const { id, name } = resolveProductCategoryKey(p);
-      if (id && name && !seen.has(id)) seen.set(id, name);
+      if (!id || !name) return;
+      const existing = grouped.get(id);
+      if (existing) {
+        existing.productCount += 1;
+      } else {
+        grouped.set(id, { id, name, productCount: 1 });
+      }
     });
-    return Array.from(seen.entries())
-      .map(([id, name]) => ({ id, name }))
-      .sort((a, b) => a.name.localeCompare(b.name));
+    return Array.from(grouped.values()).sort((a, b) => a.name.localeCompare(b.name));
   }, [activeCleanProducts, categoryNameById]);
 
   // Searchable Product options sorted cleanly with category metadata for fast per-row filtering
@@ -1446,7 +1479,7 @@ export function OrderCreate() {
                           </option>
                           {categoryFilterOptions.map((cat) => (
                             <option key={cat.id} value={cat.id}>
-                              {cat.name}
+                              {cat.name} ({cat.productCount})
                             </option>
                           ))}
                         </Select>
@@ -1667,7 +1700,7 @@ export function OrderCreate() {
                               </option>
                               {categoryFilterOptions.map((cat) => (
                                 <option key={cat.id} value={cat.id}>
-                                  {cat.name}
+                                  {cat.name} ({cat.productCount})
                                 </option>
                               ))}
                             </Select>
