@@ -228,14 +228,22 @@ export function OrderDetailsModal({ open, onClose, order: initialOrder }: OrderD
                   </TableRow>
                 ) : (
                   orderItems.map((it: any) => {
-                    const prodInfo = resolveOrderProduct(it.product, it.product_id, getProducts());
+                    const prodInfo = resolveOrderProduct(it.product, it.product_id, getProducts(), {
+                      product_name: it.product_name,
+                      sku_code: it.sku_code,
+                    });
                     return (
                       <TableRow key={it.id || `${it.product_id}-${it.unit_price}`}>
                         <TableCell className="text-sm">
-                          {prodInfo.exists ? (
+                          {prodInfo.exists || prodInfo.hasPreservedName ? (
                             <div>
-                              <div className="font-medium text-foreground">
-                                {prodInfo.name}
+                              <div className="flex items-center gap-1.5 font-medium text-foreground">
+                                <span>{prodInfo.name}</span>
+                                {!prodInfo.exists && (
+                                  <Badge variant="outline" className="text-[9px] px-1 py-0 text-muted-foreground">
+                                    Archived
+                                  </Badge>
+                                )}
                               </div>
                               {prodInfo.sku_code && (
                                 <div className="text-[10px] text-muted-foreground font-mono">

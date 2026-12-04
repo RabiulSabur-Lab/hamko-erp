@@ -110,131 +110,168 @@ export interface ResolvedProductInfo {
   sku_code?: string;
   isDeleted: boolean;
   exists: boolean;
+  hasPreservedName?: boolean;
   product?: any;
 }
 
+function extractCleanPreservedName(candidate: any): string {
+  if (candidate === null || candidate === undefined) return "";
+  const raw = String(candidate).trim();
+  if (!raw || raw === "[Deleted Product]" || raw === "[Archived Product]") return "";
+  if (isFormulaInjection(raw)) return "";
+  const sanitized = sanitizeFormulaInput(raw);
+  if (!sanitized || sanitized === "[Deleted Product]" || sanitized === "[Archived Product]") return "";
+  return sanitized;
+}
+
+function extractCleanPreservedSku(candidate: any): string | undefined {
+  if (candidate === null || candidate === undefined) return undefined;
+  const raw = String(candidate).trim();
+  if (!raw || isFormulaInjection(raw)) return undefined;
+  const sanitized = sanitizeFormulaInput(raw);
+  return sanitized || undefined;
+}
+
 /**
- * Checks if a product exists in the catalog and database, or if it has been deleted or orphaned.
- * Safely sanitizes formula injections (e.g. '=SUM(1,2)') and falls back to '[Deleted Product]'.
+ * Resolves a product for an order line item, checking the active catalog first and
+ * ALWAYS preserving the original historical product name & SKU from snapshots or
+ * archived product records if the product was later soft-deleted (DEL-06).
+ * Only falls back to '[Deleted Product]' when no original product name exists anywhere.
  */
 export function resolveOrderProduct(
   itemProduct?: any,
   productId?: string | null,
-  allProductsList?: any[]
+  allProductsList?: any[],
+  itemSnapshot?: { product_name?: string | null; sku_code?: string | null } | null
 ): ResolvedProductInfo {
   const deletedIds = getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS);
   const prodId = productId || itemProduct?.id;
 
-  // 1. If explicitly marked as deleted in tombstone storage
-  if (prodId && deletedIds.has(prodId)) {
-    return {
-      name: "[Deleted Product]",
-      sku_code: undefined,
-      isDeleted: true,
-      exists: false,
-      product: null,
-    };
-  }
-
-  // 2. Search in provided products list or in local store catalog
   const catalog = Array.isArray(allProductsList) && allProductsList.length > 0
     ? allProductsList
     : getProducts();
 
-  // If a catalog is available, strictly verify if the product actually exists in the store/database
-  if (catalog && catalog.length > 0) {
-    if (!prodId) {
+  // Helper to resolve the best preserved original name & SKU for archived/deleted items
+  const buildArchivedResult = (inactiveCatalogMatch?: any): ResolvedProductInfo => {
+    const preservedName =
+      extractCleanPreservedName(itemSnapshot?.product_name) ||
+      extractCleanPreservedName(itemProduct?.product_name) ||
+      extractCleanPreservedName(itemProduct?.name) ||
+      extractCleanPreservedName(inactiveCatalogMatch?.name);
+
+    const preservedSku =
+      extractCleanPreservedSku(itemSnapshot?.sku_code) ||
+      extractCleanPreservedSku(itemProduct?.sku_code) ||
+      extractCleanPreservedSku(inactiveCatalogMatch?.sku_code);
+
+    if (preservedName) {
       return {
-        name: "[Deleted Product]",
-        sku_code: undefined,
+        name: preservedName,
+        sku_code: preservedSku,
         isDeleted: true,
         exists: false,
-        product: null,
+        hasPreservedName: true,
+        product: {
+          ...(inactiveCatalogMatch || itemProduct || {}),
+          id: prodId || itemProduct?.id || inactiveCatalogMatch?.id,
+          name: preservedName,
+          sku_code: preservedSku,
+          is_active: false,
+        },
       };
     }
-
-    const matched = catalog.find((p: any) => p.id === prodId && p.is_active !== false);
-    if (!matched) {
-      // The associated product does not exist in store/database or was deleted
-      return {
-        name: "[Deleted Product]",
-        sku_code: undefined,
-        isDeleted: true,
-        exists: false,
-        product: null,
-      };
-    }
-
-    const rawName = String(matched.name || "").trim();
-    if (rawName === "[Deleted Product]" || !rawName) {
-      return {
-        name: "[Deleted Product]",
-        sku_code: undefined,
-        isDeleted: true,
-        exists: false,
-        product: null,
-      };
-    }
-
-    const sanitizedName = sanitizeFormulaInput(rawName) || "[Deleted Product]";
-    const sanitizedSku = matched.sku_code ? sanitizeFormulaInput(matched.sku_code) : undefined;
 
     return {
-      name: sanitizedName,
+      name: "[Deleted Product]",
+      sku_code: preservedSku,
+      isDeleted: true,
+      exists: false,
+      hasPreservedName: false,
+      product: null,
+    };
+  };
+
+  // 1. If explicitly marked as deleted in tombstone storage, preserve original historical name
+  if (prodId && deletedIds.has(String(prodId))) {
+    const anyCatalogMatch = Array.isArray(catalog)
+      ? catalog.find((p: any) => p && String(p.id) === String(prodId))
+      : undefined;
+    return buildArchivedResult(anyCatalogMatch);
+  }
+
+  // 2. Search in provided products list or in local store catalog
+  if (catalog && catalog.length > 0) {
+    if (!prodId) {
+      return buildArchivedResult(undefined);
+    }
+
+    const matchedActive = catalog.find(
+      (p: any) => p && String(p.id) === String(prodId) && p.is_active !== false
+    );
+    if (!matchedActive) {
+      const inactiveMatch = catalog.find((p: any) => p && String(p.id) === String(prodId));
+      return buildArchivedResult(inactiveMatch);
+    }
+
+    const cleanActiveName = extractCleanPreservedName(matchedActive.name);
+    if (!cleanActiveName) {
+      return buildArchivedResult(matchedActive);
+    }
+
+    const sanitizedSku =
+      extractCleanPreservedSku(matchedActive.sku_code) ||
+      extractCleanPreservedSku(itemSnapshot?.sku_code) ||
+      extractCleanPreservedSku(itemProduct?.sku_code);
+
+    return {
+      name: cleanActiveName,
       sku_code: sanitizedSku,
       isDeleted: false,
       exists: true,
+      hasPreservedName: true,
       product: {
-        ...matched,
-        name: sanitizedName,
+        ...matchedActive,
+        name: cleanActiveName,
         sku_code: sanitizedSku,
       },
     };
   }
 
-  // 3. Fallback when catalog is not yet loaded: inspect embedded product
+  // 3. Fallback when catalog is not yet loaded: inspect embedded product & item snapshot
   if (!itemProduct || typeof itemProduct !== "object") {
-    return {
-      name: "[Deleted Product]",
-      sku_code: undefined,
-      isDeleted: true,
-      exists: false,
-      product: null,
-    };
+    return buildArchivedResult(undefined);
   }
 
   if (itemProduct.is_active === false || itemProduct.name === "[Deleted Product]") {
-    return {
-      name: "[Deleted Product]",
-      sku_code: undefined,
-      isDeleted: true,
-      exists: false,
-      product: null,
-    };
+    return buildArchivedResult(itemProduct);
   }
 
-  // If embedded name has formula injection e.g. '=SUM(1,2)', treat non-existent formula product as deleted
   if (isFormulaInjection(itemProduct.name)) {
-    return {
-      name: "[Deleted Product]",
-      sku_code: undefined,
-      isDeleted: true,
-      exists: false,
-      product: null,
-    };
+    return buildArchivedResult(undefined);
   }
 
-  const rawEmbeddedName = String(itemProduct.name || "").trim();
-  const sanitizedName = sanitizeFormulaInput(rawEmbeddedName) || "[Deleted Product]";
+  const cleanEmbeddedName =
+    extractCleanPreservedName(itemProduct.name) ||
+    extractCleanPreservedName(itemSnapshot?.product_name);
+
+  if (!cleanEmbeddedName) {
+    return buildArchivedResult(itemProduct);
+  }
+
+  const sanitizedSku =
+    extractCleanPreservedSku(itemProduct.sku_code) ||
+    extractCleanPreservedSku(itemSnapshot?.sku_code);
 
   return {
-    name: sanitizedName,
-    sku_code: itemProduct.sku_code ? sanitizeFormulaInput(itemProduct.sku_code) : undefined,
+    name: cleanEmbeddedName,
+    sku_code: sanitizedSku,
     isDeleted: false,
     exists: true,
+    hasPreservedName: true,
     product: {
       ...itemProduct,
-      name: sanitizedName,
+      name: cleanEmbeddedName,
+      sku_code: sanitizedSku,
     },
   };
 }

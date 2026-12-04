@@ -48,22 +48,21 @@ export function DeleteProcurementDialog({
       ? "Debit Note (Purchase Return)"
       : "Payment Voucher";
 
-  const handleDelete = () => {
+  const handleDelete = async () => {
+    if (deleting) return;
     setDeleting(true);
     try {
-      let success = false;
-      if (item.type === "invoice") {
-        success = deletePurchaseInvoice(item.id);
-      } else {
-        success = deleteSupplierPayment(item.id);
-      }
+      const res =
+        item.type === "invoice"
+          ? await deletePurchaseInvoice(item.id)
+          : await deleteSupplierPayment(item.id);
 
-      if (success) {
+      if (res.success) {
         toast.success(`${itemTypeName} ${item.reference} deleted successfully.`);
         onSuccess();
         onClose();
       } else {
-        toast.error(`Failed to delete ${itemTypeName.toLowerCase()}.`);
+        toast.error(res.error || `Failed to delete ${itemTypeName.toLowerCase()}.`);
       }
     } catch (err: any) {
       toast.error(err?.message || "Failed to delete record.");

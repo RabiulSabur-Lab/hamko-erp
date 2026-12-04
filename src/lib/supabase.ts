@@ -794,6 +794,8 @@ export interface Order extends DbOrderRow {
 }
 
 export interface OrderItem extends DbOrderItemRow {
+  product_name?: string | null;
+  sku_code?: string | null;
   product?: Product;
 }
 

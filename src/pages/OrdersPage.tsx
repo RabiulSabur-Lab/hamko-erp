@@ -72,6 +72,7 @@ import {
   getProducts,
   getCollections,
   deleteOrder,
+  deleteOrderVerified,
   getDeletedIds,
   getAreas,
   type Area,
@@ -87,6 +88,7 @@ import {
   generateOrderNumber,
   generateCollectionNumber,
   voidOrderCollections,
+  voidOrderCollectionsVerified,
   isPendingOfflineRecord,
 } from "@/utils/localStore";
 import { resolveOrderProduct, sanitizeFormulaInput, formatTierLabel } from "@/utils/productUtils";
@@ -205,7 +207,10 @@ export function cleanCorruptedStoredOrders(): Order[] {
     if (rawItems && Array.isArray(rawItems)) {
       let itemCleaned = false;
       const deduped: OrderItem[] = deduplicateOrderItems(rawItems).map((item: any, idx: number) => {
-        const prodInfo = resolveOrderProduct(item.product, item.product_id);
+        const prodInfo = resolveOrderProduct(item.product, item.product_id, undefined, {
+          product_name: item.product_name,
+          sku_code: item.sku_code,
+        });
         if (item.product?.name && /^[=+\-@]/.test(item.product.name)) {
           itemCleaned = true;
         }
@@ -213,13 +218,15 @@ export function cleanCorruptedStoredOrders(): Order[] {
           id: item.id || `item-${ord.id}-${idx}`,
           order_id: item.order_id || ord.id,
           product_id: item.product_id || "",
+          product_name: item.product_name || (prodInfo.hasPreservedName ? prodInfo.name : null),
+          sku_code: item.sku_code || prodInfo.sku_code || null,
           quantity: Number(item.quantity) || 1,
           unit_price: Number(item.unit_price) || 0,
           discount: Number(item.discount) || 0,
           subtotal: Number(item.subtotal) || 0,
           price_tier: item.price_tier || "Custom",
           created_at: item.created_at || ord.created_at || new Date().toISOString(),
-          product: prodInfo.exists ? prodInfo.product : null,
+          product: prodInfo.product || null,
         };
       });
       if (deduped.length !== rawItems.length || ord.order_number === "ORD-73505232" || itemCleaned) {
@@ -469,18 +476,23 @@ export function OrdersPage() {
 
           if (rawItems && Array.isArray(rawItems) && rawItems.length > 0) {
             const cleanItems: OrderItem[] = deduplicateOrderItems(rawItems).map((item: any, idx: number) => {
-              const prodInfo = resolveOrderProduct(item.product, item.product_id, pRes.data || []);
+              const prodInfo = resolveOrderProduct(item.product, item.product_id, pRes.data || [], {
+                product_name: item.product_name,
+                sku_code: item.sku_code,
+              });
               return {
                 id: item.id || `item-${ord.id}-${idx}`,
                 order_id: item.order_id || ord.id,
                 product_id: item.product_id || "",
+                product_name: item.product_name || (prodInfo.hasPreservedName ? prodInfo.name : null),
+                sku_code: item.sku_code || prodInfo.sku_code || null,
                 quantity: Number(item.quantity) || 1,
                 unit_price: Number(item.unit_price) || 0,
                 discount: Number(item.discount) || 0,
                 subtotal: Number(item.subtotal) || 0,
                 price_tier: item.price_tier || "Custom",
                 created_at: item.created_at || ord.created_at || new Date().toISOString(),
-                product: prodInfo.exists ? prodInfo.product : null,
+                product: prodInfo.product || null,
               };
             });
             const itemsSubtotal = r2(cleanItems.reduce((sum: number, it: any) => sum + Number(it.subtotal || 0), 0));
@@ -645,6 +657,8 @@ export function OrdersPage() {
       id: item.id || `item-${o.id}-${idx}`,
       order_id: item.order_id || o.id,
       product_id: item.product_id || "",
+      product_name: item.product_name || item.product?.name || null,
+      sku_code: item.sku_code || item.product?.sku_code || null,
       quantity: Number(item.quantity) || 1,
       unit_price: Number(item.unit_price) || 0,
       discount: Number(item.discount) || 0,
@@ -810,20 +824,25 @@ export function OrdersPage() {
           return;
         }
 
-        const newItemsList = Array.from(orderFormData.items).map((it) => {
-          const prodInfo = resolveOrderProduct(undefined, it.product_id, Array.isArray(products) ? products : []);
+        const newItemsList = Array.from(orderFormData.items).map((it: any) => {
+          const prodInfo = resolveOrderProduct(it.product, it.product_id, Array.isArray(products) ? products : [], {
+            product_name: it.product_name,
+            sku_code: it.sku_code,
+          });
           const itemId: string = (it.id && isValidUuid(it.id)) ? (it.id as string) : generateUuid();
           return {
             id: itemId,
             order_id: editingOrder.id,
             product_id: it.product_id,
+            product_name: prodInfo.hasPreservedName ? prodInfo.name : (it.product_name || null),
+            sku_code: prodInfo.sku_code || it.sku_code || null,
             quantity: Math.max(1, Math.round(Number(it.quantity) || 1)),
             unit_price: r2(Number(it.unit_price) || 0),
             discount: r2(Number(it.discount) || 0),
             subtotal: r2(Number(it.subtotal) || 0),
             price_tier: it.price_tier || "Custom",
             created_at: editingOrder.created_at,
-            product: prodInfo.exists ? prodInfo.product : null,
+            product: prodInfo.product || null,
           };
         });
 
@@ -833,6 +852,8 @@ export function OrdersPage() {
               id: it.id,
               order_id: editingOrder.id,
               product_id: it.product_id,
+              product_name: it.product_name || it.product?.name || null,
+              sku_code: it.sku_code || it.product?.sku_code || null,
               quantity: it.quantity,
               unit_price: it.unit_price,
               discount: it.discount,
@@ -840,7 +861,17 @@ export function OrdersPage() {
               price_tier: it.price_tier || "DP",
             }, true)
           );
-          const { error: itemsErr } = await supabase.from("order_items").insert(dbItemsPayload);
+          let { error: itemsErr } = await supabase.from("order_items").insert(dbItemsPayload);
+          if (
+            itemsErr &&
+            (itemsErr.code === "PGRST204" ||
+              String(itemsErr.message || "").includes("product_name") ||
+              String(itemsErr.message || "").includes("sku_code"))
+          ) {
+            const legacyItemsPayload = dbItemsPayload.map(({ product_name: _pn, sku_code: _sk, ...rest }) => rest);
+            const retryRes = await supabase.from("order_items").insert(legacyItemsPayload);
+            itemsErr = retryRes.error;
+          }
           if (itemsErr) {
             toast.error(`Order items insert failed: ${itemsErr.message}`);
             return;
@@ -1034,21 +1065,26 @@ export function OrdersPage() {
           return;
         }
 
-        // 2. Direct Supabase Order Items Insertion
-        const cleanItemsList = orderFormData.items.map((it) => {
-          const prodInfo = resolveOrderProduct(undefined, it.product_id, Array.isArray(products) ? products : []);
+        // 2. Direct Supabase Order Items Insertion (with product_name/sku_code snapshot & pre-migration fallback)
+        const cleanItemsList = orderFormData.items.map((it: any) => {
+          const prodInfo = resolveOrderProduct(it.product, it.product_id, Array.isArray(products) ? products : [], {
+            product_name: it.product_name,
+            sku_code: it.sku_code,
+          });
           const itemId = generateUuid();
           return {
             id: itemId,
             order_id: realOrderId,
             product_id: it.product_id,
+            product_name: prodInfo.hasPreservedName ? prodInfo.name : (it.product_name || null),
+            sku_code: prodInfo.sku_code || it.sku_code || null,
             quantity: Math.max(1, Math.round(Number(it.quantity) || 1)),
             unit_price: r2(Number(it.unit_price) || 0),
             discount: r2(Number(it.discount) || 0),
             subtotal: r2(Number(it.subtotal) || 0),
             price_tier: it.price_tier || "Custom",
             created_at: new Date().toISOString(),
-            product: prodInfo.exists ? prodInfo.product : null,
+            product: prodInfo.product || null,
           };
         });
 
@@ -1058,6 +1094,8 @@ export function OrdersPage() {
               id: it.id,
               order_id: realOrderId,
               product_id: it.product_id,
+              product_name: it.product_name || it.product?.name || null,
+              sku_code: it.sku_code || it.product?.sku_code || null,
               quantity: it.quantity,
               unit_price: it.unit_price,
               discount: it.discount,
@@ -1065,7 +1103,17 @@ export function OrdersPage() {
               price_tier: it.price_tier || "DP",
             }, true)
           );
-          const { error: itemsErr } = await supabase.from("order_items").insert(dbItemsPayload);
+          let { error: itemsErr } = await supabase.from("order_items").insert(dbItemsPayload);
+          if (
+            itemsErr &&
+            (itemsErr.code === "PGRST204" ||
+              String(itemsErr.message || "").includes("product_name") ||
+              String(itemsErr.message || "").includes("sku_code"))
+          ) {
+            const legacyItemsPayload = dbItemsPayload.map(({ product_name: _pn, sku_code: _sk, ...rest }) => rest);
+            const retryRes = await supabase.from("order_items").insert(legacyItemsPayload);
+            itemsErr = retryRes.error;
+          }
           if (itemsErr) {
             toast.error(`Order items insertion error: ${itemsErr.message}`);
             return;
@@ -1211,58 +1259,130 @@ export function OrdersPage() {
       return;
     }
 
-    const nowIso = new Date().toISOString();
-    const nowTs = Date.now();
-
-    // 1. Instant local mutation with timestamp protection
-    setOrders((prev) => prev.map((item) => (item.id === o.id ? { ...item, status, updated_at: nowIso, _modifiedAt: nowTs } : item)));
     const currentOrders = getOrders();
-    const nextOrders = currentOrders.map((item) => (item.id === o.id ? { ...item, status, updated_at: nowIso, _modifiedAt: nowTs } : item));
-    saveOrders(nextOrders);
+    const orderItemsList = (o.order_items && o.order_items.length > 0)
+      ? o.order_items
+      : ((o as any).items && (o as any).items.length > 0)
+        ? (o as any).items
+        : (currentOrders.find((it) => it.id === o.id)?.order_items || []);
 
-    // If order is cancelled, revert customer due, restore product stock, and void linked collections
-    if ((status === "Cancelled" && oldStatus !== "Cancelled") || (oldStatus === "Cancelled" && status !== "Cancelled")) {
-      let activeCols = getCollections();
-      if (status === "Cancelled") {
-        const { voidedCount, voidedAmount, collections: purgedCols } = voidOrderCollections(o.id, o.order_number);
-        activeCols = purgedCols;
-        if (voidedCount > 0) {
-          toast.info(`Voided ${voidedCount} linked collection(s) (${formatBDT(voidedAmount)}) for cancelled order.`);
-        }
-      }
-      if (o.customer_id) {
-        recalculateCustomerLedger(o.customer_id, nextOrders, activeCols, { persist: true });
-        setCustomers(getCustomers());
-      }
-    }
-
-    // Inventory Stock Quantity & Transactions handling per order status:
-    // a) Delivered: Decreases product stock_quantity by the ordered amount.
-    // b) Cancelled / Reverted (from Delivered): Restores/increases stock_quantity back.
-    // c) Pending / Approved / Draft: Ensures main inventory stock is NOT prematurely deducted.
     const isNowDelivered = status === "Delivered";
     const wasDelivered = oldStatus === "Delivered";
 
-    const orderItemsList = (o.order_items && o.order_items.length > 0)
-      ? o.order_items
-      : (currentOrders.find((it) => it.id === o.id)?.order_items || []);
-
-    // Strict stock validation when status is set to Pending, Approved, or Delivered
+    // 1. Strict stock validation BEFORE any state, DB, stock, or collection mutation
+    // Aggregate required quantities per product_id so duplicate line items cannot bypass stock checks
     const isEnforcingStock = ["Pending", "Approved", "Delivered"].includes(status);
-    if (orderItemsList.length > 0 && isEnforcingStock && (oldStatus === "Draft" || isNowDelivered)) {
+    if (
+      orderItemsList.length > 0 &&
+      isEnforcingStock &&
+      (oldStatus === "Draft" || oldStatus === "Cancelled" || isNowDelivered)
+    ) {
       const freshProds = getProducts();
-      for (const it of orderItemsList) {
-        const prod = freshProds.find((p: Product) => p.id === it.product_id);
-        const prodName = prod?.name || "Product";
+      const requiredByProduct = new Map<string, { qty: number; fallbackName: string }>();
+      for (const it of orderItemsList as any[]) {
+        const pid = String(it.product_id || "").trim();
+        const q = Number(it.quantity) || 0;
+        if (!pid || q <= 0) continue;
+        const prevEntry = requiredByProduct.get(pid);
+        requiredByProduct.set(pid, {
+          qty: (prevEntry?.qty || 0) + q,
+          fallbackName: prevEntry?.fallbackName || it.product_name || it.product?.name || "Product",
+        });
+      }
+
+      for (const [pid, req] of requiredByProduct.entries()) {
+        const prod = freshProds.find((p: Product) => String(p.id) === pid);
+        const prodName = prod?.name || req.fallbackName;
         const curStock = Math.max(0, Number(prod?.stock_quantity ?? (prod as any)?.stock ?? 0));
-        const reqQty = Number(it.quantity) || 0;
-        if (curStock <= 0 || reqQty > curStock) {
-          toast.error(`Insufficient stock available for ${prodName}`);
+        if (curStock <= 0 || req.qty > curStock) {
+          toast.error(`Insufficient stock available for ${prodName} (need ${req.qty}, available ${curStock})`);
           return;
         }
       }
     }
 
+    const nowIso = new Date().toISOString();
+    const nowTs = Date.now();
+    const isOfflineOnly = isPendingOfflineRecord(o) || !isValidUuid(o.id);
+
+    // 2. Confirm order status transition in Supabase FIRST before mutating local state, stock, or collections
+    if (!isOfflineOnly) {
+      try {
+        const dbPatch: Record<string, any> = { status, updated_at: nowIso };
+        if (status === "Cancelled" && oldStatus !== "Cancelled") {
+          dbPatch.paid_amount = 0;
+          dbPatch.due_amount = 0;
+          dbPatch.payment_status = "Unpaid";
+        } else if (oldStatus === "Cancelled" && status !== "Cancelled") {
+          const totalAmt = Math.max(0, Number(o.total_amount || 0));
+          dbPatch.paid_amount = 0;
+          dbPatch.due_amount = totalAmt;
+          dbPatch.payment_status = totalAmt > 0 ? "Unpaid" : "Paid";
+        }
+        const { data: updatedRows, error } = await supabase
+          .from("orders")
+          .update(dbPatch)
+          .eq("id", o.id)
+          .select("id");
+
+        if (error) {
+          console.error("Supabase order status update error:", error.message);
+          toast.error(`Database order status update failed: ${error.message}`);
+          return;
+        }
+        if (!updatedRows || updatedRows.length === 0) {
+          toast.error("Database rejected the order status update (permission denied or order no longer exists).");
+          return;
+        }
+      } catch (err: any) {
+        console.error("Supabase order update exception:", err);
+        toast.error(`Order status update failed: ${err?.message || "Server error"}`);
+        return;
+      }
+    }
+
+    // 3. Apply confirmed local order mutation
+    const applyOrderPatch = (item: Order): Order => {
+      if (item.id !== o.id) return item;
+      const patch: any = { ...item, status, updated_at: nowIso, _modifiedAt: nowTs };
+      if (status === "Cancelled" && oldStatus !== "Cancelled") {
+        patch.paid_amount = 0;
+        patch.due_amount = 0;
+        patch.payment_status = "Unpaid";
+      } else if (oldStatus === "Cancelled" && status !== "Cancelled") {
+        const totalAmt = Math.max(0, Number(item.total_amount || 0));
+        patch.paid_amount = 0;
+        patch.due_amount = totalAmt;
+        patch.payment_status = totalAmt > 0 ? "Unpaid" : "Paid";
+      }
+      return patch;
+    };
+
+    const nextOrders = currentOrders.map(applyOrderPatch);
+    saveOrders(nextOrders);
+    setOrders((prev) => prev.map(applyOrderPatch));
+
+    // 4. Void linked collections atomically on cancellation (verified in DB)
+    let activeCols = getCollections();
+    if (status === "Cancelled" && oldStatus !== "Cancelled") {
+      const voidRes = await voidOrderCollectionsVerified(o.id, o.order_number);
+      activeCols = voidRes.collections;
+      if (!voidRes.success && voidRes.error) {
+        toast.error(`Order cancelled, but some linked collections could not be voided: ${voidRes.error}`);
+      } else if (voidRes.voidedCount > 0) {
+        toast.info(`Voided ${voidRes.voidedCount} linked collection(s) (${formatBDT(voidRes.voidedAmount)}) for cancelled order.`);
+      }
+    }
+
+    // 5. Recalculate & persist customer due for ANY transition that enters/leaves billable states (Draft/Cancelled <-> Active)
+    const wasBillable = oldStatus !== "Draft" && oldStatus !== "Cancelled";
+    const isBillable = status !== "Draft" && status !== "Cancelled";
+    if (o.customer_id && (wasBillable !== isBillable || status === "Cancelled" || oldStatus === "Cancelled")) {
+      recalculateCustomerLedger(o.customer_id, nextOrders, activeCols, { persist: true });
+      setCustomers(getCustomers());
+    }
+
+    // 6. Inventory Stock Quantity & Transactions handling (ONLY after DB status update confirmed)
     if (orderItemsList.length > 0 && wasDelivered !== isNowDelivered) {
       const isDeducting = isNowDelivered; // true = Stock Out (-qty), false = Stock In (+qty)
       const txType: "Stock Out" | "Stock In" = isDeducting ? "Stock Out" : "Stock In";
@@ -1272,7 +1392,7 @@ export function OrdersPage() {
           ? `Order ${o.order_number} cancelled (stock restored)`
           : `Order ${o.order_number} status reverted to ${status} (stock restored)`;
 
-      // 1. Calculate per-product delta
+      // Calculate per-product delta
       const itemMap = new Map<string, number>();
       orderItemsList.forEach((it: any) => {
         const q = Number(it.quantity) || 0;
@@ -1281,14 +1401,14 @@ export function OrdersPage() {
         }
       });
 
-      // 2. Mutate products state & localStorage & Supabase using single source of truth adjustProductStock
+      // Mutate products state & localStorage & Supabase using single source of truth adjustProductStock
       itemMap.forEach((qty, prodId) => {
         adjustProductStock(prodId, isDeducting ? -qty : qty, "Main Warehouse");
       });
       const nextProds = getProducts();
       setProducts(nextProds);
 
-      // 4. Log Stock Transactions
+      // Log Stock Transactions with deterministic UUID so local & cloud records match 1:1
       const newTransactions: StockTransaction[] = orderItemsList.map((it: any): StockTransaction => {
         const targetProduct = nextProds.find((p: Product) => p.id === it.product_id) || it.product;
         return {
@@ -1301,7 +1421,7 @@ export function OrdersPage() {
           reference: o.order_number,
           notes: txNotes,
           performed_by: profile?.id ?? null,
-          transaction_date: new Date().toISOString(),
+          transaction_date: nowIso,
           product: targetProduct,
         };
       });
@@ -1310,55 +1430,43 @@ export function OrdersPage() {
       const updatedTx: StockTransaction[] = [...newTransactions, ...(Array.isArray(existingTx) ? existingTx : [])];
       setLocalData(STORAGE_KEYS.TRANSACTIONS, updatedTx);
 
-      const dbTxPayload = newTransactions.map((tx) => ({
-        product_id: tx.product_id,
-        transaction_type: tx.transaction_type,
-        quantity: tx.quantity,
-        from_warehouse: tx.from_warehouse,
-        to_warehouse: tx.to_warehouse,
-        reference: tx.reference,
-        notes: tx.notes,
-        performed_by: tx.performed_by,
-        transaction_date: tx.transaction_date,
-      }));
+      const dbTxPayload = newTransactions.map((tx) =>
+        sanitizeStockTxPayload(
+          {
+            id: tx.id,
+            product_id: tx.product_id,
+            transaction_type: tx.transaction_type,
+            quantity: tx.quantity,
+            from_warehouse: tx.from_warehouse,
+            to_warehouse: tx.to_warehouse,
+            reference: tx.reference,
+            notes: tx.notes,
+            performed_by: tx.performed_by,
+            transaction_date: tx.transaction_date,
+          },
+          true
+        )
+      );
 
-      await supabase.from("stock_transactions").insert(dbTxPayload).then(undefined, (err) => {
-        console.warn("Supabase stock_transactions insert error:", err);
-      });
+      const { error: txErr } = await supabase.from("stock_transactions").insert(dbTxPayload);
+      if (txErr) {
+        console.warn("Supabase stock_transactions insert error:", txErr.message);
+      }
     }
 
     dispatchGlobalStateUpdate({ customerId: o.customer_id, type: "order_status_changed" });
-
-    // 2. Explicitly verify Supabase database persistence
-    try {
-      const { error } = await supabase.from("orders").update({ status, updated_at: nowIso }).eq("id", o.id);
-      if (error) {
-        console.error("Supabase order status update error:", error.message);
-        toast.error(`Database order status update failed: ${error.message}`);
-        // Rollback local optimistic update
-        const reverted = currentOrders.map((item) => (item.id === o.id ? { ...item, status: oldStatus } : item));
-        setOrders(reverted);
-        saveOrders(reverted);
-        return;
-      }
-      toast.success(t("updated"));
-    } catch (err: any) {
-      console.error("Supabase order update exception:", err);
-      toast.error(`Order status update failed: ${err?.message || "Server error"}`);
-    }
+    toast.success(t("updated"));
   }
 
-  const proceedDeleteOrder = (id: string) => {
-    const o = orders.find((ord) => String(ord.id) === String(id));
-    const updated = deleteOrder(id, orders);
-    if ((updated as any)?.success === false) {
-      toast.error((updated as any)?.error || "Failed to delete order");
+  const proceedDeleteOrder = async (id: string) => {
+    const res = await deleteOrderVerified(id, orders);
+    if (!res.success) {
+      toast.error(res.error || "Failed to delete order from database.");
       return;
     }
-    setOrders((prev) => prev.filter((ord) => String(ord.id) !== String(id)));
-    if (o?.customer_id) {
-      recalculateCustomerLedger(o.customer_id, updated, undefined, { persist: true });
-    }
+    setOrders(res.orders);
+    setCustomers(getCustomers());
+    setProducts(getProducts());
     toast.success(t("deleted"));
   };
 
@@ -1416,6 +1524,8 @@ export function OrdersPage() {
       id: item.id || `item-${o.id}-${idx}`,
       order_id: item.order_id || o.id,
       product_id: item.product_id || "",
+      product_name: item.product_name || item.product?.name || null,
+      sku_code: item.sku_code || item.product?.sku_code || null,
       quantity: Number(item.quantity) || 1,
       unit_price: Number(item.unit_price) || 0,
       discount: Number(item.discount) || 0,
@@ -1871,7 +1981,10 @@ export function OrdersPage() {
                 <TableHeader><TableRow className="hover:bg-transparent"><TableHead>{t("product")}</TableHead><TableHead className="text-right">{t("quantity")}</TableHead><TableHead>{t("priceTier")}</TableHead><TableHead className="text-right">{t("unitPrice")}</TableHead><TableHead className="text-right">{t("subtotal")}</TableHead></TableRow></TableHeader>
                 <TableBody>
                   {deduplicateOrderItems(viewing.order_items || (viewing as any).items || []).map((it: any) => {
-                    const prodInfo = resolveOrderProduct(it.product, it.product_id, products);
+                    const prodInfo = resolveOrderProduct(it.product, it.product_id, products, {
+                      product_name: it.product_name,
+                      sku_code: it.sku_code,
+                    });
                     return (
                       <TableRow key={it.id || `${it.product_id}-${it.unit_price}`}>
                         <TableCell className="text-sm">
@@ -1901,6 +2014,13 @@ export function OrdersPage() {
                                   Stock
                                 </button>
                               </>
+                            ) : prodInfo.hasPreservedName ? (
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-medium text-foreground">{prodInfo.name}</span>
+                                <Badge variant="outline" className="text-[9px] px-1 py-0 text-muted-foreground">
+                                  Archived
+                                </Badge>
+                              </div>
                             ) : (
                               <span className="font-medium text-destructive/90 italic">
                                 [Deleted Product]

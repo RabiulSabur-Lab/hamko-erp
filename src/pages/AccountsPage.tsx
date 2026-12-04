@@ -51,7 +51,9 @@ import {
   getCustomers,
   getOrders,
   deleteCollection,
+  deleteCollectionVerified,
   deleteExpense,
+  deleteExpenseVerified,
   getDeletedIds,
   mergeAndEnrichCustomers,
   reconcileOrdersWithRemote,
@@ -419,13 +421,15 @@ export function AccountsPage() {
         }
       }
 
+      const deletedCustIds = getDeletedIds(STORAGE_KEYS.DELETED_CUSTOMERS);
+      const deletedOrdIds = getDeletedIds(STORAGE_KEYS.DELETED_ORDERS);
       const allCustomers: Customer[] = (!cRes.error && Array.isArray(cRes.data))
-        ? (cRes.data as Customer[])
+        ? (cRes.data as Customer[]).filter((c: any) => !deletedCustIds.has(String(c.id)))
         : [];
 
       let allOrders: Order[] = [];
       if (!oRes.error && Array.isArray(oRes.data)) {
-        allOrders = oRes.data as unknown as Order[];
+        allOrders = (oRes.data as unknown as Order[]).filter((o: any) => !deletedOrdIds.has(String(o.id)));
       }
 
       if (remoteCols !== null) {
@@ -454,13 +458,12 @@ export function AccountsPage() {
       }
 
       const deletedExpIds = getDeletedIds(STORAGE_KEYS.DELETED_EXPENSES);
-      let finalExps: Expense[] = [];
       if (!expRes.error && Array.isArray(expRes.data)) {
-        finalExps = syncSupplierPaymentsToExpenses(
-          (expRes.data as Expense[]).filter((e: any) => !deletedExpIds.has(e.id))
+        const finalExps = syncSupplierPaymentsToExpenses(
+          (expRes.data as Expense[]).filter((e: any) => !deletedExpIds.has(String(e.id)))
         );
+        setExpenses(finalExps);
       }
-      setExpenses(finalExps);
 
       if (!cRes.error && Array.isArray(cRes.data)) {
         setCustomers(allCustomers);
@@ -1028,60 +1031,125 @@ export function AccountsPage() {
     }
   }
 
-  const handleDeleteCollection = (id: string) => {
-    const target = collections.find((c) => String(c.id) === String(id));
+  const handleDeleteCollection = async (id: string) => {
+    const target = collections.find((c) => String(c.id) === String(id)) || getCollections().find((c) => String(c.id) === String(id));
 
     if (target && !canModifyCollection(target)) {
       toast.error("Permission denied: You can only delete collections recorded by yourself.");
       return;
     }
 
-    if (target?.order_id) {
-      let nextOrderPaid = 0;
-      let nextOrderDue = 0;
-      let nextOrderStatus: "Unpaid" | "Partial" | "Paid" = "Unpaid";
-      setOrders((prev) => {
-        const updated = prev.map((ord) => {
-          if (ord.id !== target.order_id) return ord;
-          const newPaid = Math.max(0, r2((ord.paid_amount || 0) - Number(target.amount || 0)));
-          const newDue = Math.max(0, r2(ord.total_amount - newPaid));
-          const newStatus = newPaid <= 0 ? "Unpaid" : newDue <= 0 ? "Paid" : "Partial";
-          nextOrderPaid = newPaid;
-          nextOrderDue = newDue;
-          nextOrderStatus = newStatus;
-          const nowIso = new Date().toISOString();
-          return {
-            ...ord,
-            paid_amount: newPaid,
-            due_amount: newDue,
-            payment_status: newStatus as any,
-            updated_at: nowIso,
-            _modifiedAt: Date.now(),
-          };
-        });
-        saveOrders(updated);
-        return updated;
-      });
-      supabase
-        .from("orders")
-        .update({
-          paid_amount: nextOrderPaid,
-          due_amount: nextOrderDue,
-          payment_status: nextOrderStatus,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", target.order_id)
-        .then(undefined, (err) => console.warn("Supabase order paid/due revert notice:", err));
+    const handoverStatus = String((target as any)?.handover_status || (target as any)?.status || "").toUpperCase();
+    if ((target as any)?.handover_id || handoverStatus === "VERIFIED" || handoverStatus === "PENDING_VERIFICATION") {
+      toast.error("Cannot delete a collection that is locked in a submitted or verified cash handover.");
+      return;
     }
 
-    const updated = deleteCollection(id);
-    setCollections([...updated]); // Spread operator creates a new array reference to force immediate React re-render
+    const colLabel = target?.collection_number ? ` ${target.collection_number}` : "";
+    if (
+      !window.confirm(
+        t("confirmDelete") ||
+          `Are you sure you want to delete collection${colLabel}? This will recalculate the customer due balance.`
+      )
+    ) {
+      return;
+    }
 
+    // 1. Verify deletion in Supabase FIRST before mutating local state or parent order totals
+    const delRes = await deleteCollectionVerified(id, collections);
+    if (!delRes.success) {
+      toast.error(delRes.error || "Failed to delete collection from database.");
+      return;
+    }
+
+    const updatedCollections = delRes.collections;
+    setCollections([...updatedCollections]);
+
+    // 2. Synchronously compute and persist parent order paid/due reversal (fixes React 18 batching race)
+    let updatedOrdersSnapshot: Order[] | undefined = undefined;
+    if (target?.order_id) {
+      let baseOrder: Partial<Order> | null =
+        orders.find((ord) => String(ord.id) === String(target.order_id)) ||
+        getOrders().find((ord) => String(ord.id) === String(target.order_id)) ||
+        null;
+
+      // Prefer live DB parent order totals when online so concurrent payments are respected
+      try {
+        const { data: liveOrd, error: liveErr } = await supabase
+          .from("orders")
+          .select("id, total_amount, paid_amount, due_amount, status")
+          .eq("id", target.order_id)
+          .maybeSingle();
+        if (!liveErr && liveOrd) {
+          baseOrder = { ...(baseOrder || {}), ...(liveOrd as any) };
+        }
+      } catch {
+        // Fallback to local snapshot when offline
+      }
+
+      if (baseOrder) {
+        const orderTotal = Number(baseOrder.total_amount || 0);
+        const currentPaid = Number(baseOrder.paid_amount || 0);
+        const targetAmt = Number(target.amount || 0);
+        const nextOrderPaid = Math.max(0, r2(currentPaid - targetAmt));
+        const nextOrderDue = Math.max(0, r2(orderTotal - nextOrderPaid));
+        const nextOrderStatus: "Unpaid" | "Partial" | "Paid" =
+          nextOrderPaid <= 0 ? "Unpaid" : nextOrderDue <= 0 ? "Paid" : "Partial";
+        const nowIso = new Date().toISOString();
+        const nowTs = Date.now();
+
+        const { error: ordUpdateErr } = await supabase
+          .from("orders")
+          .update({
+            paid_amount: nextOrderPaid,
+            due_amount: nextOrderDue,
+            payment_status: nextOrderStatus,
+            updated_at: nowIso,
+          })
+          .eq("id", target.order_id);
+
+        if (ordUpdateErr) {
+          console.error("Supabase order paid/due revert error:", ordUpdateErr.message);
+          toast.error(`Collection deleted, but parent order balance sync failed: ${ordUpdateErr.message}`);
+        }
+
+        const currentOrdersList = getOrders();
+        updatedOrdersSnapshot = currentOrdersList.map((ord) =>
+          String(ord.id) === String(target.order_id)
+            ? {
+                ...ord,
+                paid_amount: nextOrderPaid,
+                due_amount: nextOrderDue,
+                payment_status: nextOrderStatus as any,
+                updated_at: nowIso,
+                _modifiedAt: nowTs,
+              }
+            : ord
+        );
+        saveOrders(updatedOrdersSnapshot);
+        setOrders((prev) =>
+          prev.map((ord) =>
+            String(ord.id) === String(target.order_id)
+              ? {
+                  ...ord,
+                  paid_amount: nextOrderPaid,
+                  due_amount: nextOrderDue,
+                  payment_status: nextOrderStatus as any,
+                  updated_at: nowIso,
+                  _modifiedAt: nowTs,
+                }
+              : ord
+          )
+        );
+      }
+    }
+
+    // 3. Recalculate & persist customer ledger ONCE with confirmed state
     if (target?.customer_id) {
-      const recalc = recalculateCustomerLedger(target.customer_id, undefined, updated, { persist: true });
+      const recalc = recalculateCustomerLedger(target.customer_id, updatedOrdersSnapshot, updatedCollections, { persist: true });
       setCustomers((prev) =>
         prev.map((c) =>
-          c.id === target.customer_id
+          String(c.id) === String(target.customer_id)
             ? { ...c, current_due: recalc.currentDue, due_status: recalc.dueStatus as any }
             : c
         )
@@ -1092,9 +1160,20 @@ export function AccountsPage() {
 
   const removeCollection = (c: Collection) => handleDeleteCollection(c.id);
 
-  const handleDeleteExpense = (id: string) => {
-    const updated = deleteExpense(id);
-    setExpenses([...updated]); // Spread operator creates a new array reference to force immediate React re-render
+  const handleDeleteExpense = async (id: string) => {
+    if (!isManagerOrAdmin) {
+      toast.error("Permission denied: Only Administrators, Managers, or Accountants can delete expenses.");
+      return;
+    }
+    if (!window.confirm(t("confirmDelete") || "Are you sure you want to delete this expense?")) {
+      return;
+    }
+    const delRes = await deleteExpenseVerified(id, expenses);
+    if (!delRes.success) {
+      toast.error(delRes.error || "Failed to delete expense from database.");
+      return;
+    }
+    setExpenses([...delRes.expenses]);
     toast.success(t("deleted"));
   };
 

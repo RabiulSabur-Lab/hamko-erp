@@ -482,24 +482,30 @@ export async function pushAllLocalDataToSupabase(
       let syncSuccess = false;
 
       for (let attempt = 0; attempt < 6; attempt++) {
+        // Primary upsert by UUID PK so partial unique index on active sku_code (DEL-06) works cleanly
         let { error } = await safeTimedQuery(
-          supabase.from("products").upsert(currentPayload, { onConflict: "sku_code" }),
+          supabase.from("products").upsert(currentPayload, { onConflict: "id" }),
           10000,
           `Product upsert (${p.name})`,
         );
 
-        // Fallback if custom DB schema lacks UNIQUE(sku_code) constraint (42P10)
+        // Fallback if a legacy DB has a row under the same active sku_code with a different UUID
         if (
           error &&
-          (error.code === "42P10" ||
-            String(error.message || "").toLowerCase().includes("no unique or exclusion constraint"))
+          (error.code === "23505" || String(error.message || "").toLowerCase().includes("sku_code"))
         ) {
-          const retryPk = await safeTimedQuery(
-            supabase.from("products").upsert(currentPayload, { onConflict: "id" }),
+          const retrySku = await safeTimedQuery(
+            supabase.from("products").upsert(currentPayload, { onConflict: "sku_code" }),
             10000,
-            `Product PK upsert fallback (${p.name})`,
+            `Product SKU upsert fallback (${p.name})`,
           );
-          error = retryPk.error;
+          if (
+            !retrySku.error ||
+            (retrySku.error.code !== "42P10" &&
+              !String(retrySku.error.message || "").toLowerCase().includes("no unique or exclusion constraint"))
+          ) {
+            error = retrySku.error;
+          }
         }
 
         if (!error) {
@@ -776,6 +782,8 @@ export async function pushAllLocalDataToSupabase(
                 id: isValidUUID(item.id) ? item.id : generateUUID(),
                 order_id: orderId,
                 product_id: prodId,
+                product_name: item.product_name || item.product?.name || null,
+                sku_code: item.sku_code || item.product?.sku_code || null,
                 quantity: Math.max(1, Math.round(Number(item.quantity) || 1)),
                 unit_price: Number(item.unit_price) || 0,
                 discount: Number(item.discount) || 0,
@@ -784,11 +792,26 @@ export async function pushAllLocalDataToSupabase(
               });
 
               // Attempt insert first to avoid PostgREST RLS UPDATE policy violations on existing items
-              const { error: itemError } = await safeTimedQuery(
+              let { error: itemError } = await safeTimedQuery(
                 supabase.from("order_items").insert(itemPayload),
                 10000,
                 `Order item insert (${itemPayload.id})`,
               );
+
+              if (
+                itemError &&
+                (itemError.code === "PGRST204" ||
+                  String(itemError.message || "").includes("product_name") ||
+                  String(itemError.message || "").includes("sku_code"))
+              ) {
+                const { product_name: _pn, sku_code: _sk, ...legacyItemPayload } = itemPayload;
+                const retryLegacy = await safeTimedQuery(
+                  supabase.from("order_items").insert(legacyItemPayload),
+                  10000,
+                  `Order item legacy insert (${itemPayload.id})`,
+                );
+                itemError = retryLegacy.error;
+              }
 
               if (!itemError) {
                 summary.orderItems++;
@@ -1083,9 +1106,14 @@ export async function pushAllLocalDataToSupabase(
     }
 
     // ---------------------------------------------------------
-    // 9. SYNC PURCHASE INVOICES (and ensure mirrored Stock In transactions exist)
+    // 9. SYNC PURCHASE INVOICES (respecting deleted tombstones)
     // ---------------------------------------------------------
-    const localInvoices = getLocalData<any[]>(STORAGE_KEYS.PURCHASE_INVOICES, []);
+    const deletedInvKeys = getDeletedIds(STORAGE_KEYS.DELETED_PURCHASE_INVOICES);
+    const localInvoices = getLocalData<any[]>(STORAGE_KEYS.PURCHASE_INVOICES, []).filter((inv) => {
+      if (!inv || !inv.id) return false;
+      const invRefUpper = String(inv.invoice_number || "").trim().toUpperCase();
+      return !deletedInvKeys.has(String(inv.id)) && (!invRefUpper || !deletedInvKeys.has(invRefUpper));
+    });
     const existingLocalTxs = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
     const existingChalanTxRefs = new Set(
       existingLocalTxs
@@ -1146,9 +1174,19 @@ export async function pushAllLocalDataToSupabase(
     }
 
     // ---------------------------------------------------------
-    // 10. SYNC SUPPLIER PAYMENTS
+    // 10. SYNC SUPPLIER PAYMENTS (respecting deleted tombstones)
     // ---------------------------------------------------------
-    const localPayments = getLocalData<any[]>(STORAGE_KEYS.SUPPLIER_PAYMENTS, []);
+    const deletedPayKeys = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS);
+    const localPayments = getLocalData<any[]>(STORAGE_KEYS.SUPPLIER_PAYMENTS, []).filter((pay) => {
+      if (!pay || !pay.id) return false;
+      const pNum = String(pay.payment_number || "").trim().toUpperCase();
+      const pRef = String(pay.reference_no || "").trim().toUpperCase();
+      return (
+        !deletedPayKeys.has(String(pay.id)) &&
+        (!pNum || !deletedPayKeys.has(pNum)) &&
+        (!pRef || !deletedPayKeys.has(pRef))
+      );
+    });
     summary.supplierPayments = 0;
     if (localPayments.length > 0) {
       report("Synchronizing Supplier Payments", 0, localPayments.length);
@@ -1202,9 +1240,12 @@ export async function pushAllLocalDataToSupabase(
     }
 
     // ---------------------------------------------------------
-    // 12. SYNC SFA VISITS
+    // 12. SYNC SFA VISITS (respecting deleted tombstones)
     // ---------------------------------------------------------
-    const localVisits = getLocalData<any[]>(STORAGE_KEYS.VISITS, []);
+    const deletedVisitIds = getDeletedIds(STORAGE_KEYS.DELETED_VISITS);
+    const localVisits = getLocalData<any[]>(STORAGE_KEYS.VISITS, []).filter(
+      (v) => Boolean(v && v.id) && !deletedVisitIds.has(String(v.id)),
+    );
     summary.visits = 0;
     if (localVisits.length > 0) {
       report("Synchronizing SFA Visits", 0, localVisits.length);
@@ -1230,9 +1271,12 @@ export async function pushAllLocalDataToSupabase(
     }
 
     // ---------------------------------------------------------
-    // 13. SYNC SALES TARGETS
+    // 13. SYNC SALES TARGETS (respecting deleted tombstones)
     // ---------------------------------------------------------
-    const localTargets = getLocalData<any[]>(STORAGE_KEYS.TARGETS, []);
+    const deletedTargetIds = getDeletedIds(STORAGE_KEYS.DELETED_TARGETS);
+    const localTargets = getLocalData<any[]>(STORAGE_KEYS.TARGETS, []).filter(
+      (t) => Boolean(t && t.id) && !deletedTargetIds.has(String(t.id)),
+    );
     summary.salesTargets = 0;
     if (localTargets.length > 0) {
       report("Synchronizing Sales Targets", 0, localTargets.length);
@@ -1257,9 +1301,15 @@ export async function pushAllLocalDataToSupabase(
     }
 
     // ---------------------------------------------------------
-    // 14. SYNC ROUTE PLAN
+    // 14. SYNC ROUTE PLAN (respecting deleted tombstones)
     // ---------------------------------------------------------
-    const localRoutes = getLocalData<any[]>(STORAGE_KEYS.ROUTE_PLAN, []);
+    const deletedRouteKeys = getDeletedIds(STORAGE_KEYS.DELETED_ROUTE_PLAN);
+    const localRoutes = getLocalData<any[]>(STORAGE_KEYS.ROUTE_PLAN, []).filter(
+      (r) =>
+        Boolean(r && r.customer_id) &&
+        !deletedRouteKeys.has(String(r.customer_id)) &&
+        (!r.id || !deletedRouteKeys.has(String(r.id))),
+    );
     summary.routePlan = 0;
     if (localRoutes.length > 0) {
       report("Synchronizing Route Plan", 0, localRoutes.length);

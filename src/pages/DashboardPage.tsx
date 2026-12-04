@@ -382,7 +382,7 @@ export function DashboardPage() {
           if (prodId && deletedProdIds.has(prodId)) continue;
 
           const matchedProd = prodId ? productMap.get(prodId) : null;
-          const name = it.product?.name || matchedProd?.name || (prodId ? "Product" : "[Deleted Product]");
+          const name = it.product_name || it.product?.name || matchedProd?.name || (prodId ? "Product" : "[Deleted Product]");
           const key = prodId || name;
           const qty = Number(it.quantity || 0);
           const unitPrice = Number(it.unit_price || matchedProd?.unit_price || 0);

@@ -288,12 +288,15 @@ export function OrderPrintInvoice({ order }: { order: Order }) {
         </thead>
         <tbody>
           {items.map((it: any, idx: number) => {
-            const prodInfo = resolveOrderProduct(it.product, it.product_id);
+            const prodInfo = resolveOrderProduct(it.product, it.product_id, undefined, {
+              product_name: it.product_name,
+              sku_code: it.sku_code,
+            });
             return (
               <tr key={it.id || idx}>
                 <td className="pi-col-sr">{idx + 1}</td>
                 <td className="pi-col-desc">
-                  {prodInfo.exists ? prodInfo.name : "[Deleted Product]"}
+                  {prodInfo.name}
                   <span className="pi-tier-tag">[{tierLabel(it.price_tier ?? "DP")}]</span>
                 </td>
                 <td className="pi-col-qty">{it.quantity}</td>

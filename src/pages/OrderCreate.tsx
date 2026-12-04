@@ -876,6 +876,8 @@ export function OrderCreate() {
           id: generateUuid(),
           order_id: orderId,
           product_id: it.product_id,
+          product_name: prod?.name || null,
+          sku_code: prod?.sku_code || null,
           quantity: qty,
           unit_price: uPrice,
           discount: disc,
@@ -960,12 +962,14 @@ export function OrderCreate() {
         return;
       }
 
-      // 2. Insert line items
+      // 2. Insert line items (preserving product_name & sku_code snapshot with pre-migration fallback)
       const cleanItemsPayload = sanitizedItems.map((it) =>
         sanitizeOrderItemPayload({
           id: it.id,
           order_id: orderId,
           product_id: it.product_id,
+          product_name: it.product_name || it.product?.name || null,
+          sku_code: it.sku_code || it.product?.sku_code || null,
           quantity: it.quantity,
           unit_price: it.unit_price,
           discount: it.discount,
@@ -974,7 +978,17 @@ export function OrderCreate() {
         }, true),
       );
 
-      const { error: itemsErr } = await supabase.from("order_items").insert(cleanItemsPayload);
+      let { error: itemsErr } = await supabase.from("order_items").insert(cleanItemsPayload);
+      if (
+        itemsErr &&
+        (itemsErr.code === "PGRST204" ||
+          String(itemsErr.message || "").includes("product_name") ||
+          String(itemsErr.message || "").includes("sku_code"))
+      ) {
+        const legacyItemsPayload = cleanItemsPayload.map(({ product_name: _pn, sku_code: _sk, ...rest }) => rest);
+        const retryRes = await supabase.from("order_items").insert(legacyItemsPayload);
+        itemsErr = retryRes.error;
+      }
       if (itemsErr) {
         toast.error(`Order items insert failed: ${itemsErr.message}`);
         return;

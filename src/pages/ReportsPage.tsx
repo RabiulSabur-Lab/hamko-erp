@@ -424,8 +424,11 @@ export function ReportsPage() {
       filtered.forEach((o: any) => {
         const items = o.order_items || (o as any).items || [];
         items.forEach((it: any) => {
-          const prodInfo = resolveOrderProduct(it.product, it.product_id, products);
-          const pName = prodInfo.exists ? prodInfo.name : "[Deleted Product]";
+          const prodInfo = resolveOrderProduct(it.product, it.product_id, products, {
+            product_name: it.product_name,
+            sku_code: it.sku_code,
+          });
+          const pName = prodInfo.name;
           const qty = Math.max(1, Number(it.quantity || 1));
           const sub = Number(it.subtotal || (qty * Number(it.unit_price || 0)));
           const curr = map.get(pName) || { product: pName, qty: 0, revenue: 0, avgPrice: 0 };

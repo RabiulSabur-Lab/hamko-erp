@@ -465,13 +465,46 @@ export function ProductsPage() {
     console.log("Adding product payload:", payload);
 
     const cleanPayload = sanitizeProductPayload(payload, true);
-    const res = await executeWithSchemaResilience("products", cleanPayload, (p) =>
+    let res = await executeWithSchemaResilience("products", cleanPayload, (p) =>
       supabase
         .from("products")
         .insert(p)
         .select("*, category:categories(*)")
         .single(),
     );
+
+    // Clean SKU reuse fallback if an un-migrated database still has global UNIQUE(sku_code)
+    // and an archived (is_active = false) product holds the same SKU.
+    if (
+      res.error &&
+      (res.error.code === "23505" || String(res.error.message || "").toLowerCase().includes("sku_code")) &&
+      cleanPayload.sku_code
+    ) {
+      const { data: archivedDup } = await supabase
+        .from("products")
+        .select("id, sku_code, is_active")
+        .eq("sku_code", cleanPayload.sku_code)
+        .eq("is_active", false)
+        .maybeSingle();
+
+      if (archivedDup?.id) {
+        const archivedSku = `${String(archivedDup.sku_code).trim()}__ARCHIVED_${String(archivedDup.id).slice(0, 8)}`;
+        const { error: releaseErr } = await supabase
+          .from("products")
+          .update({ sku_code: archivedSku, updated_at: new Date().toISOString() })
+          .eq("id", archivedDup.id);
+
+        if (!releaseErr) {
+          res = await executeWithSchemaResilience("products", cleanPayload, (p) =>
+            supabase
+              .from("products")
+              .insert(p)
+              .select("*, category:categories(*)")
+              .single(),
+          );
+        }
+      }
+    }
 
     if (res.error || !res.data) {
       console.error("Supabase product insert error:", res.error);
@@ -595,49 +628,121 @@ export function ProductsPage() {
     }
     if (!confirm(t("confirmDelete"))) return;
 
-    try {
-      // 1. Soft-deactivate in Supabase first so foreign key constraints on order_items don't fail
-      await supabase.from("products").update({
-        is_active: false,
-        name: "[Deleted Product]",
-      }).eq("id", p.id);
+    const nowIso = new Date().toISOString();
+    let softDeleted = false;
 
-      // Attempt hard delete if no foreign key references restrict it
-      const { error } = await supabase.from("products").delete().eq("id", p.id);
-      if (error) {
-        console.info("Supabase product delete preserved via soft-delete:", error.message);
+    try {
+      // 1. Attempt clean hard delete FIRST (succeeds when product has no order/invoice history)
+      const { data: deletedRows, error: delErr } = await supabase
+        .from("products")
+        .delete()
+        .eq("id", p.id)
+        .select("id");
+
+      if (delErr) {
+        const msgLower = String(delErr.message || "").toLowerCase();
+        const isFkRef =
+          delErr.code === "23503" ||
+          msgLower.includes("foreign key") ||
+          msgLower.includes("violates foreign key");
+
+        if (!isFkRef) {
+          toast.error(`Failed to delete product: ${delErr.message}`);
+          return;
+        }
+
+        // 2. Product is referenced by historical orders/invoices:
+        //    Soft-deactivate (`is_active: false`) while PERMANENTLY PRESERVING its original `name` and `sku_code`!
+        const { data: archivedRows, error: archiveErr } = await supabase
+          .from("products")
+          .update({
+            is_active: false,
+            stock_quantity: 0,
+            updated_at: nowIso,
+          })
+          .eq("id", p.id)
+          .select("id");
+
+        if (archiveErr) {
+          toast.error(`Failed to archive referenced product: ${archiveErr.message}`);
+          return;
+        }
+        if (!archivedRows || archivedRows.length === 0) {
+          toast.error("Permission denied: Database blocked archiving this product.");
+          return;
+        }
+        softDeleted = true;
+      } else if (!deletedRows || deletedRows.length === 0) {
+        // Verify whether the row still exists (e.g. blocked silently by RLS)
+        const { data: stillExists } = await supabase
+          .from("products")
+          .select("id")
+          .eq("id", p.id)
+          .maybeSingle();
+        if (stillExists) {
+          toast.error("Permission denied: Database blocked deletion of this product.");
+          return;
+        }
       }
-    } catch (err) {
-      console.warn("Supabase product delete exception:", err);
+
+      // Clean up orphan inventory rows for the deleted/archived product
+      await supabase.from("inventory").delete().eq("product_id", p.id);
+    } catch (err: any) {
+      console.error("Supabase product delete exception:", err);
+      toast.error(`Failed to delete product: ${err?.message || "Server error"}`);
+      return;
     }
 
-    // 2. Persist deletion in deleted IDs set
+    // 3. Persist deletion in deleted IDs tombstone set ONLY after DB confirmed
     saveDeletedId(STORAGE_KEYS.DELETED_PRODUCTS, p.id);
 
-    // 3. Update state and localStorage for products
+    // 4. Update state and localStorage for products & inventory
     setProducts((prev) => {
       const updated = prev.filter((item) => item.id !== p.id);
       setLocalData(STORAGE_KEYS.PRODUCTS, updated);
       return updated;
     });
+    try {
+      const localInv = getLocalData<any[]>(STORAGE_KEYS.INVENTORY, []);
+      if (Array.isArray(localInv) && localInv.some((inv) => String(inv.product_id) === String(p.id))) {
+        setLocalData(
+          STORAGE_KEYS.INVENTORY,
+          localInv.filter((inv) => String(inv.product_id) !== String(p.id))
+        );
+      }
+    } catch {
+      // ignore local inventory cleanup errors
+    }
 
-    // 4. Cascade foreign key reference handling in local orders
+    // 5. Preserve original product name & SKU snapshots on all historical local orders (DEL-06)
     try {
       const currentOrders = getOrders();
       let ordersUpdated = false;
       const nextOrders = currentOrders.map((ord: any) => {
         const items = ord.order_items || ord.items;
-        if (Array.isArray(items) && items.some((it: any) => it.product_id === p.id)) {
+        if (Array.isArray(items) && items.some((it: any) => String(it.product_id) === String(p.id))) {
           ordersUpdated = true;
-          const cleanItems = items.map((it: any) =>
-            it.product_id === p.id
-              ? { ...it, product: null }
-              : it
-          );
+          const preservedItems = items.map((it: any) => {
+            if (String(it.product_id) !== String(p.id)) return it;
+            const preservedName = it.product_name || it.product?.name || p.name;
+            const preservedSku = it.sku_code || it.product?.sku_code || p.sku_code;
+            return {
+              ...it,
+              product_name: preservedName,
+              sku_code: preservedSku,
+              product: {
+                ...(it.product || {}),
+                id: p.id,
+                name: preservedName,
+                sku_code: preservedSku,
+                is_active: false,
+              },
+            };
+          });
           return {
             ...ord,
-            order_items: cleanItems,
-            items: cleanItems,
+            order_items: preservedItems,
+            items: preservedItems,
           };
         }
         return ord;
@@ -646,13 +751,17 @@ export function ProductsPage() {
         setLocalData(STORAGE_KEYS.ORDERS, nextOrders);
       }
     } catch (err) {
-      console.warn("Cascade product delete in orders notice:", err);
+      console.warn("Historical order product snapshot preservation notice:", err);
     }
 
     window.dispatchEvent(new Event("sales_erp_storage_update"));
     dispatchGlobalStateUpdate({ type: "product_deleted", recordId: p.id });
 
-    toast.success(t("deleted"));
+    toast.success(
+      softDeleted
+        ? "Product archived (original product name preserved on historical invoices)"
+        : t("deleted")
+    );
   }
 
   async function handleSaveProduct(productData?: ProductFormData) {

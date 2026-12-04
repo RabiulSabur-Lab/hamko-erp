@@ -53,6 +53,8 @@ export const ALLOWED_TABLE_COLUMNS = {
     "id",
     "order_id",
     "product_id",
+    "product_name",
+    "sku_code",
     "quantity",
     "unit_price",
     "discount",

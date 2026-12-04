@@ -62,7 +62,9 @@ import {
   reconcileVisitsWithRemote,
   reconcileOrdersWithRemote,
   reconcileSalesTargetsWithRemote,
+  reconcileRoutePlanWithRemote,
   reconcileUsersWithRemote,
+  isPendingOfflineRecord,
   getVisits,
   getAreas,
   type Area,
@@ -215,16 +217,21 @@ export function SfaPage() {
         timeoutPromise,
       ]);
       if (!vRes.error && Array.isArray(vRes.data)) {
-        setVisits(vRes.data as Visit[]);
+        const reconciledVisits = reconcileVisitsWithRemote(vRes.data as Visit[], { persist: true });
+        setVisits(reconciledVisits);
       }
+      const deletedCustIds = getDeletedIds(STORAGE_KEYS.DELETED_CUSTOMERS);
       const activeCustomers = !cRes.error && Array.isArray(cRes.data)
-        ? (cRes.data as Customer[]).filter((c) => c.is_active !== false && c.status !== "Inactive")
+        ? (cRes.data as Customer[]).filter(
+            (c) => c.is_active !== false && c.status !== "Inactive" && !deletedCustIds.has(String(c.id))
+          )
         : [];
       if (activeCustomers.length > 0) {
         setCustomers(activeCustomers);
       }
       if (!tRes.error && Array.isArray(tRes.data)) {
-        setTargets(tRes.data as SalesTarget[]);
+        const reconciledTargets = reconcileSalesTargetsWithRemote(tRes.data as SalesTarget[], { persist: true });
+        setTargets(reconciledTargets);
       }
       if (uRes.data && Array.isArray(uRes.data)) {
         const reconciledUsers = reconcileUsersWithRemote(uRes.data as any[], { persist: true });
@@ -234,10 +241,11 @@ export function SfaPage() {
       }
 
       if (!oRes.error && Array.isArray(oRes.data)) {
-        setOrders(oRes.data as Order[]);
+        const reconciledOrders = reconcileOrdersWithRemote(oRes.data as Order[], { persist: true });
+        setOrders(reconciledOrders);
       }
 
-      if (!routeRes.error && Array.isArray(routeRes.data) && routeRes.data.length > 0) {
+      if (!routeRes.error && Array.isArray(routeRes.data)) {
         const custList = activeCustomers.length > 0 ? activeCustomers : customers;
         const custMap = new Map(custList.map((c) => [c.id, c]));
         const hydratedRoutes: RouteItem[] = (routeRes.data as any[]).map((r, i) => {
@@ -255,8 +263,8 @@ export function SfaPage() {
             day_of_week: r.day_of_week || "Monday",
           };
         });
-        setRoutes(hydratedRoutes);
-        saveRoutePlan(hydratedRoutes);
+        const reconciledRoutes = reconcileRoutePlanWithRemote(hydratedRoutes, { persist: true });
+        setRoutes(reconciledRoutes);
       }
 
       setIsOfflineMode(false);
@@ -340,35 +348,54 @@ export function SfaPage() {
       return;
     }
     const targetId = typeof target === "string" ? target : target.id;
+    const targetObj =
+      typeof target === "string"
+        ? targets.find((tg) => String(tg.id).trim() === String(targetId).trim())
+        : target;
     if (!window.confirm(t("confirmDelete") || "Are you sure you want to delete this sales target?")) return;
 
-    // 1. Instant local mutation & storage update
+    const isOfflineOnly = Boolean(targetObj && isPendingOfflineRecord(targetObj));
+    if (!isOfflineOnly) {
+      try {
+        const { data: deletedRows, error } = await supabase
+          .from("sales_targets")
+          .delete()
+          .eq("id", targetId)
+          .select("id");
+        if (error) {
+          toast.error(`Failed to delete sales target: ${error.message}`);
+          return;
+        }
+        if (!deletedRows || deletedRows.length === 0) {
+          const { data: stillExists } = await supabase
+            .from("sales_targets")
+            .select("id")
+            .eq("id", targetId)
+            .maybeSingle();
+          if (stillExists) {
+            toast.error("Permission denied: Database blocked deletion of this sales target.");
+            return;
+          }
+        }
+      } catch (err: any) {
+        toast.error(`Failed to delete sales target: ${err?.message || "Server error"}`);
+        return;
+      }
+    }
+
+    // Confirmed in DB: persist tombstone & update local state
+    saveDeletedId(STORAGE_KEYS.DELETED_TARGETS, targetId);
     setTargets((prev) => {
       const updated = prev.filter((item) => String(item.id).trim() !== String(targetId).trim());
       setLocalData(STORAGE_KEYS.TARGETS, updated);
       return updated;
     });
 
-    // 2. Prevent resurrection on refetch
-    saveDeletedId(STORAGE_KEYS.DELETED_TARGETS, targetId);
-
-    // 3. Dispatch storage update event
     setTimeout(() => {
       window.dispatchEvent(new Event("sales_erp_storage_update"));
     }, 0);
 
     toast.success(t("deleted"));
-
-    // 4. Supabase deletion
-    try {
-      const { error } = await supabase
-        .from("sales_targets")
-        .delete()
-        .eq("id", targetId);
-      if (error) console.warn("Supabase sales target delete notice (persisted locally):", error.message);
-    } catch (err: any) {
-      console.warn("Supabase sales target delete exception:", err?.message || err);
-    }
   }
 
   const removeTarget = handleDeleteTarget;
@@ -618,17 +645,38 @@ export function SfaPage() {
 
     setDeletingVisitLoading(true);
     try {
-      // 1. Instant local mutation & storage update
+      const isOfflineOnly = Boolean(visitObj && isPendingOfflineRecord(visitObj));
+      if (!isOfflineOnly) {
+        const { data: deletedRows, error } = await supabase
+          .from("visits")
+          .delete()
+          .eq("id", visitId)
+          .select("id");
+        if (error) {
+          toast.error(`Failed to delete visit log: ${error.message}`);
+          return;
+        }
+        if (!deletedRows || deletedRows.length === 0) {
+          const { data: stillExists } = await supabase
+            .from("visits")
+            .select("id")
+            .eq("id", visitId)
+            .maybeSingle();
+          if (stillExists) {
+            toast.error("Permission denied: Database blocked deletion of this visit log.");
+            return;
+          }
+        }
+      }
+
+      // Confirmed in DB: save tombstone and remove locally
+      saveDeletedId(STORAGE_KEYS.DELETED_VISITS, visitId);
       setVisits((prev) => {
         const updated = prev.filter((item) => String(item.id).trim() !== String(visitId).trim());
         saveVisits(updated);
         return updated;
       });
 
-      // 2. Prevent resurrection on refetch
-      saveDeletedId(STORAGE_KEYS.DELETED_VISITS, visitId);
-
-      // 3. Dispatch storage update event
       if (typeof window !== "undefined") {
         window.dispatchEvent(new Event("sales_erp_storage_update"));
         window.dispatchEvent(new Event("storage"));
@@ -636,17 +684,8 @@ export function SfaPage() {
 
       toast.success(t("deleted") || "Visit log deleted successfully");
       setDeletingVisit(null);
-
-      // 4. Supabase deletion
-      try {
-        const { error } = await supabase
-          .from("visits")
-          .delete()
-          .eq("id", visitId);
-        if (error) console.warn("Supabase visit delete notice (persisted locally):", error.message);
-      } catch (err: any) {
-        console.warn("Supabase visit delete exception:", err?.message || err);
-      }
+    } catch (err: any) {
+      toast.error(`Failed to delete visit log: ${err?.message || "Server error"}`);
     } finally {
       setDeletingVisitLoading(false);
     }
@@ -707,29 +746,50 @@ export function SfaPage() {
     });
   }
 
-  function removeRoute(id: string) {
+  async function removeRoute(id: string) {
     if (!confirm("Remove this customer stop from the route plan?")) return;
     const target = routes.find((r) => r.id === id || r.customer_id === id);
+
     if (target?.customer_id) {
-      supabase
-        .from("route_plan")
-        .delete()
-        .eq("customer_id", target.customer_id)
-        .then(
-          ({ error }) => {
-            if (error) {
-              console.warn("[SFA] Supabase route_plan delete notice:", error.message);
-            }
-          },
-          (err) => console.warn("[SFA] Supabase route_plan delete error:", err)
-        );
+      try {
+        const { error } = await supabase
+          .from("route_plan")
+          .delete()
+          .eq("customer_id", target.customer_id)
+          .select("customer_id");
+        if (error) {
+          toast.error(`Failed to remove route stop: ${error.message}`);
+          return;
+        }
+      } catch (err: any) {
+        toast.error(`Failed to remove route stop: ${err?.message || "Server error"}`);
+        return;
+      }
     }
+
+    if (target?.id) saveDeletedId(STORAGE_KEYS.DELETED_ROUTE_PLAN, target.id);
+    if (target?.customer_id) saveDeletedId(STORAGE_KEYS.DELETED_ROUTE_PLAN, target.customer_id);
+    saveDeletedId(STORAGE_KEYS.DELETED_ROUTE_PLAN, id);
+
     setRoutes((prev) => {
-      const next = prev.filter((r) => r.id !== id);
+      const next = prev.filter((r) => r.id !== id && (!target?.customer_id || r.customer_id !== target.customer_id));
       persistRoutePlan(next);
       return next;
     });
     toast.success("Route stop removed");
+  }
+
+  function clearRouteTombstones(customerIds: string[]) {
+    if (customerIds.length === 0) return;
+    const dropSet = new Set(customerIds.map((c) => String(c).trim()));
+    const existing = getLocalData<string[]>(STORAGE_KEYS.DELETED_ROUTE_PLAN, []);
+    if (Array.isArray(existing) && existing.length > 0) {
+      const filtered = existing.filter((tid) => {
+        const s = String(tid).trim();
+        return !dropSet.has(s) && !dropSet.has(s.replace(/^route-/, ""));
+      });
+      setLocalData(STORAGE_KEYS.DELETED_ROUTE_PLAN, filtered);
+    }
   }
 
   function saveRouteEdit() {
@@ -750,6 +810,7 @@ export function SfaPage() {
   function addCustomerToRoute(customerId: string) {
     const cust = customers.find((c) => c.id === customerId);
     if (!cust) return;
+    clearRouteTombstones([cust.id]);
     const newRoute: RouteItem = {
       id: `route-${cust.id}-${Date.now()}`,
       customer_id: cust.id,
@@ -799,6 +860,7 @@ export function SfaPage() {
       });
 
       const merged: RouteItem[] = [...(Array.isArray(prev) ? prev : []), ...newStops];
+      clearRouteTombstones(newStops.map((s) => s.customer_id));
       persistRoutePlan(merged);
       toast.success(`Synced with CRM (${newStops.length} new stops added, total ${merged.length})`);
       return merged;

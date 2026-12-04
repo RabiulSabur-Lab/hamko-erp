@@ -165,8 +165,13 @@ export const STORAGE_KEYS = {
   AREAS: 'sales_erp_local_areas',
   DELETED_AREAS: 'sales_erp_local_deleted_areas',
   SUPPLIERS: 'sales_erp_local_suppliers',
+  DELETED_SUPPLIERS: 'sales_erp_local_deleted_suppliers',
   PURCHASE_INVOICES: 'sales_erp_local_purchase_invoices',
+  DELETED_PURCHASE_INVOICES: 'sales_erp_local_deleted_purchase_invoices',
   SUPPLIER_PAYMENTS: 'sales_erp_local_supplier_payments',
+  DELETED_SUPPLIER_PAYMENTS: 'sales_erp_local_deleted_supplier_payments',
+  DELETED_STOCK_TRANSACTIONS: 'sales_erp_local_deleted_stock_transactions',
+  DELETED_ROUTE_PLAN: 'sales_erp_local_deleted_route_plan',
   PROCUREMENT_AUDIT_LOGS: 'sales_erp_procurement_audit_logs',
   HANDOVERS: 'sales_erp_local_handovers',
   USERS: 'sales_erp_local_users',
@@ -377,6 +382,13 @@ export function ensureCrossPlatformCacheConsistency(): boolean {
         STORAGE_KEYS.DELETED_EXPENSES,
         STORAGE_KEYS.DELETED_CUSTOMERS,
         STORAGE_KEYS.DELETED_VISITS,
+        STORAGE_KEYS.DELETED_TARGETS,
+        STORAGE_KEYS.DELETED_CATEGORIES,
+        STORAGE_KEYS.DELETED_SUPPLIERS,
+        STORAGE_KEYS.DELETED_PURCHASE_INVOICES,
+        STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS,
+        STORAGE_KEYS.DELETED_STOCK_TRANSACTIONS,
+        STORAGE_KEYS.DELETED_ROUTE_PLAN,
       ];
       for (const delKey of staleTombstoneKeys) {
         removeItem(delKey);
@@ -772,6 +784,213 @@ export async function deleteCustomer(id: string): Promise<{ success: boolean; er
 }
 
 /**
+ * Exact token matcher for order/voucher references in notes or descriptions.
+ * Prevents loose substring matches such as "ORD-10" matching "ORD-100" or "CH-1" matching "CH-10".
+ */
+function matchesExactReferenceToken(text?: string | null, ref?: string | null): boolean {
+  const cleanRef = String(ref || "").trim();
+  const cleanText = String(text || "");
+  if (!cleanRef || !cleanText) return false;
+  const escaped = cleanRef.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(^|[^A-Za-z0-9-])${escaped}($|[^A-Za-z0-9-])`, "i").test(cleanText);
+}
+
+/**
+ * Awaited, Supabase-verified Order deletion (DEL-02).
+ * Checks live paid/collection status BEFORE deleting, lets PostgreSQL ON DELETE CASCADE
+ * remove order_items atomically only after orders.delete() confirms, reverses stock with
+ * deterministic transaction IDs, and recalculates customer balance ONCE (no double-subtraction race).
+ */
+export async function deleteOrderVerified(
+  id: string,
+  currentItems?: any[],
+): Promise<{ success: boolean; orders: any[]; error?: string }> {
+  const prevOrders = getLocalData<any[]>(STORAGE_KEYS.ORDERS, []);
+  const source = currentItems && currentItems.length > 0 ? currentItems : prevOrders;
+  const targetOrder =
+    prevOrders.find((o: any) => String(o.id) === String(id)) ||
+    source.find((o: any) => String(o.id) === String(id));
+
+  const isCancelled = targetOrder?.status === "Cancelled";
+  const orderNumber = targetOrder?.order_number || id;
+  const localPaidAmount = Number(targetOrder?.paid_amount ?? targetOrder?.paidAmount ?? 0);
+  const localCollections = getLocalData<any[]>(STORAGE_KEYS.COLLECTIONS, []);
+  const hasLocalLinkedCollection = localCollections.some(
+    (c: any) =>
+      String(c.order_id || "") === String(id) ||
+      (targetOrder?.order_number &&
+        String(c.reference || "").trim().toUpperCase() === String(targetOrder.order_number).trim().toUpperCase()),
+  );
+
+  if (!isCancelled && (localPaidAmount > 0 || hasLocalLinkedCollection)) {
+    return {
+      success: false,
+      orders: [...source],
+      error: `Cannot delete order ${orderNumber} because it has recorded payments. Please void/refund the linked payment first or change status to Cancelled.`,
+    };
+  }
+
+  // 1. Live database pre-check & confirmed remote delete BEFORE mutating local stock/collections
+  if (isValidUuid(id)) {
+    if (!isCancelled) {
+      const [{ data: liveOrd }, { count: liveColCount }] = await Promise.all([
+        supabase.from("orders").select("id, status, paid_amount").eq("id", id).maybeSingle(),
+        supabase.from("collections").select("id", { count: "exact", head: true }).eq("order_id", id),
+      ]);
+      if (
+        liveOrd &&
+        liveOrd.status !== "Cancelled" &&
+        (Number(liveOrd.paid_amount || 0) > 0 || (liveColCount ?? 0) > 0)
+      ) {
+        return {
+          success: false,
+          orders: [...source],
+          error: `Cannot delete order ${orderNumber}: live database shows recorded payment(s). Void payment or cancel the order first.`,
+        };
+      }
+    } else {
+      // Cancelled order: cleanly unlink collections into Customer Advance Credit BEFORE deleting order
+      const { error: unlinkErr } = await supabase
+        .from("collections")
+        .update({ order_id: null })
+        .eq("order_id", id);
+      if (unlinkErr) {
+        return {
+          success: false,
+          orders: [...source],
+          error: `Failed to unlink payments for cancelled order ${orderNumber}: ${unlinkErr.message}`,
+        };
+      }
+    }
+
+    // Delete parent order directly — PostgreSQL ON DELETE CASCADE removes order_items atomically
+    // ONLY if orders.delete succeeds (never wipes order_items if trigger blocks deletion!)
+    const { data: deletedRows, error: delErr } = await supabase
+      .from("orders")
+      .delete()
+      .eq("id", id)
+      .select("id");
+
+    if (delErr) {
+      return {
+        success: false,
+        orders: [...source],
+        error: `Database order delete failed: ${delErr.message}`,
+      };
+    }
+
+    if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+      const { data: stillExists, error: chkErr } = await supabase
+        .from("orders")
+        .select("id")
+        .eq("id", id)
+        .maybeSingle();
+      if (chkErr) {
+        return {
+          success: false,
+          orders: [...source],
+          error: `Could not confirm order deletion: ${chkErr.message}`,
+        };
+      }
+      if (stillExists) {
+        return {
+          success: false,
+          orders: [...source],
+          error: `Delete blocked by database permissions (0 rows deleted for order ${orderNumber}). Check RLS DELETE policy on orders.`,
+        };
+      }
+    }
+  }
+
+  // 2. Remote deletion confirmed — now safely update local collections, orders, tombstones & stock
+  if (isCancelled && hasLocalLinkedCollection) {
+    const updatedCollections = localCollections.map((c: any) => {
+      const isMatch =
+        String(c.order_id || "") === String(id) ||
+        (targetOrder?.order_number &&
+          String(c.reference || "").trim().toUpperCase() === String(targetOrder.order_number).trim().toUpperCase());
+      if (isMatch) {
+        const existingNote = c.notes && String(c.notes).trim() ? String(c.notes).trim() : "";
+        const advanceNote = `Advance Credit from cancelled order ${orderNumber}`;
+        const newNote = existingNote
+          ? existingNote.includes("Advance Credit")
+            ? existingNote
+            : `${existingNote} · ${advanceNote}`
+          : advanceNote;
+        return {
+          ...c,
+          order_id: null,
+          orderId: null,
+          reference: c.reference === targetOrder?.order_number ? null : c.reference,
+          notes: newNote,
+          updated_at: new Date().toISOString(),
+        };
+      }
+      return c;
+    });
+    setLocalData(STORAGE_KEYS.COLLECTIONS, updatedCollections);
+  }
+
+  const updatedOrders = source.filter((o: any) => String(o.id) !== String(id));
+  setLocalData(STORAGE_KEYS.ORDERS, updatedOrders);
+  saveDeletedId(STORAGE_KEYS.DELETED_ORDERS, id);
+
+  // 3. Reverse stock ONCE if the deleted order was already Delivered (supports both order_items and items)
+  if (targetOrder && targetOrder.status === "Delivered") {
+    const orderItems: any[] =
+      Array.isArray(targetOrder.order_items) && targetOrder.order_items.length > 0
+        ? targetOrder.order_items
+        : Array.isArray(targetOrder.items)
+        ? targetOrder.items
+        : [];
+
+    if (orderItems.length > 0) {
+      const qtyByProduct = new Map<string, number>();
+      orderItems.forEach((it: any) => {
+        const q = Math.max(0, Math.round(Number(it?.quantity) || 0));
+        if (it?.product_id && q > 0) {
+          qtyByProduct.set(String(it.product_id), (qtyByProduct.get(String(it.product_id)) || 0) + q);
+        }
+      });
+
+      qtyByProduct.forEach((qty, prodId) => {
+        adjustProductStock(prodId, qty, "Main Warehouse");
+      });
+
+      const nowIso = new Date().toISOString();
+      const reverseTx = Array.from(qtyByProduct.entries()).map(([prodId, qty]) => ({
+        id: generateUuid(),
+        product_id: prodId,
+        transaction_type: "Stock In",
+        quantity: qty,
+        from_warehouse: "Main Warehouse",
+        to_warehouse: "Main Warehouse",
+        reference: targetOrder.order_number || `Order-${id}`,
+        notes: `Order ${targetOrder.order_number || id} deleted (stock restored)`,
+        transaction_date: nowIso,
+      }));
+
+      const existingTx = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
+      setLocalData(STORAGE_KEYS.TRANSACTIONS, [...reverseTx, ...existingTx]);
+
+      // Pass explicit id so cloud pull reconciles the exact same row without duplicating it
+      const dbTxPayload = reverseTx.map((tx) => sanitizeStockTxPayload(tx, true));
+      await supabase.from("stock_transactions").insert(dbTxPayload).then(undefined, (err) => {
+        console.warn("Reverse stock tx insert notice:", err);
+      });
+    }
+  }
+
+  // 4. Single authoritative customer due recalculation & remote persist (prevents double-subtraction race!)
+  if (targetOrder?.customer_id) {
+    recalculateCustomerLedger(targetOrder.customer_id, updatedOrders, undefined, { persist: true });
+  }
+  dispatchGlobalStateUpdate({ customerId: targetOrder?.customer_id, type: "order_deleted" });
+
+  return { success: true, orders: updatedOrders };
+}
+
+/**
  * Internal order deletion helper handling cascades, unlinking, and stock adjustments.
  */
 function internalDeleteOrder(id: string, currentItems?: any[]): any[] & { success: boolean; error?: string } {
@@ -879,6 +1098,7 @@ function internalDeleteOrder(id: string, currentItems?: any[]): any[] & { succes
       setLocalData(STORAGE_KEYS.TRANSACTIONS, [...reverseTx, ...existingTx]);
 
       const dbTxPayload = reverseTx.map((tx: any) => ({
+        id: tx.id,
         product_id: tx.product_id,
         transaction_type: tx.transaction_type,
         quantity: tx.quantity,
@@ -895,23 +1115,17 @@ function internalDeleteOrder(id: string, currentItems?: any[]): any[] & { succes
     }
   }
 
-  supabase
-    .from("collections")
-    .update({ order_id: null })
-    .eq("order_id", id)
-    .then(undefined, (err) => console.warn("Unlink collections notice:", err));
-
-  supabase
-    .from("order_items")
-    .delete()
-    .eq("order_id", id)
-    .then(undefined, (err) => console.warn("Delete order items notice:", err));
-
-  supabase
-    .from("orders")
-    .delete()
-    .eq("id", id)
-    .then(undefined, (err) => console.warn("Delete order notice:", err));
+  // Delete parent order directly; PostgreSQL ON DELETE CASCADE removes order_items atomically
+  // ONLY if trg_prevent_paid_order_deletion permits deletion (prevents 0-item paid orders).
+  Promise.resolve()
+    .then(async () => {
+      if (isCancelled) {
+        await supabase.from("collections").update({ order_id: null }).eq("order_id", id);
+      }
+      const { error } = await supabase.from("orders").delete().eq("id", id);
+      if (error) console.warn("Delete order notice:", error.message);
+    })
+    .catch((err) => console.warn("Delete order notice:", err));
 
   (updatedOrders as any).success = true;
   return updatedOrders as any;
@@ -2387,7 +2601,7 @@ export function reconcileExpensesWithRemote(
 
   const remoteIdSet = new Set(validRemote.map((e) => String(e.id)));
   const localNotOnRemote = currentLocal.filter(
-    (le) => le && !remoteIdSet.has(String(le.id))
+    (le) => le && !remoteIdSet.has(String(le.id)) && isPendingOfflineRecord(le),
   );
   const reconciled = [...localNotOnRemote, ...validRemote].sort(
     (a, b) => new Date(b.expense_date || b.created_at || 0).getTime() - new Date(a.expense_date || a.created_at || 0).getTime(),
@@ -2436,7 +2650,7 @@ export function reconcileVisitsWithRemote(
 
   const remoteIdSet = new Set(validRemote.map((v) => String(v.id)));
   const localNotOnRemote = currentLocal.filter(
-    (lv) => lv && !remoteIdSet.has(String(lv.id))
+    (lv) => lv && !remoteIdSet.has(String(lv.id)) && isPendingOfflineRecord(lv),
   );
   const reconciled = [...localNotOnRemote, ...validRemote].sort(
     (a, b) => new Date(b.visit_date || b.created_at || 0).getTime() - new Date(a.visit_date || a.created_at || 0).getTime(),
@@ -2564,9 +2778,12 @@ export function reconcileSuppliersWithRemote(
     if (ls && ls.name) localByName.set(ls.name.trim().toLowerCase(), ls);
   });
 
+  const deletedSupplierIds = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIERS);
   const validRemote = (Array.isArray(remoteSuppliers) ? remoteSuppliers : [])
     .filter(
-      (s) => Boolean(s && s.id && s.name && s.name.trim().length > 0 && !s.name.toLowerCase().includes("swarna")),
+      (s) =>
+        Boolean(s && s.id && s.name && s.name.trim().length > 0) &&
+        !deletedSupplierIds.has(String(s.id)),
     )
     .map((rs) => {
       const matchedLocal = localById.get(String(rs.id)) || localByName.get(rs.name.trim().toLowerCase());
@@ -2615,6 +2832,8 @@ export function reconcileSuppliersWithRemote(
   const localNotOnRemote = currentLocal.filter(
     (ls) =>
       ls &&
+      isPendingOfflineRecord(ls) &&
+      !deletedSupplierIds.has(String(ls.id)) &&
       !remoteIdSet.has(String(ls.id)) &&
       !remoteNameSet.has(ls.name.trim().toLowerCase()),
   );
@@ -2633,14 +2852,23 @@ export function reconcilePurchaseInvoicesWithRemote(
   remoteInvoices: PurchaseInvoice[],
   options?: { persist?: boolean; incremental?: boolean },
 ): PurchaseInvoice[] {
-  const currentLocal = getLocalData<PurchaseInvoice[]>(STORAGE_KEYS.PURCHASE_INVOICES, []);
+  const deletedInvKeys = getDeletedIds(STORAGE_KEYS.DELETED_PURCHASE_INVOICES);
+  const isDeletedInvoice = (inv: any): boolean => {
+    if (!inv) return true;
+    const idStr = inv.id ? String(inv.id).trim() : "";
+    const numStr = inv.invoice_number ? String(inv.invoice_number).trim().toUpperCase() : "";
+    return Boolean((idStr && deletedInvKeys.has(idStr)) || (numStr && deletedInvKeys.has(numStr)));
+  };
+  const currentLocal = getLocalData<PurchaseInvoice[]>(STORAGE_KEYS.PURCHASE_INVOICES, []).filter(
+    (inv) => Boolean(inv && inv.id) && !isDeletedInvoice(inv),
+  );
   const localById = new Map<string, PurchaseInvoice>();
   currentLocal.forEach((inv) => {
     if (inv && inv.id) localById.set(String(inv.id), inv);
   });
 
   const validRemote: PurchaseInvoice[] = (Array.isArray(remoteInvoices) ? remoteInvoices : [])
-    .filter((i) => Boolean(i && i.id))
+    .filter((i) => Boolean(i && i.id) && !isDeletedInvoice(i))
     .map((ri: any) => {
       const existing = localById.get(String(ri.id));
       const rawStatus = String(ri.status || ri.payment_status || existing?.status || "Received").toLowerCase();
@@ -2694,14 +2922,28 @@ export function reconcileSupplierPaymentsWithRemote(
   remotePayments: SupplierPayment[],
   options?: { persist?: boolean; incremental?: boolean },
 ): SupplierPayment[] {
-  const currentLocal = getLocalData<SupplierPayment[]>(STORAGE_KEYS.SUPPLIER_PAYMENTS, []);
+  const deletedPayKeys = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS);
+  const isDeletedPayment = (pay: any): boolean => {
+    if (!pay) return true;
+    const idStr = pay.id ? String(pay.id).trim() : "";
+    const payNum = pay.payment_number ? String(pay.payment_number).trim().toUpperCase() : "";
+    const refNo = pay.reference_no ? String(pay.reference_no).trim().toUpperCase() : "";
+    return Boolean(
+      (idStr && deletedPayKeys.has(idStr)) ||
+        (payNum && deletedPayKeys.has(payNum)) ||
+        (refNo && deletedPayKeys.has(refNo)),
+    );
+  };
+  const currentLocal = getLocalData<SupplierPayment[]>(STORAGE_KEYS.SUPPLIER_PAYMENTS, []).filter(
+    (p) => Boolean(p && p.id) && !isDeletedPayment(p),
+  );
   const localById = new Map<string, SupplierPayment>();
   currentLocal.forEach((p) => {
     if (p && p.id) localById.set(String(p.id), p);
   });
 
   const validRemote: SupplierPayment[] = (Array.isArray(remotePayments) ? remotePayments : [])
-    .filter((p) => Boolean(p && p.id))
+    .filter((p) => Boolean(p && p.id) && !isDeletedPayment(p))
     .map((rp: any) => {
       const existing = localById.get(String(rp.id));
       const refStr = String(rp.reference_no || rp.payment_number || existing?.reference_no || "");
@@ -2793,7 +3035,7 @@ export function reconcileSalesTargetsWithRemote(
 
   const remoteIdSet = new Set(validRemote.map((t) => String(t.id)));
   const localNotOnRemote = currentLocal.filter(
-    (lt) => lt && !remoteIdSet.has(String(lt.id))
+    (lt) => lt && !remoteIdSet.has(String(lt.id)) && isPendingOfflineRecord(lt),
   );
   const reconciled = [...localNotOnRemote, ...validRemote];
   if (options?.persist !== false) {
@@ -3081,11 +3323,22 @@ export function reconcileRoutePlanWithRemote(
     return result;
   }
 
-  const remoteCustSet = new Set(validRemote.map((r) => String(r.customer_id || r.id)));
+  const deletedRouteKeys = getDeletedIds(STORAGE_KEYS.DELETED_ROUTE_PLAN);
+  const isDeletedRoute = (r: any) =>
+    Boolean(
+      (r?.id && deletedRouteKeys.has(String(r.id))) ||
+        (r?.customer_id && deletedRouteKeys.has(String(r.customer_id))),
+    );
+  const filteredRemote = validRemote.filter((r) => !isDeletedRoute(r));
+  const remoteCustSet = new Set(filteredRemote.map((r) => String(r.customer_id || r.id)));
   const localNotOnRemote = currentLocal.filter(
-    (lr) => lr && !remoteCustSet.has(String(lr.customer_id || lr.id)),
+    (lr) =>
+      lr &&
+      !isDeletedRoute(lr) &&
+      !remoteCustSet.has(String(lr.customer_id || lr.id)) &&
+      isPendingOfflineRecord(lr),
   );
-  const reconciled = [...validRemote, ...localNotOnRemote];
+  const reconciled = [...filteredRemote, ...localNotOnRemote];
   if (options?.persist !== false) {
     setLocalData(STORAGE_KEYS.ROUTE_PLAN, reconciled, null, false);
     setLocalData(STORAGE_KEYS.ROUTE_VISITS, reconciled, null, false);
@@ -3137,25 +3390,45 @@ export function reconcileHandoversWithRemote(
 }
 
 /**
- * Additive-Only reconciler for Stock Transactions.
+ * Cloud-Authoritative reconciler for Stock Transactions with tombstone filtering (DEL-03).
  */
 export function reconcileStockTransactionsWithRemote(
   remoteTransactions: any[],
   options?: { persist?: boolean; incremental?: boolean },
 ): any[] {
-  const currentLocal = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
-  const txMap = new Map<string, any>();
+  const deletedTxKeys = getDeletedIds(STORAGE_KEYS.DELETED_STOCK_TRANSACTIONS);
+  const isDeletedTx = (tx: any): boolean => {
+    if (!tx || !tx.id) return true;
+    const idStr = String(tx.id).trim();
+    const refStr = tx.reference ? `ref:${String(tx.reference).trim().toUpperCase()}` : "";
+    return Boolean(deletedTxKeys.has(idStr) || (refStr && deletedTxKeys.has(refStr)));
+  };
+
+  const currentLocal = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []).filter((tx) => !isDeletedTx(tx));
+  const localById = new Map<string, any>();
   for (const tx of currentLocal) {
-    if (tx && tx.id) txMap.set(String(tx.id), tx);
+    localById.set(String(tx.id), tx);
   }
 
-  const validRemote = (Array.isArray(remoteTransactions) ? remoteTransactions : []).filter(
-    (tx) => Boolean(tx && tx.id),
-  );
+  const validRemote = (Array.isArray(remoteTransactions) ? remoteTransactions : []).filter((tx) => !isDeletedTx(tx));
+
+  const txMap = new Map<string, any>();
+  if (options?.incremental) {
+    for (const tx of currentLocal) {
+      txMap.set(String(tx.id), tx);
+    }
+  } else {
+    // Full cloud pull: keep only genuinely unsynced offline local transactions; evict cloud-deleted ones
+    for (const tx of currentLocal) {
+      if (isPendingOfflineRecord(tx)) {
+        txMap.set(String(tx.id), tx);
+      }
+    }
+  }
 
   for (const rt of validRemote) {
     const rtId = String(rt.id);
-    const existing = txMap.get(rtId);
+    const existing = localById.get(rtId);
     const isPending = Boolean(existing && isPendingOfflineRecord(existing));
     txMap.set(rtId, {
       ...(existing || {}),
@@ -3915,9 +4188,155 @@ export const deleteCollection = (id: string, currentItems?: Collection[]): Colle
 };
 
 /**
- * CRIT-002: Voids and removes any upfront collections linked to a cancelled order.
- * Prevents orphaned collection credits in the daily cash book and customer ledger.
+ * Awaited, Supabase-verified Collection deletion (DEL-01).
+ * Confirms remote DB deletion via `.select("id")` BEFORE mutating local state or parent order totals.
  */
+export async function deleteCollectionVerified(
+  id: string,
+  currentItems?: Collection[],
+): Promise<{ success: boolean; collections: Collection[]; target?: Collection; error?: string }> {
+  const current = getCollections();
+  const source = currentItems && currentItems.length > 0 ? currentItems : current;
+  const targetCol =
+    source.find((c: Collection) => String(c.id) === String(id)) ||
+    current.find((c: Collection) => String(c.id) === String(id));
+
+  if (isValidUuid(id)) {
+    const { data: deletedRows, error } = await supabase
+      .from("collections")
+      .delete()
+      .eq("id", id)
+      .select("id");
+
+    if (error) {
+      return { success: false, collections: [...source], error: `Database delete failed: ${error.message}` };
+    }
+    if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+      const { data: stillExists, error: chkErr } = await supabase
+        .from("collections")
+        .select("id")
+        .eq("id", id)
+        .maybeSingle();
+      if (chkErr) {
+        return { success: false, collections: [...source], error: `Could not verify collection deletion: ${chkErr.message}` };
+      }
+      if (stillExists) {
+        return {
+          success: false,
+          collections: [...source],
+          error: "Delete blocked by database permissions (0 rows deleted on collections). Check RLS DELETE policy.",
+        };
+      }
+    }
+  } else if (targetCol?.collection_number) {
+    const { error } = await supabase
+      .from("collections")
+      .delete()
+      .eq("collection_number", targetCol.collection_number);
+    if (error) {
+      return { success: false, collections: [...source], error: `Database delete failed: ${error.message}` };
+    }
+  }
+
+  const remaining = source.filter((c: Collection) => String(c.id) !== String(id));
+  setLocalData(STORAGE_KEYS.COLLECTIONS, remaining);
+  saveDeletedId(STORAGE_KEYS.DELETED_COLLECTIONS, id);
+
+  if (targetCol?.customer_id) {
+    recalculateCustomerLedger(targetCol.customer_id, undefined, remaining, { persist: true });
+  }
+  dispatchGlobalStateUpdate({ customerId: targetCol?.customer_id, type: "collection_deleted" });
+
+  return { success: true, collections: [...remaining], target: targetCol };
+}
+
+/**
+ * CRIT-002 / DEL-08: Voids and removes upfront collections strictly linked to a cancelled order.
+ * Uses exact order_id / reference / word-boundary token matching (never loose substring matching)
+ * and awaits confirmed Supabase deletion.
+ */
+export async function voidOrderCollectionsVerified(
+  orderId: string,
+  orderNumber?: string,
+): Promise<{ success: boolean; voidedCount: number; voidedAmount: number; collections: Collection[]; error?: string }> {
+  if (!orderId) {
+    return { success: true, voidedCount: 0, voidedAmount: 0, collections: getCollections() };
+  }
+
+  const allCols = getCollections();
+  const linked = allCols.filter((c: any) => {
+    if (!c) return false;
+    const cOrdId = String(c.order_id || c.orderId || "").trim();
+    if (cOrdId && cOrdId === String(orderId).trim()) return true;
+    if (
+      orderNumber &&
+      c.reference &&
+      String(c.reference).trim().toUpperCase() === String(orderNumber).trim().toUpperCase()
+    ) {
+      return true;
+    }
+    if (orderNumber && matchesExactReferenceToken(c.notes, orderNumber)) return true;
+    return false;
+  });
+
+  // Delete from Supabase first (by order_id FK and by explicit valid linked collection UUIDs)
+  const validLinkedIds = linked.map((c) => String(c.id)).filter(isValidUuid);
+  if (isValidUuid(orderId)) {
+    const { error: byOrdErr } = await supabase
+      .from("collections")
+      .delete()
+      .eq("order_id", orderId)
+      .select("id");
+    if (byOrdErr) {
+      return {
+        success: false,
+        voidedCount: 0,
+        voidedAmount: 0,
+        collections: allCols,
+        error: `Failed to void linked collections in database: ${byOrdErr.message}`,
+      };
+    }
+  }
+  if (validLinkedIds.length > 0) {
+    const { error: byIdsErr } = await supabase
+      .from("collections")
+      .delete()
+      .in("id", validLinkedIds)
+      .select("id");
+    if (byIdsErr) {
+      return {
+        success: false,
+        voidedCount: 0,
+        voidedAmount: 0,
+        collections: allCols,
+        error: `Failed to void linked collections in database: ${byIdsErr.message}`,
+      };
+    }
+  }
+
+  if (linked.length === 0) {
+    return { success: true, voidedCount: 0, voidedAmount: 0, collections: allCols };
+  }
+
+  const linkedIds = new Set(linked.map((c) => String(c.id)));
+  const remaining = allCols.filter((c) => !linkedIds.has(String(c.id)));
+  saveCollections(remaining);
+
+  linked.forEach((c) => {
+    if (c.id) saveDeletedId(STORAGE_KEYS.DELETED_COLLECTIONS, String(c.id));
+  });
+
+  const voidedAmount = r2(linked.reduce((sum, c) => sum + Number(c.amount || 0), 0));
+  dispatchGlobalStateUpdate({ orderId, type: "collection_voided" });
+
+  return {
+    success: true,
+    voidedCount: linked.length,
+    voidedAmount,
+    collections: remaining,
+  };
+}
+
 export function voidOrderCollections(
   orderId: string,
   orderNumber?: string
@@ -3930,7 +4349,7 @@ export function voidOrderCollections(
     const cOrdId = String(c.order_id || c.orderId || "").trim();
     if (cOrdId && cOrdId === String(orderId).trim()) return true;
     if (orderNumber && c.reference && String(c.reference).trim().toUpperCase() === String(orderNumber).trim().toUpperCase()) return true;
-    if (orderNumber && c.notes && c.notes.includes(orderNumber)) return true;
+    if (orderNumber && matchesExactReferenceToken(c.notes, orderNumber)) return true;
     return false;
   });
 
@@ -3947,15 +4366,15 @@ export function voidOrderCollections(
     if (c.id) saveDeletedId(STORAGE_KEYS.DELETED_COLLECTIONS, String(c.id));
   });
 
-  // Background remote deletion (collections link to orders physically via order_id FK)
-  supabase
-    .from("collections")
-    .delete()
-    .eq("order_id", orderId)
-    .then(undefined, (err) => console.warn("Notice deleting linked collections remotely:", err));
+  const validLinkedIds = linked.map((c) => String(c.id)).filter(isValidUuid);
+  if (isValidUuid(orderId)) {
+    supabase.from("collections").delete().eq("order_id", orderId).then(undefined, (err) => console.warn("Notice deleting linked collections remotely:", err));
+  }
+  if (validLinkedIds.length > 0) {
+    supabase.from("collections").delete().in("id", validLinkedIds).then(undefined, () => {});
+  }
 
   const voidedAmount = r2(linked.reduce((sum, c) => sum + Number(c.amount || 0), 0));
-
   dispatchGlobalStateUpdate({ orderId, type: "collection_voided" });
 
   return {
@@ -4061,9 +4480,29 @@ export function saveExpense(expense: Expense | (Partial<Expense> & { id: string 
 export const deleteExpense = (id: string, currentItems?: Expense[]): Expense[] => {
   const current = getExpenses();
   const source = (currentItems && currentItems.length > 0) ? currentItems : (current.length > 0 ? current : []);
+  const targetExp = current.find((e: Expense) => String(e.id) === String(id)) || source.find((e: Expense) => String(e.id) === String(id));
   const items = source.filter((e: Expense) => String(e.id) !== String(id));
   setLocalData(STORAGE_KEYS.EXPENSES, items);
   saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, id);
+
+  // DEL-07: If deleting a "Supplier Payment" expense, tombstone its voucher reference and linked payment marker
+  // so syncSupplierPaymentsToExpenses() will never immediately resurrect it with a new UUID.
+  if (targetExp && (targetExp.category === "Supplier Payment" || String(targetExp.description || "").includes("Supplier Payment"))) {
+    const desc = String(targetExp.description || "");
+    const voucherMatch = desc.match(/\((PAY-[A-Z0-9-]+|DN-[A-Z0-9-]+)\)/i);
+    if (voucherMatch && voucherMatch[1]) {
+      const refUpper = voucherMatch[1].trim().toUpperCase();
+      saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, `sp-ref:${refUpper}`);
+      const allPayments = getLocalData<SupplierPayment[]>(STORAGE_KEYS.SUPPLIER_PAYMENTS, []);
+      allPayments.forEach((sp) => {
+        const spRef = String(sp.payment_number || sp.reference_no || "").trim().toUpperCase();
+        if (spRef && spRef === refUpper && sp.id) {
+          saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, `exp-spay-${sp.id}`);
+        }
+      });
+    }
+  }
+
   if (isValidUuid(id)) {
     supabase.from("expenses").delete().eq("id", id).then(undefined, (err) => {
       console.warn("Failed to delete expense remotely:", err);
@@ -4072,6 +4511,50 @@ export const deleteExpense = (id: string, currentItems?: Expense[]): Expense[] =
   (items as any).success = true;
   return [...items];
 };
+
+/**
+ * Awaited, Supabase-verified Expense deletion (DEL-07 / DEL-11).
+ * Confirms remote DB deletion via `.select("id")` before removing locally.
+ */
+export async function deleteExpenseVerified(
+  id: string,
+  currentItems?: Expense[],
+): Promise<{ success: boolean; expenses: Expense[]; error?: string }> {
+  const current = getExpenses();
+  const source = currentItems && currentItems.length > 0 ? currentItems : current;
+
+  if (isValidUuid(id)) {
+    const { data: deletedRows, error } = await supabase
+      .from("expenses")
+      .delete()
+      .eq("id", id)
+      .select("id");
+
+    if (error) {
+      return { success: false, expenses: [...source], error: `Database delete failed: ${error.message}` };
+    }
+    if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+      const { data: stillExists, error: chkErr } = await supabase
+        .from("expenses")
+        .select("id")
+        .eq("id", id)
+        .maybeSingle();
+      if (chkErr) {
+        return { success: false, expenses: [...source], error: `Failed to verify expense delete: ${chkErr.message}` };
+      }
+      if (stillExists) {
+        return {
+          success: false,
+          expenses: [...source],
+          error: "Delete blocked by database permissions (0 rows deleted on expenses). Check your RLS policy.",
+        };
+      }
+    }
+  }
+
+  const remaining = deleteExpense(id, source);
+  return { success: true, expenses: remaining };
+}
 
 export const clearReadNotifications = (currentItems?: Notification[]): Notification[] => {
   const current = getNotifications();
@@ -5678,23 +6161,20 @@ export const DEFAULT_SUPPLIERS: Supplier[] = [
 ];
 
 /**
- * Retrieves all registered suppliers. Filters strictly for valid active suppliers
- * (defaults strictly to HAMKO Industries Ltd., removing blank entries and obsolete test suppliers).
- * Automatically upgrades any legacy non-UUID supplier IDs (e.g. "sup-hamko-01") to canonical UUIDs.
+ * Retrieves all registered suppliers (CALC-11: preserves ALL valid user-added suppliers,
+ * never wiping non-HAMKO suppliers). Upgrades legacy non-UUID IDs cleanly.
  */
 export function getSuppliers(): Supplier[] {
   const list = getLocalData<Supplier[]>(STORAGE_KEYS.SUPPLIERS, []);
+  const deletedSupplierIds = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIERS);
   const safeList: Supplier[] = Array.isArray(list) ? list : [];
   let needsPersist = false;
-  // Filter out any blank, invalid, or legacy test suppliers (e.g. Swarna Metal)
+
   const valid = safeList
     .filter(
       (s: Supplier) =>
-        s &&
-        s.name &&
-        s.name.trim().length > 0 &&
-        !s.name.toLowerCase().includes("swarna metal") &&
-        s.name.toLowerCase().includes("hamko")
+        Boolean(s && s.name && s.name.trim().length > 0) &&
+        !deletedSupplierIds.has(String(s.id || "")),
     )
     .map((s: Supplier) => {
       if (!isValidUuid(s.id)) {
@@ -5706,11 +6186,12 @@ export function getSuppliers(): Supplier[] {
       }
       return s;
     });
+
   if (valid.length === 0) {
     setLocalData(STORAGE_KEYS.SUPPLIERS, DEFAULT_SUPPLIERS, null, true);
     return DEFAULT_SUPPLIERS;
   }
-  // If corrupted, non-UUID, or test suppliers were present, sync cleaned list back to local storage
+
   if (valid.length !== safeList.length || needsPersist) {
     setLocalData(STORAGE_KEYS.SUPPLIERS, valid, null, true);
   }
@@ -5781,14 +6262,28 @@ export function reconstructProcurementFromCloudData(
       return primarySupplier;
     };
 
+    const deletedInvoiceKeys = getDeletedIds(STORAGE_KEYS.DELETED_PURCHASE_INVOICES);
+    const deletedPaymentKeys = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS);
+    const deletedTxKeys = getDeletedIds(STORAGE_KEYS.DELETED_STOCK_TRANSACTIONS);
+    const normalizeBnToAscii = (str: string) =>
+      str.replace(/[০-৯]/g, (d) => String("০১২৩৪৫৬৭৮৯".indexOf(d)));
+
     const rawInvoices = getLocalData<PurchaseInvoice[]>(STORAGE_KEYS.PURCHASE_INVOICES, []);
     const rawPayments = getLocalData<SupplierPayment[]>(STORAGE_KEYS.SUPPLIER_PAYMENTS, []);
     let invoicesChanged = false;
     let paymentsChanged = false;
 
-    // 1. Normalize supplier_id and supplier_name on all existing local invoices & payments
+    // 1. Normalize supplier_id and supplier_name on all existing local invoices & payments (respecting tombstones)
     const invoiceList: PurchaseInvoice[] = (Array.isArray(rawInvoices) ? rawInvoices : [])
-      .filter((inv) => Boolean(inv && inv.id))
+      .filter((inv) => {
+        if (!inv || !inv.id) return false;
+        const numKey = String(inv.invoice_number || "").trim().toUpperCase();
+        if (deletedInvoiceKeys.has(String(inv.id)) || (numKey && deletedInvoiceKeys.has(numKey))) {
+          invoicesChanged = true;
+          return false;
+        }
+        return true;
+      })
       .map((inv) => {
         const sup = resolveSupplier(inv.supplier_id, inv.supplier_name);
         if (inv.supplier_id !== sup.id || !inv.supplier_name) {
@@ -5803,7 +6298,20 @@ export function reconstructProcurementFromCloudData(
       });
 
     const paymentList: SupplierPayment[] = (Array.isArray(rawPayments) ? rawPayments : [])
-      .filter((pay) => Boolean(pay && pay.id))
+      .filter((pay) => {
+        if (!pay || !pay.id) return false;
+        const payNumKey = String(pay.payment_number || "").trim().toUpperCase();
+        const refKey = String(pay.reference_no || "").trim().toUpperCase();
+        if (
+          deletedPaymentKeys.has(String(pay.id)) ||
+          (payNumKey && deletedPaymentKeys.has(payNumKey)) ||
+          (refKey && deletedPaymentKeys.has(refKey))
+        ) {
+          paymentsChanged = true;
+          return false;
+        }
+        return true;
+      })
       .map((pay) => {
         const sup = resolveSupplier(pay.supplier_id, pay.supplier_name);
         if (pay.supplier_id !== sup.id || !pay.supplier_name) {
@@ -5840,6 +6348,13 @@ export function reconstructProcurementFromCloudData(
 
     (Array.isArray(txSource) ? txSource : []).forEach((tx) => {
       if (!tx || !tx.id) return;
+      const txRefUpper = String(tx.reference || "").trim().toUpperCase();
+      if (
+        deletedTxKeys.has(String(tx.id)) ||
+        (txRefUpper && deletedTxKeys.has(`ref:${txRefUpper}`))
+      ) {
+        return;
+      }
       const ref = String(tx.reference || "").trim();
       const fromWh = String(tx.from_warehouse || "").trim();
       const toWh = String(tx.to_warehouse || "").trim();
@@ -5876,8 +6391,9 @@ export function reconstructProcurementFromCloudData(
     });
 
     chalanTxGroups.forEach((txGroup, upperRef) => {
-      if (existingInvoiceNumbers.has(upperRef)) return;
+      if (existingInvoiceNumbers.has(upperRef) || deletedInvoiceKeys.has(upperRef)) return;
       const firstTx = txGroup[0];
+      if (firstTx?.id && deletedInvoiceKeys.has(String(firstTx.id))) return;
       const invoiceNumber = String(firstTx.reference || upperRef).trim();
       const rawFromWh = String(firstTx.from_warehouse || "").trim();
       const rawSupName = rawFromWh.toLowerCase().startsWith("supplier:")
@@ -5888,7 +6404,7 @@ export function reconstructProcurementFromCloudData(
       const items: PurchaseInvoiceItem[] = txGroup.map((tx, idx) => {
         const prod = productById.get(String(tx.product_id || ""));
         const qty = Math.max(1, Math.round(Number(tx.quantity) || 1));
-        const notesStr = String(tx.notes || "");
+        const notesStr = normalizeBnToAscii(String(tx.notes || ""));
 
         // Extract product name and purchase rate from e.g. "Procurement Chalan CH-2026-97158 - bl 500 (33 pcs @ 20)"
         let parsedProdName = prod?.name || "Product";
@@ -5996,7 +6512,13 @@ export function reconstructProcurementFromCloudData(
         ? voucherMatch[1].trim().toUpperCase()
         : `PAY-${String(exp.id).slice(0, 4).toUpperCase()}`;
 
-      if (existingPaymentIds.has(String(exp.id)) || existingPaymentRefs.has(voucherRef)) {
+      if (
+        existingPaymentIds.has(String(exp.id)) ||
+        existingPaymentRefs.has(voucherRef) ||
+        deletedPaymentKeys.has(String(exp.id)) ||
+        deletedPaymentKeys.has(voucherRef) ||
+        deletedExpIds.has(`sp-ref:${voucherRef}`)
+      ) {
         return;
       }
 
@@ -6059,7 +6581,15 @@ export function reconstructProcurementFromCloudData(
     // 4. Reconstruct missing Debit Notes from stock_transactions
     debitNoteTxs.forEach((tx) => {
       const ref = String(tx.reference || "").trim().toUpperCase();
-      if (!ref || existingPaymentRefs.has(ref) || existingPaymentIds.has(String(tx.id))) return;
+      if (
+        !ref ||
+        existingPaymentRefs.has(ref) ||
+        existingPaymentIds.has(String(tx.id)) ||
+        deletedPaymentKeys.has(ref) ||
+        deletedPaymentKeys.has(String(tx.id))
+      ) {
+        return;
+      }
 
       const notes = String(tx.notes || "");
       const amtMatch = notes.match(/Amount:\s*([\d,]+(?:\.\d+)?)/i);
@@ -6205,10 +6735,14 @@ export function calculateInvoicesWithPayments(
       }
     });
 
-    // Baseline fallback: if invoice has paid_amount > 0 recorded at creation and no linked payments matched it
+    // Baseline fallback (CALC-10): only honor legacy inv.paid_amount if NO linked supplier payment was deleted
+    const deletedPaymentKeys = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS);
     supInvoices.forEach((inv) => {
       const currentAllocated = allocatedPaidMap.get(inv.id) || 0;
-      if (currentAllocated === 0 && Number(inv.paid_amount) > 0) {
+      const hadDeletedPayment =
+        deletedPaymentKeys.has(`inv:${inv.id}`) ||
+        (inv.invoice_number && deletedPaymentKeys.has(`inv:${inv.invoice_number.trim().toUpperCase()}`));
+      if (currentAllocated === 0 && !hadDeletedPayment && Number(inv.paid_amount) > 0) {
         allocatedPaidMap.set(inv.id, r2(Math.min(Number(inv.total_amount || 0), Number(inv.paid_amount || 0))));
       }
     });
@@ -6794,6 +7328,7 @@ export function isSupplierPaymentExpense(expense?: any | null): boolean {
 export function syncSupplierPaymentsToExpenses(currentExpenses?: Expense[]): Expense[] {
   const exps = currentExpenses && currentExpenses.length > 0 ? [...currentExpenses] : getExpenses();
   const deletedExpIds = getDeletedIds(STORAGE_KEYS.DELETED_EXPENSES);
+  const deletedPayIds = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS);
   const supplierPayments = getSupplierPayments();
 
   let hasChanges = false;
@@ -6815,10 +7350,17 @@ export function syncSupplierPaymentsToExpenses(currentExpenses?: Expense[]): Exp
     const amount = r2(Number(sp.amount) || 0);
     if (amount <= 0) return;
 
-    const legacyExpId = `exp-spay-${sp.id}`;
-    if (deletedExpIds.has(legacyExpId)) return;
-
     const voucherRef = sp.payment_number || sp.reference_no || `PAY-${String(sp.id).slice(0, 6)}`;
+    const voucherUpper = voucherRef.trim().toUpperCase();
+    const legacyExpId = `exp-spay-${sp.id}`;
+    if (
+      deletedExpIds.has(legacyExpId) ||
+      deletedExpIds.has(`sp-ref:${voucherUpper}`) ||
+      deletedPayIds.has(String(sp.id)) ||
+      deletedPayIds.has(voucherUpper)
+    ) {
+      return;
+    }
     const supplierName = sp.supplier_name || "Supplier";
     const expectedDesc = `Supplier Payment - ${supplierName} (${voucherRef})`;
 
@@ -7150,6 +7692,19 @@ export function recalculateSupplierBalances(): void {
   });
 
   setLocalData(STORAGE_KEYS.SUPPLIERS, recalculatedSuppliers);
+
+  // Sync recalculated supplier payables back to Supabase (DEL-03)
+  recalculatedSuppliers.forEach((sup) => {
+    const prev = suppliers.find((s) => s.id === sup.id);
+    if (isValidUuid(sup.id) && (!prev || prev.current_payable !== sup.current_payable)) {
+      supabase
+        .from("suppliers")
+        .update({ current_payable: sup.current_payable, updated_at: new Date().toISOString() })
+        .eq("id", sup.id)
+        .then(undefined, () => {});
+    }
+  });
+
   dispatchGlobalStateUpdate({ type: "supplier_balances_recalculated" });
 }
 
@@ -7334,81 +7889,121 @@ export function updatePurchaseInvoice(
 }
 
 /**
- * Deletes a Purchase Chalan (Invoice) from localStorage and Supabase, reverts inventory stock, purges linked cash book expenses, and recalculates running balances.
+ * Awaited, tombstone-persisting Purchase Chalan deletion (DEL-03).
+ * Deletes from Supabase first (purchase_invoices, mirrored stock_transactions, linked payments & expenses),
+ * persists full tombstones so reconstructProcurementFromCloudData() never resurrects the chalan,
+ * reverts inventory stock, and recalculates supplier balances.
  */
-export function deletePurchaseInvoice(invoiceId: string): boolean {
+export async function deletePurchaseInvoice(invoiceId: string): Promise<{ success: boolean; error?: string }> {
   const purchaseId = invoiceId;
   const invoices = getLocalData<PurchaseInvoice[]>(STORAGE_KEYS.PURCHASE_INVOICES, []);
   const invoice = invoices.find((i) => i.id === invoiceId);
-  if (!invoice) return false;
+  if (!invoice) return { success: false, error: "Purchase chalan not found." };
 
-  // 1. Remove invoice locally and from Supabase (including mirrored stock_transactions rows)
+  const invRefUpper = String(invoice.invoice_number || "").trim().toUpperCase();
+
+  // 1. Delete from Supabase first (gracefully tolerating missing table PGRST205 while surfacing real RLS/DB errors)
+  const isMissingTable = (err: any) =>
+    Boolean(
+      err &&
+        (err.code === "PGRST205" ||
+          err.code === "42P01" ||
+          String(err.message || "").toLowerCase().includes("schema cache") ||
+          String(err.message || "").toLowerCase().includes("does not exist")),
+    );
+
+  if (isValidUuid(invoiceId)) {
+    const { error: piErr } = await supabase
+      .from("purchase_invoices")
+      .delete()
+      .eq("id", invoiceId)
+      .select("id");
+    if (piErr && !isMissingTable(piErr)) {
+      return { success: false, error: `Database delete failed: ${piErr.message}` };
+    }
+  } else if (invoice.invoice_number) {
+    const { error: piErr } = await supabase
+      .from("purchase_invoices")
+      .delete()
+      .eq("invoice_number", invoice.invoice_number)
+      .select("id");
+    if (piErr && !isMissingTable(piErr)) {
+      return { success: false, error: `Database delete failed: ${piErr.message}` };
+    }
+  }
+
+  // Delete mirrored stock_transactions in Supabase BEFORE firing realtime/storage events
+  if (invoice.invoice_number) {
+    const { error: txErr } = await supabase
+      .from("stock_transactions")
+      .delete()
+      .eq("reference", invoice.invoice_number.trim());
+    if (txErr && !isMissingTable(txErr)) {
+      console.warn("Supabase stock_transactions delete notice:", txErr.message);
+    }
+  }
+
+  // 2. Persist tombstones immediately so Realtime / cloud reconstruction NEVER resurrects the chalan
+  saveDeletedId(STORAGE_KEYS.DELETED_PURCHASE_INVOICES, invoiceId);
+  if (invRefUpper) {
+    saveDeletedId(STORAGE_KEYS.DELETED_PURCHASE_INVOICES, invRefUpper);
+    saveDeletedId(STORAGE_KEYS.DELETED_STOCK_TRANSACTIONS, `ref:${invRefUpper}`);
+  }
+
   const filtered = invoices.filter((i) => i.id !== invoiceId);
   setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, filtered);
 
-  if (invoice.invoice_number) {
+  if (invRefUpper) {
     const currentTxs = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
-    const remainingTxs = currentTxs.filter(
-      (tx) => String(tx?.reference || "").trim().toUpperCase() !== invoice.invoice_number.trim().toUpperCase()
-    );
+    const remainingTxs = currentTxs.filter((tx) => {
+      const matchesRef = String(tx?.reference || "").trim().toUpperCase() === invRefUpper;
+      if (matchesRef && tx?.id) {
+        saveDeletedId(STORAGE_KEYS.DELETED_STOCK_TRANSACTIONS, String(tx.id));
+      }
+      return !matchesRef;
+    });
     if (remainingTxs.length !== currentTxs.length) {
       setLocalData(STORAGE_KEYS.TRANSACTIONS, remainingTxs, null, true);
     }
-    supabase
-      .from("stock_transactions")
-      .delete()
-      .eq("reference", invoice.invoice_number.trim())
-      .then(undefined, () => {});
   }
 
-  try {
-    if (isValidUuid(invoiceId)) {
-      supabase
-        .from("purchase_invoices")
-        .delete()
-        .eq("id", invoiceId)
-        .then(
-          ({ error }) => {
-            if (error) console.warn("Supabase purchase_invoices delete notice:", error.message);
-          },
-          (err) => console.warn("Supabase purchase_invoices delete notice:", err)
-        );
-    } else if (invoice.invoice_number) {
-      supabase
-        .from("purchase_invoices")
-        .delete()
-        .eq("invoice_number", invoice.invoice_number)
-        .then(undefined, () => {});
-    }
-  } catch (err) {
-    console.warn("Supabase purchase_invoices delete error:", err);
-  }
-
-  // 2. Revert inventory stock (Single source of truth)
+  // 3. Revert inventory stock
   if (Array.isArray(invoice.items) && invoice.items.length > 0) {
     const whName = (invoice as any).warehouse || "Main Warehouse";
-
     invoice.items.forEach((item) => {
       const qty = Math.max(1, Math.round(Number(item.quantity) || 1));
-
-      // Single source of truth: adjustProductStock reverts products, warehouse inventory, and Supabase
       adjustProductStock(item.product_id, -qty, whName);
     });
   }
 
-  // 3. Remove all payments directly linked to this invoice locally and from Supabase
+  // 4. Remove all payments directly linked to this invoice (matches UUID OR invoice_number)
   const payments = getSupplierPayments();
   const linkedPayments = payments.filter(
-    (p) => p.invoice_id === invoiceId || p.chalan_id === invoiceId
+    (p) =>
+      p.invoice_id === invoiceId ||
+      p.chalan_id === invoiceId ||
+      (invRefUpper &&
+        (String(p.invoice_id || "").trim().toUpperCase() === invRefUpper ||
+          String(p.chalan_id || "").trim().toUpperCase() === invRefUpper)),
   );
   const linkedPaymentIds = new Set(linkedPayments.map((p) => p.id));
   if (linkedPayments.length > 0) {
+    linkedPayments.forEach((p) => {
+      saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, String(p.id));
+      const pRef = String(p.payment_number || p.reference_no || "").trim().toUpperCase();
+      if (pRef) {
+        saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, pRef);
+        saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, `sp-ref:${pRef}`);
+      }
+      saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, `exp-spay-${p.id}`);
+    });
+
     const remainingPayments = payments.filter((p) => !linkedPaymentIds.has(p.id));
     setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, remainingPayments);
 
     const validLinkedPaymentUuids = Array.from(linkedPaymentIds).filter(isValidUuid);
     if (validLinkedPaymentUuids.length > 0) {
-      supabase
+      await supabase
         .from("supplier_payments")
         .delete()
         .in("id", validLinkedPaymentUuids)
@@ -7416,7 +8011,7 @@ export function deletePurchaseInvoice(invoiceId: string): boolean {
     }
   }
 
-  // 4. Purge corresponding expense cash-out entry from Cash Book / Expenses
+  // 5. Purge corresponding expense cash-out entries using exact token matching (not loose substring!)
   const expenses = getExpenses();
   const expIdsToDelete: string[] = [];
   const linkedVoucherRefs = linkedPayments
@@ -7432,10 +8027,13 @@ export function deletePurchaseInvoice(invoiceId: string): boolean {
     const isLinkedPaymentMatch =
       (exp.payment_id && linkedPaymentIds.has(exp.payment_id)) ||
       (typeof exp.id === "string" && Array.from(linkedPaymentIds).some((pId) => exp.id === `exp-spay-${pId}`)) ||
-      (typeof exp.description === "string" && linkedVoucherRefs.some((ref) => exp.description.includes(ref)));
+      (typeof exp.description === "string" && linkedVoucherRefs.some((ref) => matchesExactReferenceToken(exp.description, ref)));
 
-    const isVoucherMatch =
-      Boolean(invoice.invoice_number && typeof exp.description === "string" && exp.description.includes(invoice.invoice_number));
+    const isVoucherMatch = Boolean(
+      invoice.invoice_number &&
+        typeof exp.description === "string" &&
+        matchesExactReferenceToken(exp.description, invoice.invoice_number),
+    );
 
     if (isDirectMatch || isLinkedPaymentMatch || isVoucherMatch) {
       if (exp.id) {
@@ -7448,21 +8046,16 @@ export function deletePurchaseInvoice(invoiceId: string): boolean {
   });
   saveExpenses(updatedExpenses);
 
-  // Remote cascade delete on Supabase expenses table (only pass valid UUIDs to avoid 22P02 errors)
-  try {
-    const validExpUuids = expIdsToDelete.filter(isValidUuid);
-    if (validExpUuids.length > 0) {
-      supabase
-        .from("expenses")
-        .delete()
-        .in("id", validExpUuids)
-        .then(undefined, () => {});
-    }
-  } catch (err) {
-    console.warn("Notice: Remote cascade delete of linked expenses:", err);
+  const validExpUuids = expIdsToDelete.filter(isValidUuid);
+  if (validExpUuids.length > 0) {
+    await supabase
+      .from("expenses")
+      .delete()
+      .in("id", validExpUuids)
+      .then(undefined, () => {});
   }
 
-  // 5. Recalculate balances
+  // 6. Recalculate supplier balances & persist to Supabase
   recalculateSupplierBalances();
 
   logProcurementAudit({
@@ -7477,7 +8070,7 @@ export function deletePurchaseInvoice(invoiceId: string): boolean {
   });
 
   dispatchGlobalStateUpdate({ type: "purchase_invoice_deleted", invoiceId });
-  return true;
+  return { success: true };
 }
 
 export const deletePurchase = deletePurchaseInvoice;
@@ -7579,75 +8172,139 @@ export function updateSupplierPayment(
 }
 
 /**
- * Deletes a Supplier Payment or Debit Note from localStorage and Supabase, and recalculates running balances.
+ * Awaited, tombstone-persisting Supplier Payment / Debit Note deletion (DEL-03, CALC-10).
+ * Deletes from Supabase first (supplier_payments, linked expenses / debit-note stock_transactions),
+ * persists tombstones, decrements linked invoice paid_amount so calculateInvoicesWithPayments
+ * never resurrects the deleted payment, and recalculates supplier balances.
  */
-export function deleteSupplierPayment(paymentId: string): boolean {
+export async function deleteSupplierPayment(paymentId: string): Promise<{ success: boolean; error?: string }> {
   const payments = getSupplierPayments();
   const payment = payments.find((p) => p.id === paymentId);
-  if (!payment) return false;
+  if (!payment) return { success: false, error: "Payment voucher not found." };
 
   const isDebitNote =
     payment.payment_type === "Debit Note" ||
     payment.payment_mode === "Debit Note" ||
     (payment.reference_no && payment.reference_no.startsWith("DN-"));
 
+  const voucherRef = String(payment.payment_number || payment.reference_no || "").trim();
+  const voucherUpper = voucherRef.toUpperCase();
+
+  const isMissingTable = (err: any) =>
+    Boolean(
+      err &&
+        (err.code === "PGRST205" ||
+          err.code === "42P01" ||
+          String(err.message || "").toLowerCase().includes("schema cache") ||
+          String(err.message || "").toLowerCase().includes("does not exist")),
+    );
+
+  // 1. Delete from Supabase first
+  if (isValidUuid(paymentId)) {
+    const { error: spErr } = await supabase
+      .from("supplier_payments")
+      .delete()
+      .eq("id", paymentId)
+      .select("id");
+    if (spErr && !isMissingTable(spErr)) {
+      return { success: false, error: `Database delete failed: ${spErr.message}` };
+    }
+  } else if (payment.payment_number) {
+    const { error: spErr } = await supabase
+      .from("supplier_payments")
+      .delete()
+      .eq("payment_number", payment.payment_number)
+      .select("id");
+    if (spErr && !isMissingTable(spErr)) {
+      return { success: false, error: `Database delete failed: ${spErr.message}` };
+    }
+  }
+
+  if (isDebitNote && voucherRef) {
+    await supabase
+      .from("stock_transactions")
+      .delete()
+      .eq("reference", voucherRef)
+      .then(undefined, () => {});
+  }
+
+  // 2. Persist full tombstones so reconstructProcurementFromCloudData() never resurrects the deleted voucher
+  saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, paymentId);
+  if (voucherUpper) {
+    saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, voucherUpper);
+    saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, `sp-ref:${voucherUpper}`);
+    if (isDebitNote) {
+      saveDeletedId(STORAGE_KEYS.DELETED_STOCK_TRANSACTIONS, `ref:${voucherUpper}`);
+    }
+  }
+  const legacyExpId = `exp-spay-${paymentId}`;
+  saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, legacyExpId);
+
+  // Mark linked invoice(s) & decrement stale inv.paid_amount so CALC-10 fallback never resurrects this payment
+  const linkedInvRef = String(payment.invoice_id || payment.chalan_id || "").trim();
+  const rawInvoices = getLocalData<PurchaseInvoice[]>(STORAGE_KEYS.PURCHASE_INVOICES, []);
+  let invoicesTouched = false;
+  const adjustedInvoices = rawInvoices.map((inv) => {
+    const matchesLinked =
+      (linkedInvRef && (inv.id === linkedInvRef || inv.invoice_number === linkedInvRef)) ||
+      (payment.reference_no &&
+        payment.reference_no.trim() !== "" &&
+        (payment.reference_no.trim() === inv.invoice_number.trim() || payment.reference_no.trim() === inv.id));
+    if (matchesLinked) {
+      saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, `inv:${inv.id}`);
+      if (inv.invoice_number) {
+        saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, `inv:${inv.invoice_number.trim().toUpperCase()}`);
+      }
+      const nextPaid = Math.max(0, r2(Number(inv.paid_amount || 0) - Number(payment.amount || 0)));
+      const nextDue = Math.max(0, r2(Number(inv.total_amount || 0) - nextPaid));
+      invoicesTouched = true;
+      return {
+        ...inv,
+        paid_amount: nextPaid,
+        due_amount: nextDue,
+        status: (nextDue <= 0 && Number(inv.total_amount || 0) > 0 ? "Paid" : nextPaid > 0 ? "Partially Paid" : "Received") as InvoiceStatus,
+      };
+    }
+    return inv;
+  });
+  if (invoicesTouched) {
+    setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, adjustedInvoices, null, true);
+  } else {
+    // General FIFO payment deleted: mark all invoices for this supplier so stale paid_amount never resurrects
+    rawInvoices.forEach((inv) => {
+      if (inv.supplier_id === payment.supplier_id) {
+        saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, `inv:${inv.id}`);
+        if (inv.invoice_number) {
+          saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, `inv:${inv.invoice_number.trim().toUpperCase()}`);
+        }
+      }
+    });
+  }
+
+  // 3. Remove locally from supplier_payments, stock_transactions (debit notes), and expenses
   const filtered = payments.filter((p) => p.id !== paymentId);
   setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, filtered);
 
-  if (isDebitNote && (payment.reference_no || payment.payment_number)) {
-    const dnRef = (payment.reference_no || payment.payment_number || "").trim();
-    if (dnRef) {
-      const currentTxs = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
-      const remainingTxs = currentTxs.filter(
-        (tx) => String(tx?.reference || "").trim().toUpperCase() !== dnRef.toUpperCase()
-      );
-      if (remainingTxs.length !== currentTxs.length) {
-        setLocalData(STORAGE_KEYS.TRANSACTIONS, remainingTxs, null, true);
+  if (isDebitNote && voucherUpper) {
+    const currentTxs = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
+    const remainingTxs = currentTxs.filter((tx) => {
+      const isMatch = String(tx?.reference || "").trim().toUpperCase() === voucherUpper;
+      if (isMatch && tx?.id) {
+        saveDeletedId(STORAGE_KEYS.DELETED_STOCK_TRANSACTIONS, String(tx.id));
       }
-      supabase
-        .from("stock_transactions")
-        .delete()
-        .eq("reference", dnRef)
-        .then(undefined, () => {});
+      return !isMatch;
+    });
+    if (remainingTxs.length !== currentTxs.length) {
+      setLocalData(STORAGE_KEYS.TRANSACTIONS, remainingTxs, null, true);
     }
   }
 
-  // Direct Supabase delete on supplier_payments table
-  try {
-    if (isValidUuid(paymentId)) {
-      supabase
-        .from("supplier_payments")
-        .delete()
-        .eq("id", paymentId)
-        .then(
-          ({ error }) => {
-            if (error) console.warn("Supabase supplier_payments delete notice:", error.message);
-          },
-          (err) => console.warn("Supabase supplier_payments delete notice:", err)
-        );
-    } else if (payment.payment_number) {
-      supabase
-        .from("supplier_payments")
-        .delete()
-        .eq("payment_number", payment.payment_number)
-        .then(undefined, () => {});
-    }
-  } catch (err) {
-    console.warn("Supabase supplier_payments delete error:", err);
-  }
-
-  // Recalculate allocations and balances
-  recalculateSupplierBalances();
-
-  // Also delete corresponding expense from Cash Book if present
-  const legacyExpId = `exp-spay-${paymentId}`;
   const exps = getExpenses();
-  const voucherRef = payment.payment_number || payment.reference_no;
   const removedExpUuids: string[] = [];
   const filteredExps = exps.filter((e) => {
     const isMatch =
       e.id === legacyExpId ||
-      Boolean(voucherRef && e.category === "Supplier Payment" && e.description?.includes(voucherRef));
+      Boolean(voucherRef && e.category === "Supplier Payment" && matchesExactReferenceToken(e.description, voucherRef));
     if (isMatch) {
       saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, String(e.id));
       if (isValidUuid(e.id)) {
@@ -7660,7 +8317,7 @@ export function deleteSupplierPayment(paymentId: string): boolean {
   if (filteredExps.length !== exps.length) {
     setLocalData(STORAGE_KEYS.EXPENSES, filteredExps);
     if (removedExpUuids.length > 0) {
-      supabase
+      await supabase
         .from("expenses")
         .delete()
         .in("id", removedExpUuids)
@@ -7668,19 +8325,22 @@ export function deleteSupplierPayment(paymentId: string): boolean {
     }
   }
 
+  // 4. Recalculate allocations and supplier balances (syncs back to Supabase)
+  recalculateSupplierBalances();
+
   logProcurementAudit({
     action: isDebitNote ? "DELETE_DEBIT_NOTE" : "DELETE_PAYMENT",
     entity_type: isDebitNote ? "Debit Note" : "Payment",
     entity_id: payment.id,
-    reference: payment.payment_number || payment.reference_no || "",
+    reference: voucherRef,
     supplier_name: payment.supplier_name,
     user: "Admin",
-    details: `Deleted ${isDebitNote ? "Debit Note" : "Payment Voucher"} ${payment.payment_number || payment.reference_no} (৳${payment.amount}).`,
+    details: `Deleted ${isDebitNote ? "Debit Note" : "Payment Voucher"} ${voucherRef} (৳${payment.amount}).`,
     amount: payment.amount,
   });
 
   dispatchGlobalStateUpdate({ type: "supplier_payment_deleted", paymentId });
-  return true;
+  return { success: true };
 }
 
 /**
