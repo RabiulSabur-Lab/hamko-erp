@@ -53,6 +53,7 @@ export function normalizeSystemRole(raw?: string | null): { role: SystemRole; ro
 
 export interface ManagedUser {
   id: string;
+  auth_user_id?: string | null;
   email: string;
   full_name: string;
   phone?: string | null;
@@ -632,6 +633,7 @@ async function syncUserRecordToSupabase(user: ManagedUser, isInsert = false): Pr
   const cleanPayload = sanitizeUserPayload(
     {
       id: user.id,
+      ...(user.auth_user_id ? { auth_user_id: user.auth_user_id } : {}),
       email: user.email,
       full_name: user.full_name,
       phone: user.phone || null,
@@ -1228,6 +1230,7 @@ export async function createManagedUser(formData: {
   const secondaryAuthClient = createSecondaryAuthClient();
 
   let newUserId: string = generateUUID();
+  let linkedAuthUserId: string | null = null;
   try {
     const { data: authData, error: authError } = await withQueryTimeout(
       secondaryAuthClient.auth.signUp({
@@ -1260,6 +1263,7 @@ export async function createManagedUser(formData: {
       console.warn("Supabase auth.signUp notice:", authError.message);
     } else if (authData?.user?.id && !isPlaceholderUUID(authData.user.id)) {
       newUserId = authData.user.id;
+      linkedAuthUserId = authData.user.id;
     }
   } catch (err: any) {
     if (err?.message?.includes("already registered in the system")) {
@@ -1273,6 +1277,7 @@ export async function createManagedUser(formData: {
 
   const newUser: ManagedUser = {
     id: newUserId,
+    auth_user_id: linkedAuthUserId,
     email,
     full_name: name,
     phone: phone || null,

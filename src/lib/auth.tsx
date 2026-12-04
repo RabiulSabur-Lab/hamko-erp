@@ -16,6 +16,7 @@ import {
   saveStoredUsers,
   removeAuthCredential,
   purgeLegacyLocalCredentials,
+  normalizeSystemRole,
   DEMO_USER_IDS,
 } from "@/services/userService";
 import { STORAGE_KEYS, getDeletedIds } from "@/utils/localStore";
@@ -59,7 +60,10 @@ export function doesProfileMatchAuthUser(
 ): profile is UserProfile {
   if (!profile || !authUser || !profile.id || !authUser.id) return false;
   if (profile.is_active === false) return false;
-  if (String(profile.id).trim() !== String(authUser.id).trim()) return false;
+  const authUid = String(authUser.id).trim();
+  const profileId = String(profile.id).trim();
+  const profileAuthUid = String(profile.auth_user_id || "").trim();
+  if (profileId !== authUid && (!profileAuthUid || profileAuthUid !== authUid)) return false;
   const authEmail = normalizeEmail(authUser.email);
   const profileEmail = normalizeEmail(profile.email);
   if (isDisabledDemoEmail(authEmail) || isDisabledDemoEmail(profileEmail)) return false;
@@ -78,6 +82,7 @@ export function normalizeDbUserProfile(rawRow: Record<string, any> | null | unde
   const authUid = String(authUser.id || "").trim();
   const authEmail = normalizeEmail(authUser.email);
   const rowId = String(rawRow.id || "").trim();
+  const rowAuthUid = String(rawRow.auth_user_id ?? rawRow.authUserId ?? "").trim();
   const rowEmail = normalizeEmail(rawRow.email);
 
   // Strict cross-validation: reject any record whose email contradicts the authenticated session email
@@ -85,8 +90,10 @@ export function normalizeDbUserProfile(rawRow: Record<string, any> | null | unde
     console.warn("[Auth] Rejected mismatched user profile row:", { authUid, authEmail, rowId, rowEmail });
     return null;
   }
-  // If no email match and ID does not match authenticated UID, reject
-  if (rowId !== authUid && (!authEmail || rowEmail !== authEmail)) {
+  // Accept match via `id === authUid`, `auth_user_id === authUid`, OR exact verified email equality
+  const idMatches = rowId === authUid || (Boolean(rowAuthUid) && rowAuthUid === authUid);
+  const emailMatches = Boolean(authEmail && rowEmail && rowEmail === authEmail);
+  if (!idMatches && !emailMatches) {
     return null;
   }
 
@@ -101,6 +108,7 @@ export function normalizeDbUserProfile(rawRow: Record<string, any> | null | unde
 
   return {
     id: authUid,
+    auth_user_id: authUid,
     email: resolvedEmail,
     full_name: resolvedName,
     phone: rawRow.phone ?? authUser.phone ?? null,
@@ -438,6 +446,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const activeProfileUidRef = useRef<string | null>(null);
   const profileLoadedFromDbUidRef = useRef<string | null>(null);
   const profileFetchSeqRef = useRef<number>(0);
+  const profileFetchInFlightRef = useRef<{ uid: string; promise: Promise<boolean> } | null>(null);
+  const lastRevokeReasonRef = useRef<string | null>(null);
   const verifyInFlightRef = useRef<Promise<Session | null> | null>(null);
   const lastAuthToastAtRef = useRef<number>(0);
 
@@ -500,7 +510,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const revokeUnauthorizedSession = useCallback(
     async (reason: string, uid?: string | null, email?: string | null, showToast = true) => {
+      lastRevokeReasonRef.current = reason;
       profileFetchSeqRef.current += 1;
+      profileFetchInFlightRef.current = null;
       clearServerUserVerificationCache();
       profileLoadedFromDbUidRef.current = null;
       activeProfileUidRef.current = null;
@@ -546,17 +558,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (!uid) return false;
     const candidateUser = authUser || sessionRef.current?.user || null;
 
-    // Only short-circuit when an AUTHORITATIVE active public.users DB record is already loaded for this exact UID + email
+    // Deduplicate concurrent profile loads for the SAME UID (prevents signIn vs onAuthStateChange
+    // from aborting each other via requestSeq and falsely returning `false` on login!)
+    if (profileFetchInFlightRef.current && profileFetchInFlightRef.current.uid === uid) {
+      return profileFetchInFlightRef.current.promise;
+    }
+
+    // Short-circuit when an AUTHORITATIVE active public.users DB record is already loaded for this exact UID + email
     if (
       !force &&
-      (activeProfileUidRef.current === uid ||
-        (profileLoadedFromDbUidRef.current === uid && doesProfileMatchAuthUser(profileRef.current, candidateUser)))
+      profileLoadedFromDbUidRef.current === uid &&
+      doesProfileMatchAuthUser(profileRef.current, candidateUser)
     ) {
       return Boolean(profileRef.current && profileRef.current.is_active !== false);
     }
 
     const requestSeq = ++profileFetchSeqRef.current;
     activeProfileUidRef.current = uid;
+    lastRevokeReasonRef.current = null;
 
     // Immediately clear any stale profile belonging to a different UID or email before loading
     if (profileRef.current && !doesProfileMatchAuthUser(profileRef.current, candidateUser)) {
@@ -564,248 +583,409 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       profileLoadedFromDbUidRef.current = null;
     }
 
-    try {
-      const isOffline = typeof navigator !== "undefined" && navigator.onLine === false;
-
-      // 1. Obtain live server-verified auth user via supabase.auth.getUser() when online
-      let verifiedAuthUser: User | null = candidateUser;
-      if (!isOffline && (force || !verifiedAuthUser?.email || lastServerVerifiedUser?.id !== uid)) {
-        try {
-          const { data: liveUserData, error: liveUserErr } = await withQueryTimeout(
-            supabase.auth.getUser(),
-            7000,
-            "Strict auth user lookup",
-          );
-          if (liveUserErr) {
-            const classified = classifySupabaseError(liveUserErr);
-            if (classified.kind === "auth") {
-              if (profileFetchSeqRef.current === requestSeq) {
-                await revokeUnauthorizedSession("Session expired or unauthorized. Please sign in again.", uid, candidateUser?.email, false);
-              }
-              return false;
-            }
-          } else if (liveUserData?.user?.id) {
-            verifiedAuthUser = liveUserData.user;
-            lastServerVerifiedUser = liveUserData.user;
-            lastServerVerifiedAtMs = Date.now();
-            if (verifiedAuthUser.id !== uid) {
-              uid = verifiedAuthUser.id;
-            }
-          }
-        } catch (userErr) {
-          console.warn("[Auth] Strict getUser notice:", userErr);
-        }
-      }
-
-      if (profileFetchSeqRef.current !== requestSeq) return false;
-      if (!verifiedAuthUser) {
-        updateProfileStable(null);
-        return false;
-      }
-
-      const verifiedEmail = normalizeEmail(verifiedAuthUser.email);
-
-      // Block disabled legacy demo accounts unconditionally
-      if (isDisabledDemoEmail(verifiedEmail)) {
-        await revokeUnauthorizedSession(
-          "Legacy demo accounts have been disabled. Please sign in with your authorized ERP account.",
-          verifiedAuthUser.id,
-          verifiedEmail,
-        );
-        return false;
-      }
-
-      let dbRow: Record<string, any> | null = null;
-      let dbLookupSucceeded = false;
-
-      // 2. Authoritative database lookup in public.users — strict UID query first
-      if (!isOffline) {
-        let byIdOk = false;
-        let byEmailOk = !verifiedEmail;
-
-        const { data: byIdData, error: byIdError } = await withQueryTimeout(
-          supabase.from("users").select("*").eq("id", uid).maybeSingle(),
-          8000,
-          "User profile fetch by UID",
-        ).catch((err) => {
-          console.warn("Profile fetch by UID timed out or network error:", err?.message || err);
-          return { data: null, error: err };
-        });
-
-        if (profileFetchSeqRef.current !== requestSeq) return false;
-
-        if (!byIdError) {
-          byIdOk = true;
-        } else {
-          console.warn("Profile fetch by UID note:", byIdError.message || byIdError);
-        }
-
-        if (byIdData) {
-          const rowEmail = normalizeEmail((byIdData as any).email);
-          if (!verifiedEmail || !rowEmail || rowEmail === verifiedEmail) {
-            dbRow = byIdData as Record<string, any>;
-          } else {
-            console.warn("[Auth] Ignored public.users row with mismatched email for UID:", uid);
-          }
-        }
-
-        // 3. Secondary strict exact-email lookup if public.users row exists under a legacy/migrated UUID
-        if (!dbRow && verifiedEmail) {
-          const { data: byEmailData, error: byEmailError } = await withQueryTimeout(
-            supabase.from("users").select("*").ilike("email", verifiedEmail).maybeSingle(),
-            8000,
-            "User profile fetch by verified email",
-          ).catch((err) => {
-            console.warn("Profile fetch by email timed out or network error:", err?.message || err);
-            return { data: null, error: err };
-          });
-
-          if (profileFetchSeqRef.current !== requestSeq) return false;
-
-          if (!byEmailError) {
-            byEmailOk = true;
-          } else {
-            console.warn("Profile fetch by email note:", byEmailError.message || byEmailError);
-          }
-
-          if (byEmailData && normalizeEmail((byEmailData as any).email) === verifiedEmail) {
-            dbRow = byEmailData as Record<string, any>;
-          }
-        }
-
-        dbLookupSucceeded = byIdOk && byEmailOk;
-      }
-
-      if (profileFetchSeqRef.current !== requestSeq) return false;
-
-      if (dbRow) {
-        const verifiedProfile = normalizeDbUserProfile(dbRow, verifiedAuthUser);
-        if (verifiedProfile) {
-          // Enforce active status from database — immediately revoke deactivated accounts
-          if (verifiedProfile.is_active === false) {
-            await revokeUnauthorizedSession(
-              "Your account has been deactivated. Please contact Super Admin.",
-              verifiedProfile.id,
-              verifiedProfile.email,
-            );
-            return false;
-          }
-
-          profileLoadedFromDbUidRef.current = verifiedProfile.id;
-          updateProfileStable(verifiedProfile);
-
-          // Reconcile local users cache cleanly: replace any stale entry matching UID or email
-          try {
-            const currentStored = getStoredUsers();
-            const normalizedSystemRole =
-              verifiedProfile.role_name.toLowerCase().includes("admin") ? "super_admin" : "sales_officer";
-            const authoritativeRecord = {
-              id: verifiedProfile.id,
-              email: verifiedProfile.email,
-              full_name: verifiedProfile.full_name,
-              phone: verifiedProfile.phone || null,
-              role: normalizedSystemRole,
-              role_name: verifiedProfile.role_name,
-              territory_id: verifiedProfile.territory_id || null,
-              is_active: verifiedProfile.is_active,
-              created_at: verifiedProfile.created_at,
-              updated_at: verifiedProfile.updated_at || new Date().toISOString(),
-              _unsynced: false,
-              is_offline: false,
-            };
-
-            const filteredOthers = currentStored.filter(
-              (u) =>
-                String(u.id).trim() !== verifiedProfile.id &&
-                (!verifiedProfile.email || normalizeEmail(u.email) !== verifiedProfile.email),
-            );
-            saveStoredUsers([authoritativeRecord, ...filteredOthers], true);
-          } catch (e) {
-            console.warn("Notice syncing authoritative profile into stored users:", e);
-          }
-          return true;
-        }
-      }
-
-      // 4. Hard-Deleted User Block (DEL-04):
-      //    If online lookup against `public.users` succeeded cleanly and returned NO row,
-      //    this account was hard-deleted or never authorized in the ERP.
-      //    NEVER fall back to local cache or synthetic Auth metadata — revoke session immediately!
-      if (dbLookupSucceeded && !dbRow) {
-        await revokeUnauthorizedSession(
-          "Your account has been removed or is not authorized in this ERP. Please contact Super Admin.",
-          verifiedAuthUser.id,
-          verifiedEmail,
-        );
-        return false;
-      }
-
-      // 5. Strict Offline / Transient Network Fallback:
-      //    Block any tombstoned (deleted) or deactivated user from bypassing checks offline.
-      //    Never synthesize a fallback `is_active: true` profile from Auth metadata alone.
-      profileLoadedFromDbUidRef.current = null;
-
+    const runProfileFetch = async (): Promise<boolean> => {
       try {
-        const deletedUsers = getDeletedIds(STORAGE_KEYS.DELETED_USERS);
-        if (
-          deletedUsers.has(verifiedAuthUser.id) ||
-          (verifiedEmail && deletedUsers.has(verifiedEmail))
-        ) {
+        const isOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+
+        // 1. Obtain live server-verified auth user via supabase.auth.getUser() when online
+        let verifiedAuthUser: User | null = candidateUser;
+        if (!isOffline && (force || !verifiedAuthUser?.email || lastServerVerifiedUser?.id !== uid)) {
+          try {
+            const { data: liveUserData, error: liveUserErr } = await withQueryTimeout(
+              supabase.auth.getUser(),
+              7000,
+              "Strict auth user lookup",
+            );
+            if (liveUserErr) {
+              const classified = classifySupabaseError(liveUserErr);
+              if (classified.kind === "auth") {
+                if (profileFetchSeqRef.current === requestSeq) {
+                  await revokeUnauthorizedSession("Session expired or unauthorized. Please sign in again.", uid, candidateUser?.email, false);
+                }
+                return false;
+              }
+            } else if (liveUserData?.user?.id) {
+              verifiedAuthUser = liveUserData.user;
+              lastServerVerifiedUser = liveUserData.user;
+              lastServerVerifiedAtMs = Date.now();
+              if (verifiedAuthUser.id !== uid) {
+                uid = verifiedAuthUser.id;
+              }
+            }
+          } catch (userErr) {
+            console.warn("[Auth] Strict getUser notice:", userErr);
+          }
+        }
+
+        if (profileFetchSeqRef.current !== requestSeq) {
+          return Boolean(
+            profileRef.current &&
+              verifiedAuthUser &&
+              doesProfileMatchAuthUser(profileRef.current, verifiedAuthUser),
+          );
+        }
+        if (!verifiedAuthUser) {
+          updateProfileStable(null);
+          return false;
+        }
+
+        const verifiedEmail = normalizeEmail(verifiedAuthUser.email);
+
+        // Block disabled legacy demo accounts unconditionally
+        if (isDisabledDemoEmail(verifiedEmail)) {
           await revokeUnauthorizedSession(
-            "This account has been deleted. Access denied.",
+            "Legacy demo accounts have been disabled. Please sign in with your authorized ERP account.",
             verifiedAuthUser.id,
             verifiedEmail,
           );
           return false;
         }
 
-        const storedUsers = getStoredUsers();
-        const strictLocalMatch = storedUsers.find(
-          (u) =>
-            String(u.id).trim() === verifiedAuthUser!.id &&
-            (!verifiedEmail || normalizeEmail(u.email) === verifiedEmail),
-        );
+        let dbRow: Record<string, any> | null = null;
+        let dbLookupSucceeded = false;
 
-        if (strictLocalMatch) {
-          if (strictLocalMatch.is_active === false) {
+        // Helper to pick the best matching row from a candidate list (avoiding .maybeSingle() PGRST116 crashes on duplicate emails)
+        const pickMatchingUserRow = (rows: any[]): Record<string, any> | null => {
+          const valid = (Array.isArray(rows) ? rows : []).filter((r) => {
+            if (!r || typeof r !== "object") return false;
+            const rEmail = normalizeEmail(r.email);
+            if (verifiedEmail && rEmail && rEmail !== verifiedEmail) return false;
+            return (
+              String(r.id || "").trim() === uid ||
+              String(r.auth_user_id || "").trim() === uid ||
+              (Boolean(verifiedEmail) && rEmail === verifiedEmail)
+            );
+          });
+          if (valid.length === 0) return null;
+          valid.sort((a, b) => {
+            const aActive = a.is_active !== false ? 0 : 1;
+            const bActive = b.is_active !== false ? 0 : 1;
+            if (aActive !== bActive) return aActive - bActive;
+            const aRank = String(a.id || "").trim() === uid ? 0 : String(a.auth_user_id || "").trim() === uid ? 1 : 2;
+            const bRank = String(b.id || "").trim() === uid ? 0 : String(b.auth_user_id || "").trim() === uid ? 1 : 2;
+            return aRank - bRank;
+          });
+          return valid[0];
+        };
+
+        // 2. Authoritative database lookup in public.users:
+        //    First attempt SECURITY DEFINER RPC `resolve_my_erp_profile` (immune to legacy UUID RLS mismatches & auto-links auth_user_id),
+        //    then fall back gracefully to direct queries by `id`, `auth_user_id`, and verified `email`.
+        if (!isOffline) {
+          let rpcHandled = false;
+          try {
+            const { data: rpcProfile, error: rpcErr } = await withQueryTimeout(
+              supabase.rpc("resolve_my_erp_profile"),
+              7000,
+              "Authoritative ERP profile RPC",
+            );
+            if (!rpcErr) {
+              rpcHandled = true;
+              if (rpcProfile && typeof rpcProfile === "object") {
+                dbRow = rpcProfile as Record<string, any>;
+              }
+              dbLookupSucceeded = true;
+            } else {
+              const code = String(rpcErr.code || "");
+              const msg = String(rpcErr.message || "").toLowerCase();
+              const isMissingRpc =
+                code === "PGRST202" ||
+                code === "42883" ||
+                msg.includes("could not find the function") ||
+                msg.includes("does not exist");
+              if (!isMissingRpc) {
+                console.warn("[Auth] resolve_my_erp_profile RPC notice:", rpcErr.message || rpcErr);
+              }
+            }
+          } catch (rpcEx: any) {
+            console.warn("[Auth] resolve_my_erp_profile RPC fallback notice:", rpcEx?.message || rpcEx);
+          }
+
+          if (profileFetchSeqRef.current !== requestSeq) {
+            return Boolean(profileRef.current && doesProfileMatchAuthUser(profileRef.current, verifiedAuthUser));
+          }
+
+          if (!rpcHandled) {
+            let byIdOk = false;
+            let byAuthUidOk = true;
+            let byEmailOk = !verifiedEmail;
+
+            // 2a. Primary lookup by `id = uid`
+            const { data: byIdData, error: byIdError } = await withQueryTimeout(
+              supabase.from("users").select("*").eq("id", uid).maybeSingle(),
+              8000,
+              "User profile fetch by UID",
+            ).catch((err) => {
+              console.warn("Profile fetch by UID timed out or network error:", err?.message || err);
+              return { data: null, error: err };
+            });
+
+            if (profileFetchSeqRef.current !== requestSeq) {
+              return Boolean(profileRef.current && doesProfileMatchAuthUser(profileRef.current, verifiedAuthUser));
+            }
+
+            if (!byIdError) {
+              byIdOk = true;
+            } else {
+              console.warn("Profile fetch by UID note:", byIdError.message || byIdError);
+            }
+
+            if (byIdData) {
+              dbRow = pickMatchingUserRow([byIdData]);
+            }
+
+            // 2b. Secondary lookup by `auth_user_id = uid` (when column exists in post-migration DB)
+            if (!dbRow) {
+              const { data: byAuthUidRows, error: byAuthUidErr } = await withQueryTimeout(
+                supabase.from("users").select("*").eq("auth_user_id", uid).limit(2),
+                7000,
+                "User profile fetch by auth_user_id",
+              ).catch((err) => ({ data: null, error: err }));
+
+              if (profileFetchSeqRef.current !== requestSeq) {
+                return Boolean(profileRef.current && doesProfileMatchAuthUser(profileRef.current, verifiedAuthUser));
+              }
+
+              if (!byAuthUidErr && Array.isArray(byAuthUidRows)) {
+                dbRow = pickMatchingUserRow(byAuthUidRows);
+              } else if (byAuthUidErr) {
+                const msg = String(byAuthUidErr.message || "").toLowerCase();
+                const isMissingCol =
+                  byAuthUidErr.code === "42703" ||
+                  byAuthUidErr.code === "PGRST204" ||
+                  msg.includes("auth_user_id");
+                if (!isMissingCol) {
+                  byAuthUidOk = false;
+                  console.warn("Profile fetch by auth_user_id note:", byAuthUidErr.message || byAuthUidErr);
+                }
+              }
+            }
+
+            // 2c. Tertiary lookup by verified email (using .limit(5) so duplicate legacy rows never throw PGRST116)
+            if (!dbRow && verifiedEmail) {
+              const { data: byEmailRows, error: byEmailError } = await withQueryTimeout(
+                supabase.from("users").select("*").ilike("email", verifiedEmail).limit(5),
+                8000,
+                "User profile fetch by verified email",
+              ).catch((err) => {
+                console.warn("Profile fetch by email timed out or network error:", err?.message || err);
+                return { data: null, error: err };
+              });
+
+              if (profileFetchSeqRef.current !== requestSeq) {
+                return Boolean(profileRef.current && doesProfileMatchAuthUser(profileRef.current, verifiedAuthUser));
+              }
+
+              if (!byEmailError) {
+                byEmailOk = true;
+                if (Array.isArray(byEmailRows) && byEmailRows.length > 0) {
+                  dbRow = pickMatchingUserRow(byEmailRows);
+                }
+              } else {
+                console.warn("Profile fetch by email note:", byEmailError.message || byEmailError);
+              }
+            }
+
+            dbLookupSucceeded = byIdOk && byAuthUidOk && byEmailOk;
+
+            // Best-effort auto-link `auth_user_id` if matched by email on a legacy UUID row
+            if (dbRow && dbRow.is_active !== false && String(dbRow.id || "").trim() !== uid && String(dbRow.auth_user_id || "").trim() !== uid) {
+              void supabase
+                .from("users")
+                .update({ auth_user_id: uid, updated_at: new Date().toISOString() })
+                .eq("id", dbRow.id)
+                .then(undefined, () => {});
+            }
+          }
+        }
+
+        if (profileFetchSeqRef.current !== requestSeq) {
+          return Boolean(profileRef.current && doesProfileMatchAuthUser(profileRef.current, verifiedAuthUser));
+        }
+
+        if (dbRow) {
+          const verifiedProfile = normalizeDbUserProfile(dbRow, verifiedAuthUser);
+          if (verifiedProfile) {
+            // Enforce active status from database — immediately revoke deactivated accounts
+            if (verifiedProfile.is_active === false) {
+              await revokeUnauthorizedSession(
+                "Your account has been deactivated. Please contact Super Admin.",
+                verifiedProfile.id,
+                verifiedProfile.email,
+              );
+              return false;
+            }
+
+            profileLoadedFromDbUidRef.current = verifiedAuthUser.id;
+            updateProfileStable(verifiedProfile);
+
+            // Reconcile local users cache cleanly: preserve full role & replace any stale entry matching UID or email
+            try {
+              const currentStored = getStoredUsers();
+              const { role: canonicalRole, role_name: canonicalRoleName } = normalizeSystemRole(verifiedProfile.role_name);
+              const authoritativeRecord = {
+                id: verifiedProfile.id,
+                email: verifiedProfile.email,
+                full_name: verifiedProfile.full_name,
+                phone: verifiedProfile.phone || null,
+                role: canonicalRole,
+                role_name: canonicalRoleName,
+                territory_id: verifiedProfile.territory_id || null,
+                is_active: verifiedProfile.is_active,
+                created_at: verifiedProfile.created_at,
+                updated_at: verifiedProfile.updated_at || new Date().toISOString(),
+                _unsynced: false,
+                is_offline: false,
+              };
+
+              const filteredOthers = currentStored.filter(
+                (u) =>
+                  String(u.id).trim() !== verifiedProfile.id &&
+                  (!verifiedProfile.email || normalizeEmail(u.email) !== verifiedProfile.email),
+              );
+              saveStoredUsers([authoritativeRecord, ...filteredOthers], true);
+            } catch (e) {
+              console.warn("Notice syncing authoritative profile into stored users:", e);
+            }
+            return true;
+          }
+        }
+
+        // 3. Server-Verified Super Admin Safety Net:
+        //    If `auth.users.app_metadata.role` (server-controlled, non-user-mutable) explicitly grants Super Admin
+        //    to a non-demo, non-tombstoned user whose `public.users` row wasn't visible yet (e.g. legacy UUID mismatch
+        //    before applying migration `20261204191000`), recover gracefully instead of locking out the Super Admin.
+        const serverAppMetaRole = String((verifiedAuthUser as any)?.app_metadata?.role || "").trim();
+        const serverResolvedRole = serverAppMetaRole ? normalizeRoleName(serverAppMetaRole) : null;
+        const deletedUsersSet = getDeletedIds(STORAGE_KEYS.DELETED_USERS);
+        const isLocallyTombstoned =
+          deletedUsersSet.has(verifiedAuthUser.id) || (Boolean(verifiedEmail) && deletedUsersSet.has(verifiedEmail));
+
+        if (!dbRow && serverResolvedRole === "Super Admin" && !isLocallyTombstoned) {
+          const fallbackName =
+            String(
+              (verifiedAuthUser.user_metadata as any)?.full_name ||
+                (verifiedAuthUser.user_metadata as any)?.name ||
+                "",
+            ).trim() ||
+            (verifiedEmail ? verifiedEmail.split("@")[0] : "Super Admin");
+
+          const recoveredAdminProfile: UserProfile = {
+            id: verifiedAuthUser.id,
+            auth_user_id: verifiedAuthUser.id,
+            email: verifiedEmail,
+            full_name: fallbackName,
+            phone: verifiedAuthUser.phone ?? null,
+            role_name: "Super Admin",
+            territory_id: null,
+            is_active: true,
+            created_at: verifiedAuthUser.created_at || new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          };
+
+          profileLoadedFromDbUidRef.current = recoveredAdminProfile.id;
+          updateProfileStable(recoveredAdminProfile);
+
+          // Best-effort background sync into public.users if policies permit
+          if (!isOffline && verifiedEmail) {
+            void supabase
+              .from("users")
+              .upsert(
+                {
+                  id: verifiedAuthUser.id,
+                  email: verifiedEmail,
+                  full_name: fallbackName,
+                  role_name: "Super Admin",
+                  is_active: true,
+                  updated_at: new Date().toISOString(),
+                },
+                { onConflict: "id" },
+              )
+              .then(undefined, () => {});
+          }
+          return true;
+        }
+
+        // 4. Hard-Deleted / Unauthorized User Block (DEL-04):
+        //    If online lookup against `public.users` succeeded cleanly and returned NO row,
+        //    this account was hard-deleted or never authorized in the ERP.
+        if (dbLookupSucceeded && !dbRow) {
+          await revokeUnauthorizedSession(
+            "Your account has been removed or is not authorized in this ERP. Please contact Super Admin.",
+            verifiedAuthUser.id,
+            verifiedEmail,
+          );
+          return false;
+        }
+
+        // 5. Strict Offline / Transient Network Fallback:
+        //    Block any tombstoned (deleted) or deactivated user from bypassing checks offline.
+        profileLoadedFromDbUidRef.current = null;
+
+        try {
+          if (isLocallyTombstoned) {
             await revokeUnauthorizedSession(
-              "Your account has been deactivated. Please contact Super Admin.",
+              "This account has been deleted. Access denied.",
               verifiedAuthUser.id,
               verifiedEmail,
             );
             return false;
           }
-          const cachedProfile = normalizeDbUserProfile(strictLocalMatch, verifiedAuthUser);
-          if (cachedProfile && cachedProfile.is_active !== false) {
-            updateProfileStable(cachedProfile);
-            return true;
-          }
-        }
-      } catch (localErr) {
-        console.warn("Notice checking strict local user match:", localErr);
-      }
 
-      // No verified active profile exists in DB or local cache — deny access instead of synthesizing a bypass profile
-      await revokeUnauthorizedSession(
-        isOffline
-          ? "Unable to verify your account status while offline. Please reconnect to sign in."
-          : "Unable to verify an active ERP profile for this account. Please contact Super Admin.",
-        verifiedAuthUser.id,
-        verifiedEmail,
-      );
-      return false;
-    } catch (err) {
-      console.error("loadProfile exception:", err);
-      if (profileFetchSeqRef.current === requestSeq) {
-        profileLoadedFromDbUidRef.current = null;
-        updateProfileStable(null);
+          const storedUsers = getStoredUsers();
+          const strictLocalMatch = storedUsers.find(
+            (u) =>
+              (String(u.id).trim() === verifiedAuthUser!.id ||
+                (Boolean(verifiedEmail) && normalizeEmail(u.email) === verifiedEmail)) &&
+              (!verifiedEmail || normalizeEmail(u.email) === verifiedEmail),
+          );
+
+          if (strictLocalMatch) {
+            if (strictLocalMatch.is_active === false) {
+              await revokeUnauthorizedSession(
+                "Your account has been deactivated. Please contact Super Admin.",
+                verifiedAuthUser.id,
+                verifiedEmail,
+              );
+              return false;
+            }
+            const cachedProfile = normalizeDbUserProfile(strictLocalMatch, verifiedAuthUser);
+            if (cachedProfile && cachedProfile.is_active !== false) {
+              updateProfileStable(cachedProfile);
+              return true;
+            }
+          }
+        } catch (localErr) {
+          console.warn("Notice checking strict local user match:", localErr);
+        }
+
+        // No verified active profile exists in DB or local cache — deny access instead of synthesizing a bypass profile
+        await revokeUnauthorizedSession(
+          isOffline
+            ? "Unable to verify your account status while offline. Please reconnect to sign in."
+            : "Unable to verify an active ERP profile for this account. Please contact Super Admin.",
+          verifiedAuthUser.id,
+          verifiedEmail,
+        );
+        return false;
+      } catch (err) {
+        console.error("loadProfile exception:", err);
+        if (profileFetchSeqRef.current === requestSeq) {
+          profileLoadedFromDbUidRef.current = null;
+          updateProfileStable(null);
+        }
+        return false;
+      } finally {
+        if (profileFetchSeqRef.current === requestSeq) {
+          profileFetchInFlightRef.current = null;
+          activeProfileUidRef.current = null;
+        }
       }
-      return false;
-    } finally {
-      if (profileFetchSeqRef.current === requestSeq && activeProfileUidRef.current === uid) {
-        activeProfileUidRef.current = null;
-      }
-    }
+    };
+
+    const promise = runProfileFetch();
+    profileFetchInFlightRef.current = { uid, promise };
+    return promise;
   }, [revokeUnauthorizedSession, updateProfileStable]);
 
   /**
@@ -905,9 +1085,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const verified = await verifySession(false);
         if (!mounted) return;
         if (verified?.user) {
-          // Force authoritative DB lookup on initial mount
-          loadProfile(verified.user.id, verified.user, true).catch((err) => {
-            console.warn("Background profile load notice:", err);
+          // Await authoritative DB profile resolution before unlocking routes so Admins are never bounced on refresh
+          await loadProfile(verified.user.id, verified.user, true).catch((err) => {
+            console.warn("Initial profile load notice:", err);
           });
         } else {
           updateProfileStable(null);
@@ -933,6 +1113,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         clearServerUserVerificationCache();
         profileLoadedFromDbUidRef.current = null;
         activeProfileUidRef.current = null;
+        profileFetchInFlightRef.current = null;
         updateProfileStable(null);
         setLoading(false);
         return;
@@ -1009,6 +1190,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     clearServerUserVerificationCache();
     profileLoadedFromDbUidRef.current = null;
     activeProfileUidRef.current = null;
+    profileFetchInFlightRef.current = null;
+    lastRevokeReasonRef.current = null;
     updateProfileStable(null);
     purgeLegacyLocalCredentials();
 
@@ -1042,9 +1225,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           console.warn("Post-login profile load notice:", err);
           return false;
         });
-        if (!profileOk) {
+        if (!profileOk && !doesProfileMatchAuthUser(profileRef.current, data.session.user)) {
           return {
-            error: "Your account is inactive, deleted, or not authorized in this ERP. Please contact Super Admin.",
+            error:
+              lastRevokeReasonRef.current ||
+              "Your account is inactive, deleted, or not authorized in this ERP. Please contact Super Admin.",
           };
         }
         return { error: null };
@@ -1084,6 +1269,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signOut = useCallback(async () => {
     // Increment fetch sequence to discard any in-flight profile loads
     profileFetchSeqRef.current += 1;
+    profileFetchInFlightRef.current = null;
+    lastRevokeReasonRef.current = null;
     clearServerUserVerificationCache();
     profileLoadedFromDbUidRef.current = null;
     activeProfileUidRef.current = null;

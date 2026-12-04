@@ -189,6 +189,7 @@ export const ALLOWED_TABLE_COLUMNS = {
 
   users: new Set([
     "id",
+    "auth_user_id",
     "email",
     "full_name",
     "phone",
