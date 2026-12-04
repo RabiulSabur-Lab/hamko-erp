@@ -131,18 +131,33 @@ export function EditProcurementModal({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     const hasEditableItems = item.type === "invoice" && invoiceItems.length > 0;
+    if (hasEditableItems) {
+      for (const it of invoiceItems) {
+        const qty = Number(it.quantity);
+        const rate = Number(it.purchase_rate);
+        if (!Number.isFinite(qty) || qty <= 0) {
+          toast.error("Every invoice line item must have quantity greater than 0");
+          return;
+        }
+        if (!Number.isFinite(rate) || rate < 0) {
+          toast.error("Purchase rate cannot be negative");
+          return;
+        }
+      }
+    }
     const computedItemsTotal = hasEditableItems
       ? r2(invoiceItems.reduce((sum, it) => sum + r2((Number(it.quantity) || 0) * (Number(it.purchase_rate) || 0)), 0))
       : r2(Number(amount));
     const numAmount = hasEditableItems ? computedItemsTotal : r2(Number(amount));
 
-    if (isNaN(numAmount) || numAmount <= 0) {
+    if (!Number.isFinite(numAmount) || numAmount <= 0) {
       toast.error("Please enter a valid positive amount");
       return;
     }
 
-    if (!date) {
+    if (!date || isNaN(Date.parse(date))) {
       toast.error("Please enter a valid date");
       return;
     }

@@ -270,9 +270,34 @@ export function PurchaseInvoice() {
       return;
     }
 
+    if (!invoiceDate || isNaN(Date.parse(invoiceDate))) {
+      toast.error("Please select a valid receiving date");
+      return;
+    }
+
     const validItems = items.filter((it) => it.product_id);
     if (validItems.length === 0) {
       toast.error("Please add at least one product with quantity and rate");
+      return;
+    }
+
+    // Strict input validation (CRUD-05): reject <= 0 or NaN quantities & negative rates
+    for (const it of validItems) {
+      const qty = Number(it.quantity);
+      const rate = Number(it.purchase_rate);
+      if (!Number.isFinite(qty) || qty <= 0) {
+        toast.error("Every product row must have a quantity greater than 0");
+        return;
+      }
+      if (!Number.isFinite(rate) || rate < 0) {
+        toast.error("Purchase rate cannot be negative");
+        return;
+      }
+    }
+
+    const rawPaid = Number(paidAmount || 0);
+    if (!Number.isFinite(rawPaid) || rawPaid < 0) {
+      toast.error("Immediate paid amount cannot be negative");
       return;
     }
 
@@ -281,7 +306,7 @@ export function PurchaseInvoice() {
       const invoiceId = generateUuid();
       const lineItems: PurchaseInvoiceItem[] = validItems.map((it) => {
         const prod = products.find((p) => p.id === it.product_id);
-        const qty = Math.max(1, Math.round(Number(it.quantity) || 1));
+        const qty = Math.round(Number(it.quantity));
         const rate = Math.max(0, r2(Number(it.purchase_rate) || 0));
         return {
           id: generateUuid(),

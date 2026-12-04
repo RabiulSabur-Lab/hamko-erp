@@ -113,7 +113,7 @@ export function App() {
       void performUpdateCheck(false);
     }, 1500);
 
-    // 2. Mobile app resume listener via Capacitor App plugin
+    // 2. Mobile app resume listener via Capacitor App plugin (CRUD-12: guard async unmount race)
     let listenerHandle: any = null;
     if (Capacitor.isNativePlatform()) {
       CapacitorApp.addListener("appStateChange", (state) => {
@@ -124,6 +124,10 @@ export function App() {
           void reconnectRealtimeSync("capacitor_native_foreground_resume");
         }
       }).then((handle) => {
+        if (!isMounted) {
+          handle?.remove?.();
+          return;
+        }
         listenerHandle = handle;
       }).catch(() => null);
     }

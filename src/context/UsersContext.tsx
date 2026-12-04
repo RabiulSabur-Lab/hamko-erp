@@ -107,9 +107,9 @@ export function UsersProvider({ children }: { children: ReactNode }) {
             (u.is_active ?? true) &&
             (rawRole === "salesofficer" ||
               rawRole === "salesrep" ||
+              rawRole === "salesmanager" ||
               rawRole.includes("officer") ||
-              rawRole.includes("rep") ||
-              (!rawRole.includes("admin") && rawRole !== "accountant"))
+              rawRole.includes("rep"))
           );
         });
         setSalesOfficers(derivedOfficers.length > 0 ? derivedOfficers : getLocalSalesOfficers());

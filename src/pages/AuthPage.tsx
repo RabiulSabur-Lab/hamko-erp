@@ -82,6 +82,7 @@ export function AuthPage() {
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (loading) return;
     const cleanEmail = email.trim();
     const cleanPass = password.trim();
     if (!cleanEmail || !cleanPass) {

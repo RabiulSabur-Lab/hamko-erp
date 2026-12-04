@@ -835,6 +835,11 @@ export function OrderCreate() {
       return;
     }
 
+    if (orderDate && isNaN(Date.parse(orderDate))) {
+      toast.error("Please select a valid order date");
+      return;
+    }
+
     const deletedIds = getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS);
     const validItems = items.filter(
       (it) => it.product_id && !deletedIds.has(it.product_id) && products.some((p) => p.id === it.product_id)
@@ -844,12 +849,31 @@ export function OrderCreate() {
       return;
     }
 
+    // Strict input validation (CRUD-05): reject <= 0 or NaN quantities & negative/excessive discounts
+    for (const it of validItems) {
+      const rawQty = Number(it.quantity);
+      const uPrice = Number(it.unit_price);
+      const disc = Number(it.discount || 0);
+      if (!Number.isFinite(rawQty) || rawQty <= 0) {
+        toast.error("Every line item must have a quantity greater than 0");
+        return;
+      }
+      if (!Number.isFinite(uPrice) || uPrice < 0) {
+        toast.error("Unit price cannot be negative");
+        return;
+      }
+      if (!Number.isFinite(disc) || disc < 0 || disc > uPrice) {
+        toast.error("Line discount must be between 0 and the unit price");
+        return;
+      }
+    }
+
     const orderId = generateUuid();
     const nowIso = new Date().toISOString();
 
     // 1. Build sanitized line items FIRST so header totals & stock validation use the exact clamped values (CALC-16)
     const sanitizedItems = validItems.map((it) => {
-      const qty = Math.max(1, Math.round(Number(it.quantity) || 1));
+      const qty = Math.round(Number(it.quantity));
       const uPrice = Math.max(0, r2(Number(it.unit_price) || 0));
       const disc = Math.max(0, r2(Number(it.discount) || 0));
       const prod = products.find((p) => p.id === it.product_id);
@@ -874,7 +898,12 @@ export function OrderCreate() {
     });
 
     const finalSubtotal = r2(sanitizedItems.reduce((sum, it) => sum + it.subtotal, 0));
-    const finalDiscount = Math.max(0, r2(Number(orderDiscount) || 0));
+    const rawOrderDiscount = Number(orderDiscount || 0);
+    if (!Number.isFinite(rawOrderDiscount) || rawOrderDiscount < 0 || rawOrderDiscount > finalSubtotal) {
+      toast.error("Order discount must be between 0 and the order subtotal");
+      return;
+    }
+    const finalDiscount = Math.max(0, r2(rawOrderDiscount));
     const finalTotal = Math.max(0, r2(finalSubtotal - finalDiscount));
 
     // Evaluate Draft-to-Pending promotion BEFORE stock validation (CALC-01)

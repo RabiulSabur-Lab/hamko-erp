@@ -46,6 +46,10 @@ class RealtimeSyncManager {
 
   private syncChannel: RealtimeChannel | null = null;
   private broadcastChannel: RealtimeChannel | null = null;
+  private initInFlightPromise: Promise<void> | null = null;
+  private readonly deviceInstanceId: string = `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  private broadcastDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingBroadcastDetail: any = null;
   private status: RealtimeSyncStatus = "DISCONNECTED";
   private isDestroyed = false;
   private reconnectAttempts = 0;
@@ -80,101 +84,113 @@ class RealtimeSyncManager {
 
   /**
    * Initializes or re-establishes the global Supabase Realtime channel subscription.
+   * Guarded by an in-flight mutex so concurrent callers never leak duplicate WebSocket channels.
    */
   public async init(): Promise<void> {
     if (typeof window === "undefined" || !supabase?.channel) return;
-    this.isDestroyed = false;
-    this.startConvergencePolling();
-
-    // Align realtime auth credentials with active session if present
-    await this.alignRealtimeAuth();
-
-    // If channel is already connected and active, verify it is still joined
-    if (this.syncChannel && this.status === "CONNECTED") {
-      const state = (this.syncChannel as any)?.state;
-      if (state === "joined") {
-        return;
-      }
+    if (this.initInFlightPromise) {
+      return this.initInFlightPromise;
     }
 
-    this.teardownChannels();
-    this.status = "CONNECTING";
+    const runInit = async (): Promise<void> => {
+      this.isDestroyed = false;
+      this.startConvergencePolling();
 
-    try {
-      // 1. Multiplexed Postgres Changes Subscription Channel
-      const channelName = `hamko-global-realtime-${Date.now().toString(36)}`;
-      let channel = supabase.channel(channelName, {
-        config: {
-          broadcast: { self: false },
-          presence: { key: "client-session" },
-        },
-      });
+      // Align realtime auth credentials with active session if present
+      await this.alignRealtimeAuth();
 
-      // Register listener for each primary ERP table
-      for (const table of MONITORED_TABLES) {
-        channel = channel.on(
-          "postgres_changes" as any,
-          { event: "*", schema: "public", table },
-          (payload: any) => this.handlePostgresChange(table, payload),
-        );
+      // If channel is already connected and active, verify it is still joined
+      if (this.syncChannel && this.status === "CONNECTED") {
+        const state = (this.syncChannel as any)?.state;
+        if (state === "joined") {
+          return;
+        }
       }
 
-      // Mobile/Edge network watchdog: if connection hangs in CONNECTING for >7s, timeout and retry
-      let connectWatchdog: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-        if (this.status === "CONNECTING" && !this.isDestroyed) {
-          console.warn("[RealtimeSync] Subscription handshake timed out after 7s. Re-establishing channel...");
-          this.status = "ERROR";
-          this.teardownChannels();
-          this.scheduleReconnect("subscription_timeout_7s");
-          void pullFreshCloudStateToLocalStore({ force: true, silent: true });
+      this.teardownChannels();
+      this.status = "CONNECTING";
+
+      try {
+        // 1. Multiplexed Postgres Changes Subscription Channel
+        const channelName = `hamko-global-realtime-${Date.now().toString(36)}`;
+        let channel = supabase.channel(channelName, {
+          config: {
+            broadcast: { self: false },
+            presence: { key: "client-session" },
+          },
+        });
+
+        // Register listener for each primary ERP table
+        for (const table of MONITORED_TABLES) {
+          channel = channel.on(
+            "postgres_changes" as any,
+            { event: "*", schema: "public", table },
+            (payload: any) => this.handlePostgresChange(table, payload),
+          );
         }
-      }, 7000);
 
-      // Track channel connection state
-      channel.subscribe((subStatus, err) => {
-        if (this.isDestroyed) return;
+        // Mobile/Edge network watchdog: if connection hangs in CONNECTING for >7s, timeout and retry
+        let connectWatchdog: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+          if (this.status === "CONNECTING" && !this.isDestroyed) {
+            console.warn("[RealtimeSync] Subscription handshake timed out after 7s. Re-establishing channel...");
+            this.status = "ERROR";
+            this.teardownChannels();
+            this.scheduleReconnect("subscription_timeout_7s");
+            void pullFreshCloudStateToLocalStore({ force: true, silent: true });
+          }
+        }, 7000);
 
-        if (subStatus === "SUBSCRIBED") {
-          if (connectWatchdog) {
-            clearTimeout(connectWatchdog);
-            connectWatchdog = null;
-          }
-          this.status = "CONNECTED";
-          this.reconnectAttempts = 0;
-          if (this.reconnectTimer) {
-            clearTimeout(this.reconnectTimer);
-            this.reconnectTimer = null;
-          }
-        } else if (subStatus === "CHANNEL_ERROR" || subStatus === "TIMED_OUT" || subStatus === "CLOSED") {
-          if (connectWatchdog) {
-            clearTimeout(connectWatchdog);
-            connectWatchdog = null;
-          }
-          this.status = "ERROR";
-          if (err) {
-            console.warn(`[RealtimeSync] Channel ${subStatus} notice:`, (err as any)?.message || err);
-          }
-          this.scheduleReconnect("channel_status_" + subStatus.toLowerCase());
-          void pullFreshCloudStateToLocalStore({ force: true, silent: true });
-        }
-      });
+        // Track channel connection state
+        channel.subscribe((subStatus, err) => {
+          if (this.isDestroyed) return;
 
-      this.syncChannel = channel;
+          if (subStatus === "SUBSCRIBED") {
+            if (connectWatchdog) {
+              clearTimeout(connectWatchdog);
+              connectWatchdog = null;
+            }
+            this.status = "CONNECTED";
+            this.reconnectAttempts = 0;
+            if (this.reconnectTimer) {
+              clearTimeout(this.reconnectTimer);
+              this.reconnectTimer = null;
+            }
+          } else if (subStatus === "CHANNEL_ERROR" || subStatus === "TIMED_OUT" || subStatus === "CLOSED") {
+            if (connectWatchdog) {
+              clearTimeout(connectWatchdog);
+              connectWatchdog = null;
+            }
+            this.status = "ERROR";
+            if (err) {
+              console.warn(`[RealtimeSync] Channel ${subStatus} notice:`, (err as any)?.message || err);
+            }
+            this.scheduleReconnect("channel_status_" + subStatus.toLowerCase());
+            void pullFreshCloudStateToLocalStore({ force: true, silent: true });
+          }
+        });
 
-      // 2. Cross-Device Sub-Millisecond Peer Broadcast Channel
-      this.broadcastChannel = supabase
-        .channel("hamko-cross-device-sync", {
-          config: { broadcast: { self: false } },
-        })
-        .on("broadcast", { event: "erp_mutation" }, (payload: any) => {
-          this.handleCrossDeviceBroadcast(payload);
-        })
-        .subscribe();
-    } catch (err) {
-      this.status = "ERROR";
-      console.warn("[RealtimeSync] Initialization exception:", err);
-      this.scheduleReconnect("init_exception");
-    }
+        this.syncChannel = channel;
+
+        // 2. Cross-Device Sub-Millisecond Peer Broadcast Channel
+        this.broadcastChannel = supabase
+          .channel("hamko-cross-device-sync", {
+            config: { broadcast: { self: false } },
+          })
+          .on("broadcast", { event: "erp_mutation" }, (payload: any) => {
+            this.handleCrossDeviceBroadcast(payload);
+          })
+          .subscribe();
+      } catch (err) {
+        this.status = "ERROR";
+        console.warn("[RealtimeSync] Initialization exception:", err);
+        this.scheduleReconnect("init_exception");
+      }
+    };
+
+    this.initInFlightPromise = runInit().finally(() => {
+      this.initInFlightPromise = null;
+    });
+    return this.initInFlightPromise;
   }
 
   /**
@@ -236,9 +252,22 @@ class RealtimeSyncManager {
 
   /**
    * Handles peer-to-peer real-time broadcast from another device instance.
+   * Ignores self-echoes and read/pull notifications to prevent cross-device ping-pong loops (SYNC-03).
    */
   private handleCrossDeviceBroadcast(payload: any): void {
-    const detail = payload?.payload?.detail || { type: "erp_mutation" };
+    const senderId = payload?.payload?.senderId;
+    if (senderId && senderId === this.deviceInstanceId) {
+      return;
+    }
+    const rawDetail = payload?.payload?.detail || { type: "erp_mutation" };
+    if (
+      rawDetail?.type === "cloud_pull_completed" ||
+      rawDetail?.type === "live_sync_forced" ||
+      rawDetail?.fromPull === true
+    ) {
+      return;
+    }
+    const detail = { ...rawDetail, fromRemoteBroadcast: true };
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("sales_erp_storage_update", { detail }));
     }
@@ -247,23 +276,46 @@ class RealtimeSyncManager {
   }
 
   /**
-   * Broadcasts a local mutation to all other active connected devices immediately.
+   * Broadcasts a genuine local write mutation to peer devices, debounced to coalesce rapid multi-key writes.
    */
   public async broadcastMutation(detail?: any): Promise<void> {
-    try {
-      if (!this.broadcastChannel) {
-        await this.init();
-      }
-      if (this.broadcastChannel) {
-        void this.broadcastChannel.send({
-          type: "broadcast",
-          event: "erp_mutation",
-          payload: { detail: detail || { type: "mutation" }, ts: Date.now() },
-        });
-      }
-    } catch {
-      // Ignore broadcast errors when offline
+    if (this.isDestroyed) return;
+    if (
+      detail?.fromRemoteBroadcast === true ||
+      detail?.fromPull === true ||
+      detail?.type === "cloud_pull_completed" ||
+      detail?.type === "live_sync_forced"
+    ) {
+      return;
     }
+    this.pendingBroadcastDetail = detail || { type: "mutation" };
+    if (this.broadcastDebounceTimer) {
+      clearTimeout(this.broadcastDebounceTimer);
+    }
+    this.broadcastDebounceTimer = setTimeout(async () => {
+      this.broadcastDebounceTimer = null;
+      const toSend = this.pendingBroadcastDetail;
+      this.pendingBroadcastDetail = null;
+      if (this.isDestroyed || !toSend) return;
+      try {
+        if (!this.broadcastChannel) {
+          await this.init();
+        }
+        if (this.broadcastChannel) {
+          void this.broadcastChannel.send({
+            type: "broadcast",
+            event: "erp_mutation",
+            payload: {
+              detail: toSend,
+              senderId: this.deviceInstanceId,
+              ts: Date.now(),
+            },
+          });
+        }
+      } catch {
+        // Ignore broadcast errors when offline
+      }
+    }, 600);
   }
 
   /**
@@ -343,9 +395,20 @@ class RealtimeSyncManager {
     const handleResumeOrFocus = () => {
       if (document.visibilityState === "hidden") return;
       const now = Date.now();
-      if (now - this.lastResumeSyncAt < 1200) return;
+      if (now - this.lastResumeSyncAt < 5000) return;
       this.lastResumeSyncAt = now;
-      void this.reconnect("app_foreground_resume");
+
+      const channelState = (this.syncChannel as any)?.state;
+      const isHealthy = Boolean(this.syncChannel && this.status === "CONNECTED" && channelState === "joined");
+      if (!isHealthy) {
+        void this.reconnect("app_foreground_resume");
+      } else if (!this.isAutoPulling && now - this.lastCloudSyncAt > 30000) {
+        this.lastCloudSyncAt = now;
+        this.isAutoPulling = true;
+        void pullFreshCloudStateToLocalStore({ force: false, silent: true }).finally(() => {
+          this.isAutoPulling = false;
+        });
+      }
     };
 
     const handleOnline = () => {
@@ -451,6 +514,10 @@ class RealtimeSyncManager {
     if (this.pullDebounceTimer) {
       clearTimeout(this.pullDebounceTimer);
       this.pullDebounceTimer = null;
+    }
+    if (this.broadcastDebounceTimer) {
+      clearTimeout(this.broadcastDebounceTimer);
+      this.broadcastDebounceTimer = null;
     }
     this.teardownChannels();
     this.status = "DISCONNECTED";

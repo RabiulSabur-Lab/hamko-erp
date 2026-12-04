@@ -28,9 +28,18 @@ export type SupplierLedgerPdfData = {
   items: SupplierLedgerPdfItem[];
 };
 
-const fmt = (n: number | string): string => {
-  const num = typeof n === 'string' ? parseFloat(n) : n;
-  if (isNaN(num)) return '0.00';
+const parseNumericValue = (n: number | string | null | undefined): number => {
+  if (typeof n === 'number') return Number.isFinite(n) ? n : 0;
+  if (typeof n === 'string') {
+    const cleaned = n.replace(/[৳,\s]/g, '');
+    const parsed = parseFloat(cleaned);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+};
+
+const fmt = (n: number | string | null | undefined): string => {
+  const num = parseNumericValue(n);
   return num.toLocaleString('en-BD', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 };
 
@@ -70,7 +79,8 @@ export const SupplierLedgerPdfTemplate = ({ data }: { data: SupplierLedgerPdfDat
             background: #fff !important;
           }
 
-          #root, #__next {
+          body.printing-supplier-ledger #root,
+          body.printing-supplier-ledger #__next {
             display: none !important;
             visibility: hidden !important;
           }
@@ -304,8 +314,14 @@ export const SupplierLedgerPdfTemplate = ({ data }: { data: SupplierLedgerPdfDat
               <img
                 src="/logo.png"
                 alt="HAMKO"
+                loading="eager"
                 style={{ maxHeight: '42px', maxWidth: '120px', width: 'auto', display: 'block' }}
-                onError={(e: any) => { e.currentTarget.src = '/Hamko.png'; }}
+                onError={(e: any) => {
+                  if (!e.currentTarget.dataset.fallbackApplied) {
+                    e.currentTarget.dataset.fallbackApplied = '1';
+                    e.currentTarget.src = '/Hamko.png';
+                  }
+                }}
               />
             </td>
             <td style={{ width: '56%', textAlign: 'center', verticalAlign: 'middle', border: 'none', padding: 0 }}>
@@ -589,8 +605,8 @@ export const SupplierLedgerPdfTemplate = ({ data }: { data: SupplierLedgerPdfDat
                 const isDebitNote = item.type === 'debit_note';
                 const rowClass = isDebitNote ? 'row-debit-note' : isPayment ? 'row-payment' : isOpening ? 'row-opening' : '';
                 const rowBg = isDebitNote ? '#fffbeb' : isPayment ? '#f0fdf4' : isOpening ? '#f1f5f9' : '#ffffff';
-                const hasPurchase = item.purchaseAmount && Number(item.purchaseAmount) !== 0;
-                const hasPayment = item.paymentAmount && Number(item.paymentAmount) !== 0;
+                const hasPurchase = parseNumericValue(item.purchaseAmount) !== 0;
+                const hasPayment = parseNumericValue(item.paymentAmount) !== 0;
 
                 return (
                   <tr key={idx} className={rowClass} style={{ backgroundColor: rowBg, WebkitPrintColorAdjust: 'exact' as any, printColorAdjust: 'exact' as any }}>

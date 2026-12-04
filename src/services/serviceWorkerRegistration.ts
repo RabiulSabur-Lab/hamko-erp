@@ -1,9 +1,10 @@
 import { toast } from "sonner";
 
-export const ACTIVE_SW_CACHE_NAME = "hamko-erp-cache-v21-20261126";
-export const APP_BUNDLE_VERSION = "v21-20261126";
+export const ACTIVE_SW_CACHE_NAME = "hamko-erp-cache-v27-20261204";
+export const APP_BUNDLE_VERSION = "v27-20261204";
 const BUNDLE_VERSION_STORAGE_KEY = "hamko_erp_bundle_version";
 const RELOAD_GUARD_SESSION_KEY = "hamko_sw_reloaded_version";
+const SW_UPDATE_COOLDOWN_MS = 5 * 60 * 1000; // Debounce SW update probes to at most once per 5 minutes
 
 /**
  * Purges ALL outdated Cache Storage buckets on both Web/PWA browsers and Capacitor WebViews
@@ -75,21 +76,39 @@ export function registerServiceWorker(): void {
       // Wildcard purge of ALL non-current caches on load so stale desktop/mobile bundles never persist
       purgeStaleWebViewAndBrowserCaches();
 
-      const registration = await navigator.serviceWorker.register("/sw.js?v=21", {
+      const registration = await navigator.serviceWorker.register("/sw.js?v=27", {
         scope: "/",
         updateViaCache: "none",
       });
 
       console.log("[SW] Registered with scope:", registration.scope);
 
-      // Immediately probe server for newer sw.js rather than waiting for the periodic timer
-      registration.update().catch(() => null);
+      let userRequestedReload = false;
+      let refreshing = false;
+      let updateToastShown = false;
 
+      const requestWorkerActivation = (worker: ServiceWorker) => {
+        userRequestedReload = true;
+        try {
+          worker.postMessage({ type: "SKIP_WAITING" });
+        } catch {
+          // Fallback to reload directly if worker messaging fails
+          triggerSafeHardReload("Manual update reload");
+        }
+      };
+
+      const promptUserForUpdate = (worker: ServiceWorker) => {
+        if (updateToastShown) return;
+        updateToastShown = true;
+        notifyNewVersionAvailable(worker, requestWorkerActivation);
+      };
+
+      // If an updated worker is already waiting from a previous visit, prompt cleanly instead of interrupting forms
       if (registration.waiting) {
-        registration.waiting.postMessage({ type: "SKIP_WAITING" });
+        promptUserForUpdate(registration.waiting);
       }
 
-      // 1. Check for updates on install and state change
+      // 1. Check for updates on install and state change (NEVER force-reload mid-form!)
       registration.onupdatefound = () => {
         const installingWorker = registration.installing;
         if (!installingWorker) return;
@@ -97,43 +116,29 @@ export function registerServiceWorker(): void {
         installingWorker.onstatechange = () => {
           if (installingWorker.state === "installed") {
             if (navigator.serviceWorker.controller) {
-              console.log("[SW] New update installed; activating immediately.");
-              installingWorker.postMessage({ type: "SKIP_WAITING" });
-              notifyNewVersionAvailable(installingWorker);
+              console.log("[SW] New update installed and waiting for user confirmation.");
+              promptUserForUpdate(installingWorker);
             }
           }
         };
       };
 
-      // 2. Controller change & SW activation message auto-reload
-      let refreshing = false;
+      // 2. Reload ONLY when the user explicitly confirmed the update toast
       navigator.serviceWorker.addEventListener("controllerchange", () => {
-        if (!refreshing) {
+        if (userRequestedReload && !refreshing) {
           refreshing = true;
-          triggerSafeHardReload("Controller changed");
+          triggerSafeHardReload("User-confirmed service worker update");
         }
       });
 
-      navigator.serviceWorker.addEventListener("message", (event) => {
-        if (event.data?.type === "SW_ACTIVATED" && event.data?.cacheName === ACTIVE_SW_CACHE_NAME) {
-          const prev = (() => {
-            try {
-              return window.localStorage?.getItem(BUNDLE_VERSION_STORAGE_KEY);
-            } catch {
-              return APP_BUNDLE_VERSION;
-            }
-          })();
-          if (prev && prev !== APP_BUNDLE_VERSION && !refreshing) {
-            refreshing = true;
-            triggerSafeHardReload("New service worker activated");
-          }
-        }
-      });
-
-      // 3. Foreground resume update checks (mobile unlock / tab focus / pageshow)
+      // 3. Debounced foreground/online update check (at most once every 5 minutes; no aggressive 60s interval)
+      let lastUpdateCheckAt = Date.now();
       const checkForUpdate = () => {
         if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
         if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+        const now = Date.now();
+        if (now - lastUpdateCheckAt < SW_UPDATE_COOLDOWN_MS) return;
+        lastUpdateCheckAt = now;
         registration.update().catch((err) => {
           console.debug("[SW] Background update check notice:", err);
         });
@@ -144,27 +149,24 @@ export function registerServiceWorker(): void {
           checkForUpdate();
         }
       });
-      window.addEventListener("focus", checkForUpdate);
-      window.addEventListener("pageshow", checkForUpdate);
       window.addEventListener("online", checkForUpdate);
-
-      // 4. Periodic update check loop (every 60 seconds)
-      setInterval(checkForUpdate, 60000);
     } catch (err) {
       console.warn("[SW] Registration notice:", err);
     }
   });
 }
 
-function notifyNewVersionAvailable(worker: ServiceWorker): void {
+function notifyNewVersionAvailable(
+  worker: ServiceWorker,
+  onActivate: (worker: ServiceWorker) => void,
+): void {
   toast.info("A new version of Hamko ERP is available!", {
-    description: "Tap to reload and apply the latest update.",
-    duration: 15000,
+    description: "Save any active form, then tap Reload Now to apply the update.",
+    duration: 20000,
     action: {
       label: "Reload Now",
       onClick: () => {
-        worker.postMessage({ type: "SKIP_WAITING" });
-        window.location.reload();
+        onActivate(worker);
       },
     },
   });

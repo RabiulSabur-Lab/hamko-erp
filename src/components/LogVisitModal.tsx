@@ -109,6 +109,7 @@ export function LogVisitModal({
 
   async function handleSubmit(e?: React.FormEvent) {
     if (e) e.preventDefault();
+    if (saving) return;
 
     const errors: { customer_id?: string; visit_date?: string } = {};
 
@@ -123,8 +124,10 @@ export function LogVisitModal({
       const startOfToday = new Date();
       startOfToday.setHours(0, 0, 0, 0);
 
-      // Anti-Fraud check: strictly block past dates prior to today
-      if (parsedDate.getTime() < startOfToday.getTime()) {
+      // Anti-Fraud check: strictly block invalid (NaN) dates and past dates prior to today (CRUD-05)
+      if (isNaN(parsedDate.getTime())) {
+        errors.visit_date = "Please enter a valid visit date and time.";
+      } else if (parsedDate.getTime() < startOfToday.getTime()) {
         errors.visit_date = "Backdated visit logs are strictly prohibited. Visits must be recorded in real-time.";
       }
     }
@@ -139,11 +142,15 @@ export function LogVisitModal({
       return;
     }
 
-    // Convert local datetime to ISO string for backend/state storage
+    // Validate optional GPS coordinates are strictly within WGS-84 bounds
+    const validLat =
+      coords && Number.isFinite(coords.lat) && coords.lat >= -90 && coords.lat <= 90 ? coords.lat : null;
+    const validLng =
+      coords && Number.isFinite(coords.lng) && coords.lng >= -180 && coords.lng <= 180 ? coords.lng : null;
+
+    // Convert validated local datetime to ISO string for backend/state storage
     const parsedDate = new Date(visitDate);
-    const visitDateIso = !isNaN(parsedDate.getTime())
-      ? parsedDate.toISOString()
-      : new Date().toISOString();
+    const visitDateIso = parsedDate.toISOString();
 
     await onSave({
       customer_id: customerId,
@@ -151,8 +158,8 @@ export function LogVisitModal({
       purpose: purpose.trim() || undefined,
       outcome: outcome.trim() || undefined,
       notes: notes.trim() || undefined,
-      latitude: coords?.lat ?? null,
-      longitude: coords?.lng ?? null,
+      latitude: validLat,
+      longitude: validLng,
     });
   }
 

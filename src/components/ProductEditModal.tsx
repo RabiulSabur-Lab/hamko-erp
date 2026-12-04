@@ -339,32 +339,30 @@ export function ProductEditModal({
     }
   }, [isModalOpen, activeProduct?.id]);
 
-  // Recalculate chained 3-tier prices live whenever Base DP changes (never injects hardcoded defaults)
+  // Recalculate chained 3-tier prices live whenever Base DP changes without invoking setState inside updaters (CRUD-12)
   useEffect(() => {
     if (!isModalOpen) return;
     const rawDp = form.unit_price ?? form.dp_price ?? 0;
     const numDp = Math.max(0, parseFloat(String(rawDp || 0)) || 0);
 
-    setPriceTiers((currentTiers) => {
-      let changed = false;
-      const recalculated = currentTiers.map((t) => {
-        if (t.isLegacyFixed && !hasTierDiscount(t)) return t;
-        const expected = computeRowPreviewPrice(t, numDp);
-        if (t.price !== expected || t.rate !== expected) {
-          changed = true;
-          return { ...t, price: expected, rate: expected };
-        }
-        return t;
-      });
-
-      if (!changed) return currentTiers;
-
-      setForm((prev) => ({ ...prev, price_tiers: recalculated as any }));
-      if (setFormProp) {
-        setFormProp((prev: any) => ({ ...prev, price_tiers: recalculated }));
+    let changed = false;
+    const recalculated = priceTiers.map((t) => {
+      if (t.isLegacyFixed && !hasTierDiscount(t)) return t;
+      const expected = computeRowPreviewPrice(t, numDp);
+      if (t.price !== expected || t.rate !== expected) {
+        changed = true;
+        return { ...t, price: expected, rate: expected };
       }
-      return recalculated;
+      return t;
     });
+
+    if (!changed) return;
+
+    setPriceTiers(recalculated);
+    setForm((prev) => ({ ...prev, price_tiers: recalculated as any }));
+    if (setFormProp) {
+      setFormProp((prev: any) => ({ ...prev, price_tiers: recalculated }));
+    }
   }, [form.unit_price, isModalOpen]);
 
   const handleAddTier = (e?: React.MouseEvent) => {
@@ -521,6 +519,7 @@ export function ProductEditModal({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     // Force numeric parsing for DP price to ensure it is never NaN or undefined
     const finalDp = Math.max(
       0,

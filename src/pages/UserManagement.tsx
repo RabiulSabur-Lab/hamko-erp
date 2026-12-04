@@ -36,6 +36,7 @@ import {
   type SystemRole,
   type ManagedUser,
   DEFAULT_SYSTEM_USERS,
+  normalizeSystemRole,
   getUserDisplayCode,
   getStoredUsers,
   fetchManagedUsers,
@@ -62,6 +63,7 @@ export function UserManagement() {
   // Create Modal State
   const [modalOpen, setModalOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [deletingUserId, setDeletingUserId] = useState<string | null>(null);
   const [showPassword, setShowPassword] = useState(false);
 
   // Create Form State: Strictly two roles (super_admin, sales_officer)
@@ -180,30 +182,26 @@ export function UserManagement() {
         phone.includes(q) ||
         roleStr.includes(q);
 
-      const normalizedRole = (u.role || u.role_name || "").toLowerCase().replace(/[\s_-]+/g, "");
+      const { role: canonicalRole } = normalizeSystemRole(u.role_name || u.role);
       let matchesRole = true;
       if (roleFilter !== "all") {
-        if (roleFilter === "super_admin") {
-          matchesRole = normalizedRole.includes("admin");
-        } else if (roleFilter === "sales_officer") {
-          matchesRole = normalizedRole.includes("officer") || normalizedRole === "so" || !normalizedRole.includes("admin");
-        }
+        matchesRole = canonicalRole === roleFilter;
       }
 
       return matchesSearch && matchesRole;
     });
   }, [users, search, roleFilter]);
 
-  // Role Statistics Summary (Super Admin vs Sales Officer)
+  // Role Statistics Summary
   const stats = useMemo(() => {
     let superAdminCount = 0;
     let salesOfficerCount = 0;
 
     users.forEach((u) => {
-      const r = (u.role || u.role_name || "").toLowerCase().replace(/[\s_-]+/g, "");
-      if (r.includes("admin")) {
+      const { role } = normalizeSystemRole(u.role_name || u.role);
+      if (role === "super_admin" || role === "admin") {
         superAdminCount++;
-      } else {
+      } else if (role === "sales_officer" || role === "sales_manager") {
         salesOfficerCount++;
       }
     });
@@ -229,16 +227,14 @@ export function UserManagement() {
     setShowPassword(false);
   };
 
-  // Open Edit Modal prefilled with selected user's details
+  // Open Edit Modal prefilled with selected user's details (preserving ALL roles without silent demotion - CRUD-06)
   const handleOpenEdit = (user: ManagedUser) => {
     setEditingUser(user);
-    const normalizedRole: SystemRole = (user.role || "").toLowerCase().includes("admin")
-      ? "super_admin"
-      : "sales_officer";
+    const { role: normalizedRole } = normalizeSystemRole(user.role_name || user.role);
 
     setEditForm({
-      fullName: user.full_name,
-      email: user.email,
+      fullName: user.full_name || "",
+      email: user.email || "",
       phone: user.phone || "",
       role: normalizedRole,
       is_active: user.is_active !== false,
@@ -258,12 +254,13 @@ export function UserManagement() {
   // Submit Handler: Creates user via isolated Supabase Auth client & persists profile
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
 
     const name = formData.fullName.trim();
     const email = formData.email.trim().toLowerCase();
     const phone = formData.phone.trim();
     const password = formData.password.trim();
-    const role: SystemRole = formData.role === "super_admin" ? "super_admin" : "sales_officer";
+    const { role } = normalizeSystemRole(formData.role);
 
     if (!name) {
       toast.error("Please enter the user's Full Name.");
@@ -279,7 +276,7 @@ export function UserManagement() {
     }
 
     // Check duplicate email in local state
-    if (users.some((u) => u.email.toLowerCase() === email)) {
+    if (users.some((u) => (u.email || "").toLowerCase() === email)) {
       toast.error("A user with this email address already exists.");
       return;
     }
@@ -320,7 +317,7 @@ export function UserManagement() {
   // Save Edit Handler: Updates profiles/users table, auth credentials, and local state
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingUser) return;
+    if (!editingUser || savingEdit) return;
 
     const name = editForm.fullName.trim();
     const email = editForm.email.trim().toLowerCase();
@@ -338,8 +335,8 @@ export function UserManagement() {
 
     // Check if new email is already taken by another user
     if (
-      email !== editingUser.email.toLowerCase() &&
-      users.some((u) => u.id !== editingUser.id && u.email.toLowerCase() === email)
+      email !== (editingUser.email || "").toLowerCase() &&
+      users.some((u) => u.id !== editingUser.id && (u.email || "").toLowerCase() === email)
     ) {
       toast.error("A user with this email address already exists.");
       return;
@@ -351,11 +348,13 @@ export function UserManagement() {
     }
 
     const isEditingSelf =
-      currentAuthUser?.email?.toLowerCase() === editingUser.email.toLowerCase() ||
+      currentAuthUser?.email?.toLowerCase() === (editingUser.email || "").toLowerCase() ||
       currentAuthUser?.id === editingUser.id;
 
-    // Safety guard: cannot demote or deactivate oneself
-    const finalRole: SystemRole = isEditingSelf ? "super_admin" : editForm.role;
+    // Safety guard: cannot demote or deactivate oneself; otherwise preserve selected role cleanly
+    const finalRole: SystemRole = isEditingSelf
+      ? normalizeSystemRole(editingUser.role_name || editingUser.role).role
+      : normalizeSystemRole(editForm.role).role;
     const finalIsActive = isEditingSelf ? true : editForm.is_active;
 
     setSavingEdit(true);
@@ -414,10 +413,12 @@ export function UserManagement() {
     }
   };
 
-  // Delete Handler with Safety Guard against self-deletion and tombstone persistence
+  // Delete Handler with Safety Guard against self-deletion, double-click lock, and tombstone persistence
   const handleDeleteUser = async (user: ManagedUser) => {
+    if (deletingUserId) return;
+    const userEmailLower = (user.email || "").toLowerCase();
     const isSelf =
-      currentAuthUser?.email?.toLowerCase() === user.email.toLowerCase() ||
+      (userEmailLower && currentAuthUser?.email?.toLowerCase() === userEmailLower) ||
       currentAuthUser?.id === user.id;
 
     if (isSelf) {
@@ -425,11 +426,13 @@ export function UserManagement() {
       return;
     }
 
+    const displayName = user.full_name || user.email || "this user";
     const confirmed = window.confirm(
-      `Are you sure you want to delete user "${user.full_name}" (${user.email})? This action cannot be undone.`
+      `Are you sure you want to delete user "${displayName}" (${user.email || "no email"})? This action cannot be undone.`
     );
     if (!confirmed) return;
 
+    setDeletingUserId(user.id);
     mutationVersionRef.current += 1;
     try {
       await deleteManagedUser(user, currentAuthUser);
@@ -437,7 +440,7 @@ export function UserManagement() {
 
       // Instantly remove row from DOM and update KPI counter metrics
       setUsers((prev) =>
-        prev.filter((u) => u.id !== user.id && (u.email || "").toLowerCase() !== (user.email || "").toLowerCase())
+        prev.filter((u) => u.id !== user.id && (!userEmailLower || (u.email || "").toLowerCase() !== userEmailLower))
       );
 
       // Explicit React-Query cache invalidation
@@ -447,21 +450,44 @@ export function UserManagement() {
     } catch (err: any) {
       console.error("Error deleting user:", err);
       toast.error(err.message || "Failed to delete user record.");
+    } finally {
+      setDeletingUserId(null);
     }
   };
 
   const getRoleBadge = (roleStr?: string) => {
-    const r = (roleStr || "").toLowerCase().replace(/[\s_-]+/g, "");
-    if (r.includes("admin")) {
+    const { role, role_name } = normalizeSystemRole(roleStr);
+    if (role === "super_admin" || role === "admin") {
       return (
         <Badge className="bg-purple-100 text-purple-800 dark:bg-purple-950 dark:text-purple-300 border-purple-200 dark:border-purple-800 flex items-center gap-1 font-medium">
-          <ShieldCheck className="h-3 w-3" /> Super Admin
+          <ShieldCheck className="h-3 w-3" /> {role_name}
+        </Badge>
+      );
+    }
+    if (role === "sales_manager") {
+      return (
+        <Badge className="bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 border-blue-200 dark:border-blue-800 flex items-center gap-1 font-medium">
+          <ShieldCheck className="h-3 w-3" /> {role_name}
+        </Badge>
+      );
+    }
+    if (role === "accountant") {
+      return (
+        <Badge className="bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 border-amber-200 dark:border-amber-800 flex items-center gap-1 font-medium">
+          <User className="h-3 w-3" /> {role_name}
+        </Badge>
+      );
+    }
+    if (role === "distributor") {
+      return (
+        <Badge className="bg-cyan-100 text-cyan-800 dark:bg-cyan-950 dark:text-cyan-300 border-cyan-200 dark:border-cyan-800 flex items-center gap-1 font-medium">
+          <User className="h-3 w-3" /> {role_name}
         </Badge>
       );
     }
     return (
       <Badge className="bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 flex items-center gap-1 font-medium">
-        <User className="h-3 w-3" /> Sales Officer
+        <User className="h-3 w-3" /> {role_name}
       </Badge>
     );
   };
@@ -483,7 +509,7 @@ export function UserManagement() {
 
   const isEditingSelf = Boolean(
     editingUser &&
-      (currentAuthUser?.email?.toLowerCase() === editingUser.email.toLowerCase() ||
+      ((editingUser.email && currentAuthUser?.email?.toLowerCase() === editingUser.email.toLowerCase()) ||
         currentAuthUser?.id === editingUser.id)
   );
 
@@ -582,6 +608,10 @@ export function UserManagement() {
               >
                 <option value="all">All Roles</option>
                 <option value="super_admin">Super Admin</option>
+                <option value="admin">Admin</option>
+                <option value="sales_manager">Sales Manager</option>
+                <option value="accountant">Accountant</option>
+                <option value="distributor">Distributor</option>
                 <option value="sales_officer">Sales Officer</option>
               </Select>
             </div>
@@ -608,19 +638,21 @@ export function UserManagement() {
               <div className="block md:hidden divide-y divide-border/60">
                 {filteredUsers.map((u) => {
                   const isSelf =
-                    currentAuthUser?.email?.toLowerCase() === u.email.toLowerCase() ||
+                    (Boolean(u.email) && currentAuthUser?.email?.toLowerCase() === (u.email || "").toLowerCase()) ||
                     currentAuthUser?.id === u.id;
+                  const safeName = (u.full_name || u.email || "User").trim();
+                  const initial = (safeName.charAt(0) || "U").toUpperCase();
 
                   return (
                     <div key={u.id} className="p-3.5 space-y-2.5 bg-card/50 hover:bg-muted/30 transition-colors">
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-center gap-2.5 min-w-0">
                           <div className="flex h-9 w-9 items-center justify-center rounded-full bg-primary/10 text-primary font-bold text-sm shrink-0">
-                            {u.full_name.charAt(0).toUpperCase()}
+                            {initial}
                           </div>
                           <div className="min-w-0">
                             <p className="font-semibold text-sm text-foreground flex items-center gap-1.5 truncate">
-                              {u.full_name}
+                              {safeName}
                               {isSelf && (
                                 <Badge variant="outline" className="text-[10px] py-0 px-1 font-normal text-muted-foreground shrink-0">
                                   You
@@ -698,10 +730,15 @@ export function UserManagement() {
                               variant="ghost"
                               size="icon"
                               onClick={() => handleDeleteUser(u)}
-                              title={`Delete ${u.full_name}`}
+                              disabled={deletingUserId === u.id}
+                              title={`Delete ${safeName}`}
                               className="h-8 w-8 text-destructive hover:bg-destructive/10"
                             >
-                              <Trash2 className="h-3.5 w-3.5" />
+                              {deletingUserId === u.id ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Trash2 className="h-3.5 w-3.5" />
+                              )}
                             </Button>
                           )}
                         </div>
@@ -728,8 +765,10 @@ export function UserManagement() {
                   <TableBody>
                     {filteredUsers.map((u) => {
                       const isSelf =
-                        currentAuthUser?.email?.toLowerCase() === u.email.toLowerCase() ||
+                        (Boolean(u.email) && currentAuthUser?.email?.toLowerCase() === (u.email || "").toLowerCase()) ||
                         currentAuthUser?.id === u.id;
+                      const safeName = (u.full_name || u.email || "User").trim();
+                      const initial = (safeName.charAt(0) || "U").toUpperCase();
 
                       return (
                         <TableRow key={u.id}>
@@ -737,11 +776,11 @@ export function UserManagement() {
                           <TableCell>
                             <div className="flex items-center gap-2.5">
                               <div className="flex h-8 w-8 items-center justify-center rounded-full bg-primary/10 text-primary font-semibold text-xs shrink-0">
-                                {u.full_name.charAt(0).toUpperCase()}
+                                {initial}
                               </div>
                               <div>
                                 <p className="font-medium text-xs text-foreground flex items-center gap-1.5">
-                                  {u.full_name}
+                                  {safeName}
                                   {isSelf && (
                                     <Badge variant="outline" className="text-[10px] py-0 px-1 font-normal text-muted-foreground">
                                       You
@@ -834,10 +873,15 @@ export function UserManagement() {
                                   variant="ghost"
                                   size="icon"
                                   onClick={() => handleDeleteUser(u)}
-                                  title={`Delete ${u.full_name}`}
+                                  disabled={deletingUserId === u.id}
+                                  title={`Delete ${safeName}`}
                                   className="h-8 w-8 text-destructive hover:bg-destructive/10"
                                 >
-                                  <Trash2 className="h-3.5 w-3.5" />
+                                  {deletingUserId === u.id ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  )}
                                 </Button>
                               )}
                             </div>
@@ -964,6 +1008,10 @@ export function UserManagement() {
               className="h-9 text-xs"
             >
               <option value="super_admin">Super Admin (Full System & User Management Access)</option>
+              <option value="admin">Admin (Administrative Access)</option>
+              <option value="sales_manager">Sales Manager (Team & Catalog Management)</option>
+              <option value="accountant">Accountant (Financial & Ledger Access)</option>
+              <option value="distributor">Distributor (Order & Inventory Access)</option>
               <option value="sales_officer">Sales Officer (Field Orders, Collections & SFA)</option>
             </Select>
             <p className="text-[11px] text-muted-foreground">
@@ -1032,10 +1080,10 @@ export function UserManagement() {
             <div className="flex items-center justify-between p-2.5 rounded-lg bg-muted/40 border border-border/60 -mt-1">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="flex h-8 w-8 items-center justify-center rounded-full bg-primary/10 text-primary font-semibold text-xs shrink-0">
-                  {editingUser.full_name.charAt(0).toUpperCase()}
+                  {((editingUser.full_name || editingUser.email || "U").trim().charAt(0) || "U").toUpperCase()}
                 </div>
                 <div className="truncate">
-                  <p className="text-xs font-semibold text-foreground truncate">{editingUser.full_name}</p>
+                  <p className="text-xs font-semibold text-foreground truncate">{editingUser.full_name || editingUser.email || "User"}</p>
                   <p className="text-[11px] text-muted-foreground truncate font-mono">{editingUser.email}</p>
                 </div>
               </div>
@@ -1125,6 +1173,10 @@ export function UserManagement() {
                 className={`h-9 text-xs ${isEditingSelf ? "bg-muted/50 cursor-not-allowed opacity-80" : ""}`}
               >
                 <option value="super_admin">Super Admin (Full System & User Management Access)</option>
+                <option value="admin">Admin (Administrative Access)</option>
+                <option value="sales_manager">Sales Manager (Team & Catalog Management)</option>
+                <option value="accountant">Accountant (Financial & Ledger Access)</option>
+                <option value="distributor">Distributor (Order & Inventory Access)</option>
                 <option value="sales_officer">Sales Officer (Field Orders, Collections & SFA)</option>
               </Select>
               {isEditingSelf ? (

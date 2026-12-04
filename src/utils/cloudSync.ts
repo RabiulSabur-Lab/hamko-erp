@@ -30,6 +30,7 @@ import {
   syncSupplierPaymentsToExpenses,
   broadcastCrossTabSync,
   getProducts,
+  getProductPurchasePrice,
   getCustomers,
   getOrders,
   getCollections,
@@ -294,8 +295,10 @@ export function normalizePaymentMethod(rawMethod: unknown): "Cash" | "Cheque" | 
  * Respects table foreign-key hierarchies and sanitizes all physical PostgreSQL schema columns.
  */
 export async function pushAllLocalDataToSupabase(
-  onProgress?: (progress: SyncProgress) => void
+  onProgress?: (progress: SyncProgress) => void,
+  options?: { forcePushAll?: boolean },
 ): Promise<SyncSummary> {
+  const onlyPending = options?.forcePushAll !== true;
   const summary: SyncSummary = {
     categories: 0,
     products: 0,
@@ -434,10 +437,12 @@ export async function pushAllLocalDataToSupabase(
     }
 
     // ---------------------------------------------------------
-    // 2. SYNC PRODUCTS
+    // 2. SYNC PRODUCTS (SYNC-01: push ONLY genuinely pending/offline records; never default stock to 100 or overwrite cost with DP)
     // ---------------------------------------------------------
     const deletedProdIds = getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS);
-    const localProducts = getProducts().filter((p) => p && !deletedProdIds.has(String(p.id)));
+    const localProducts = getProducts().filter(
+      (p) => p && !deletedProdIds.has(String(p.id)) && (!onlyPending || isPendingOfflineRecord(p)),
+    );
     report("Synchronizing Products", 0, localProducts.length);
 
     for (let i = 0; i < localProducts.length; i++) {
@@ -454,6 +459,7 @@ export async function pushAllLocalDataToSupabase(
 
       const skuCode = (p.sku_code || (p as any).sku || `PRD-${Date.now()}-${i}`).trim();
       const productId = isValidUUID(p.id) ? p.id : generateUUID();
+      const resolvedCost = getProductPurchasePrice(p);
 
       const prodPayload: Record<string, any> = {
         id: productId,
@@ -462,10 +468,10 @@ export async function pushAllLocalDataToSupabase(
         category_id: isValidUUID(categoryId) ? categoryId : null,
         unit_price: Number(p.unit_price) || Number(p.dealer_price) || 0,
         dealer_price: Number(p.dealer_price) || Number(p.unit_price) || 0,
-        distributor_price: Number(p.distributor_price) || Number(p.dealer_price) || 0,
+        distributor_price: resolvedCost > 0 ? resolvedCost : (Number(p.distributor_price) || 0),
         d10_price: Number(p.d10_price) || null,
         b12_price: Number(p.b12_price) || null,
-        stock_quantity: Math.max(0, Math.round(Number(p.stock_quantity ?? p.stock ?? 100))),
+        stock_quantity: Math.max(0, Math.round(Number(p.stock_quantity ?? p.stock ?? 0))),
         reorder_level: Math.max(0, Math.round(Number(p.reorder_level ?? 10))),
         unit: p.unit || "pcs",
         image_url: p.image_url || null,
@@ -560,7 +566,9 @@ export async function pushAllLocalDataToSupabase(
     // 3. SYNC CUSTOMERS
     // ---------------------------------------------------------
     const deletedCustIds = getDeletedIds(STORAGE_KEYS.DELETED_CUSTOMERS);
-    const localCustomers = getCustomers().filter((c) => c && !deletedCustIds.has(String(c.id)));
+    const localCustomers = getCustomers().filter(
+      (c) => c && !deletedCustIds.has(String(c.id)) && (!onlyPending || isPendingOfflineRecord(c)),
+    );
     report("Synchronizing Customers", 0, localCustomers.length);
 
     const { data: remoteTerritories } = await safeTimedQuery(
@@ -647,7 +655,9 @@ export async function pushAllLocalDataToSupabase(
     // 4. SYNC ORDERS & ORDER ITEMS
     // ---------------------------------------------------------
     const deletedOrderIds = getDeletedIds(STORAGE_KEYS.DELETED_ORDERS);
-    const localOrders = getOrders().filter((o) => o && !deletedOrderIds.has(String(o.id)));
+    const localOrders = getOrders().filter(
+      (o) => o && !deletedOrderIds.has(String(o.id)) && (!onlyPending || isPendingOfflineRecord(o)),
+    );
     report("Synchronizing Orders", 0, localOrders.length);
 
     // Fetch existing customer IDs to avoid foreign-key violations
@@ -844,7 +854,9 @@ export async function pushAllLocalDataToSupabase(
     // 5. SYNC COLLECTIONS
     // ---------------------------------------------------------
     const deletedColIds = getDeletedIds(STORAGE_KEYS.DELETED_COLLECTIONS);
-    const localCollections = getCollections().filter((c) => c && !deletedColIds.has(String(c.id)));
+    const localCollections = getCollections().filter(
+      (c) => c && !deletedColIds.has(String(c.id)) && (!onlyPending || isPendingOfflineRecord(c)),
+    );
     report("Synchronizing Collections", 0, localCollections.length);
 
     // Pre-fetch remote collection IDs by collection_number so upserts can resolve existing primary keys
@@ -987,7 +999,7 @@ export async function pushAllLocalDataToSupabase(
     syncSupplierPaymentsToExpenses();
     const deletedExpIds = getDeletedIds(STORAGE_KEYS.DELETED_EXPENSES);
     const localExpenses = getLocalData<any[]>(STORAGE_KEYS.EXPENSES, []).filter(
-      (e) => e && !deletedExpIds.has(String(e.id)),
+      (e) => e && !deletedExpIds.has(String(e.id)) && (!onlyPending || isPendingOfflineRecord(e)),
     );
     report("Synchronizing Expenses", 0, localExpenses.length);
 
@@ -1028,7 +1040,9 @@ export async function pushAllLocalDataToSupabase(
     // ---------------------------------------------------------
     // 7. SYNC INVENTORY
     // ---------------------------------------------------------
-    const localInventory = getLocalData<any[]>(STORAGE_KEYS.INVENTORY, []);
+    const localInventory = getLocalData<any[]>(STORAGE_KEYS.INVENTORY, []).filter(
+      (inv) => inv && (!onlyPending || isPendingOfflineRecord(inv)),
+    );
     report("Synchronizing Inventory", 0, localInventory.length);
 
     for (let i = 0; i < localInventory.length; i++) {
@@ -1101,7 +1115,10 @@ export async function pushAllLocalDataToSupabase(
     // ---------------------------------------------------------
     // 8. SYNC SUPPLIERS
     // ---------------------------------------------------------
-    const localSuppliers = getLocalData<any[]>(STORAGE_KEYS.SUPPLIERS, []);
+    const deletedSupplierIds = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIERS);
+    const localSuppliers = getLocalData<any[]>(STORAGE_KEYS.SUPPLIERS, []).filter(
+      (s) => s && !deletedSupplierIds.has(String(s.id)) && (!onlyPending || isPendingOfflineRecord(s)),
+    );
     summary.suppliers = 0;
     if (localSuppliers.length > 0) {
       report("Synchronizing Suppliers", 0, localSuppliers.length);
@@ -1128,13 +1145,14 @@ export async function pushAllLocalDataToSupabase(
     }
 
     // ---------------------------------------------------------
-    // 9. SYNC PURCHASE INVOICES (respecting deleted tombstones)
+    // 9. SYNC PURCHASE INVOICES (respecting deleted tombstones & pending-only guard)
     // ---------------------------------------------------------
     const deletedInvKeys = getDeletedIds(STORAGE_KEYS.DELETED_PURCHASE_INVOICES);
     const localInvoices = getLocalData<any[]>(STORAGE_KEYS.PURCHASE_INVOICES, []).filter((inv) => {
       if (!inv || !inv.id) return false;
       const invRefUpper = String(inv.invoice_number || "").trim().toUpperCase();
-      return !deletedInvKeys.has(String(inv.id)) && (!invRefUpper || !deletedInvKeys.has(invRefUpper));
+      if (deletedInvKeys.has(String(inv.id)) || (invRefUpper && deletedInvKeys.has(invRefUpper))) return false;
+      return !onlyPending || isPendingOfflineRecord(inv);
     });
     const existingLocalTxs = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
     const existingChalanTxRefs = new Set(
@@ -1196,18 +1214,21 @@ export async function pushAllLocalDataToSupabase(
     }
 
     // ---------------------------------------------------------
-    // 10. SYNC SUPPLIER PAYMENTS (respecting deleted tombstones)
+    // 10. SYNC SUPPLIER PAYMENTS (respecting deleted tombstones & pending-only guard)
     // ---------------------------------------------------------
     const deletedPayKeys = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS);
     const localPayments = getLocalData<any[]>(STORAGE_KEYS.SUPPLIER_PAYMENTS, []).filter((pay) => {
       if (!pay || !pay.id) return false;
       const pNum = String(pay.payment_number || "").trim().toUpperCase();
       const pRef = String(pay.reference_no || "").trim().toUpperCase();
-      return (
-        !deletedPayKeys.has(String(pay.id)) &&
-        (!pNum || !deletedPayKeys.has(pNum)) &&
-        (!pRef || !deletedPayKeys.has(pRef))
-      );
+      if (
+        deletedPayKeys.has(String(pay.id)) ||
+        (pNum && deletedPayKeys.has(pNum)) ||
+        (pRef && deletedPayKeys.has(pRef))
+      ) {
+        return false;
+      }
+      return !onlyPending || isPendingOfflineRecord(pay);
     });
     summary.supplierPayments = 0;
     if (localPayments.length > 0) {
@@ -1237,7 +1258,14 @@ export async function pushAllLocalDataToSupabase(
     // ---------------------------------------------------------
     // 11. SYNC TERRITORIES / AREAS
     // ---------------------------------------------------------
-    const localAreas = getAreas();
+    const deletedAreaIds = getDeletedIds(STORAGE_KEYS.DELETED_AREAS);
+    const localAreas = getAreas().filter(
+      (a) =>
+        a &&
+        !deletedAreaIds.has(String(a.id)) &&
+        !deletedAreaIds.has(String(a.name || "").trim().toLowerCase()) &&
+        (!onlyPending || isPendingOfflineRecord(a)),
+    );
     summary.territories = 0;
     if (localAreas.length > 0) {
       report("Synchronizing Territories", 0, localAreas.length);
@@ -1262,11 +1290,11 @@ export async function pushAllLocalDataToSupabase(
     }
 
     // ---------------------------------------------------------
-    // 12. SYNC SFA VISITS (respecting deleted tombstones)
+    // 12. SYNC SFA VISITS (respecting deleted tombstones & pending-only guard)
     // ---------------------------------------------------------
     const deletedVisitIds = getDeletedIds(STORAGE_KEYS.DELETED_VISITS);
     const localVisits = getLocalData<any[]>(STORAGE_KEYS.VISITS, []).filter(
-      (v) => Boolean(v && v.id) && !deletedVisitIds.has(String(v.id)),
+      (v) => Boolean(v && v.id) && !deletedVisitIds.has(String(v.id)) && (!onlyPending || isPendingOfflineRecord(v)),
     );
     summary.visits = 0;
     if (localVisits.length > 0) {
@@ -1293,11 +1321,11 @@ export async function pushAllLocalDataToSupabase(
     }
 
     // ---------------------------------------------------------
-    // 13. SYNC SALES TARGETS (respecting deleted tombstones)
+    // 13. SYNC SALES TARGETS (respecting deleted tombstones & pending-only guard)
     // ---------------------------------------------------------
     const deletedTargetIds = getDeletedIds(STORAGE_KEYS.DELETED_TARGETS);
     const localTargets = getLocalData<any[]>(STORAGE_KEYS.TARGETS, []).filter(
-      (t) => Boolean(t && t.id) && !deletedTargetIds.has(String(t.id)),
+      (t) => Boolean(t && t.id) && !deletedTargetIds.has(String(t.id)) && (!onlyPending || isPendingOfflineRecord(t)),
     );
     summary.salesTargets = 0;
     if (localTargets.length > 0) {
@@ -1323,14 +1351,15 @@ export async function pushAllLocalDataToSupabase(
     }
 
     // ---------------------------------------------------------
-    // 14. SYNC ROUTE PLAN (respecting deleted tombstones)
+    // 14. SYNC ROUTE PLAN (respecting deleted tombstones & pending-only guard)
     // ---------------------------------------------------------
     const deletedRouteKeys = getDeletedIds(STORAGE_KEYS.DELETED_ROUTE_PLAN);
     const localRoutes = getLocalData<any[]>(STORAGE_KEYS.ROUTE_PLAN, []).filter(
       (r) =>
         Boolean(r && r.customer_id) &&
         !deletedRouteKeys.has(String(r.customer_id)) &&
-        (!r.id || !deletedRouteKeys.has(String(r.id))),
+        (!r.id || !deletedRouteKeys.has(String(r.id))) &&
+        (!onlyPending || isPendingOfflineRecord(r)),
     );
     summary.routePlan = 0;
     if (localRoutes.length > 0) {
@@ -1376,7 +1405,9 @@ export async function pushAllLocalDataToSupabase(
     // ---------------------------------------------------------
     // 15. SYNC DAY-END HANDOVERS
     // ---------------------------------------------------------
-    const localHandovers = getLocalData<any[]>(STORAGE_KEYS.HANDOVERS, []);
+    const localHandovers = getLocalData<any[]>(STORAGE_KEYS.HANDOVERS, []).filter(
+      (h) => h && (!onlyPending || isPendingOfflineRecord(h)),
+    );
     summary.handovers = 0;
     if (localHandovers.length > 0) {
       report("Synchronizing Handovers", 0, localHandovers.length);
@@ -1403,7 +1434,13 @@ export async function pushAllLocalDataToSupabase(
     // ---------------------------------------------------------
     // 16. SYNC STOCK TRANSACTIONS
     // ---------------------------------------------------------
-    const localStockTx = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
+    const deletedTxKeys = getDeletedIds(STORAGE_KEYS.DELETED_STOCK_TRANSACTIONS);
+    const localStockTx = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []).filter(
+      (tx) =>
+        tx &&
+        !deletedTxKeys.has(String(tx.id || "")) &&
+        (!onlyPending || isPendingOfflineRecord(tx)),
+    );
     summary.stockTransactions = 0;
     if (localStockTx.length > 0) {
       report("Synchronizing Stock Transactions", 0, localStockTx.length);
@@ -1436,7 +1473,8 @@ export async function pushAllLocalDataToSupabase(
         u &&
         (u.id || u.email) &&
         !deletedUserIds.has(String(u.id || "")) &&
-        !deletedUserIds.has(String(u.email || "").toLowerCase()),
+        !deletedUserIds.has(String(u.email || "").toLowerCase()) &&
+        (!onlyPending || isPendingOfflineRecord(u)),
     );
     if (localUsers.length > 0) {
       report("Synchronizing Users Directory", 0, localUsers.length);
@@ -1968,7 +2006,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         const res = ordersRes.status === "fulfilled" ? ordersRes.value : { data: null, error: ordersRes.reason };
         if (!res.error && Array.isArray(res.data)) {
           if (shouldPersist(res.data, STORAGE_KEYS.ORDERS)) {
-            reconcileOrdersWithRemote(res.data as any, { persist: true });
+            reconcileOrdersWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("orders");
           }
         } else if (res.error) {
@@ -1984,7 +2022,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         const res = colsRes.status === "fulfilled" ? colsRes.value : { data: null, error: colsRes.reason };
         if (!res.error && Array.isArray(res.data)) {
           if (shouldPersist(res.data, STORAGE_KEYS.COLLECTIONS)) {
-            reconcileCollectionsWithRemote(res.data as any, { persist: true });
+            reconcileCollectionsWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("collections");
           }
         } else if (res.error) {
@@ -2000,7 +2038,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         const res = custRes.status === "fulfilled" ? custRes.value : { data: null, error: custRes.reason };
         if (!res.error && Array.isArray(res.data)) {
           if (shouldPersist(res.data, STORAGE_KEYS.CUSTOMERS)) {
-            mergeAndEnrichCustomers(res.data as any, { persist: true });
+            mergeAndEnrichCustomers(res.data as any, { persist: true, silent: true });
             updatedTables.push("customers");
           }
         } else if (res.error) {
@@ -2016,7 +2054,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         const res = prodRes.status === "fulfilled" ? prodRes.value : { data: null, error: prodRes.reason };
         if (!res.error && Array.isArray(res.data)) {
           if (shouldPersist(res.data, STORAGE_KEYS.PRODUCTS)) {
-            reconcileProductsWithRemote(res.data as any, { persist: true });
+            reconcileProductsWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("products");
           }
         } else if (res.error) {
@@ -2032,7 +2070,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         const res = catRes.status === "fulfilled" ? catRes.value : { data: null, error: catRes.reason };
         if (!res.error && Array.isArray(res.data)) {
           if (shouldPersist(res.data, STORAGE_KEYS.CATEGORIES)) {
-            reconcileCategoriesWithRemote(res.data as any, { persist: true });
+            reconcileCategoriesWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("categories");
           }
         } else if (res.error) {
@@ -2048,7 +2086,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         const res = expRes.status === "fulfilled" ? expRes.value : { data: null, error: expRes.reason };
         if (!res.error && Array.isArray(res.data)) {
           if (shouldPersist(res.data)) {
-            reconcileExpensesWithRemote(res.data as any, { persist: true });
+            reconcileExpensesWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("expenses");
           }
         } else if (res.error) {
@@ -2064,7 +2102,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         const res = visitsRes.status === "fulfilled" ? visitsRes.value : { data: null, error: visitsRes.reason };
         if (!res.error && Array.isArray(res.data)) {
           if (shouldPersist(res.data)) {
-            reconcileVisitsWithRemote(res.data as any, { persist: true });
+            reconcileVisitsWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("visits");
           }
         } else if (res.error) {
@@ -2080,7 +2118,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         const res = terrRes.status === "fulfilled" ? terrRes.value : { data: null, error: terrRes.reason };
         if (!res.error && Array.isArray(res.data)) {
           if (shouldPersist(res.data)) {
-            reconcileAreasWithRemote(res.data as any, { persist: true });
+            reconcileAreasWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("territories");
           }
         } else if (res.error) {
@@ -2096,7 +2134,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         const res = invRes.status === "fulfilled" ? invRes.value : { data: null, error: invRes.reason };
         if (!res.error && Array.isArray(res.data)) {
           if (shouldPersist(res.data)) {
-            reconcileInventoryWithRemote(res.data as any, { persist: true });
+            reconcileInventoryWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("inventory");
           }
         } else if (res.error) {
@@ -2112,7 +2150,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         const res = supRes.status === "fulfilled" ? supRes.value : { data: null, error: supRes.reason };
         if (!res.error && Array.isArray(res.data)) {
           if (shouldPersist(res.data)) {
-            reconcileSuppliersWithRemote(res.data as any, { persist: true });
+            reconcileSuppliersWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("suppliers");
           }
         }
@@ -2125,7 +2163,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         const res = piRes.status === "fulfilled" ? piRes.value : { data: null, error: piRes.reason };
         if (!res.error && Array.isArray(res.data)) {
           if (shouldPersist(res.data)) {
-            reconcilePurchaseInvoicesWithRemote(res.data as any, { persist: true });
+            reconcilePurchaseInvoicesWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("purchase_invoices");
           }
         }
@@ -2138,7 +2176,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         const res = spRes.status === "fulfilled" ? spRes.value : { data: null, error: spRes.reason };
         if (!res.error && Array.isArray(res.data)) {
           if (shouldPersist(res.data)) {
-            reconcileSupplierPaymentsWithRemote(res.data as any, { persist: true });
+            reconcileSupplierPaymentsWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("supplier_payments");
           }
         }
@@ -2151,7 +2189,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         const res = targetsRes.status === "fulfilled" ? targetsRes.value : { data: null, error: targetsRes.reason };
         if (!res.error && Array.isArray(res.data)) {
           if (shouldPersist(res.data)) {
-            reconcileSalesTargetsWithRemote(res.data as any, { persist: true });
+            reconcileSalesTargetsWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("sales_targets");
           }
         } else if (res.error) {
@@ -2167,7 +2205,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         const res = usersRes.status === "fulfilled" ? usersRes.value : { data: null, error: usersRes.reason };
         if (!res.error && Array.isArray(res.data)) {
           if (shouldPersist(res.data)) {
-            reconcileUsersWithRemote(res.data as any, { persist: true });
+            reconcileUsersWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("users");
           }
         }
@@ -2180,7 +2218,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         const res = notifsRes.status === "fulfilled" ? notifsRes.value : { data: null, error: notifsRes.reason };
         if (!res.error && Array.isArray(res.data)) {
           if (shouldPersist(res.data)) {
-            reconcileNotificationsWithRemote(res.data as any, { persist: true });
+            reconcileNotificationsWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("notifications");
           }
         }
@@ -2193,7 +2231,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         const res = txRes.status === "fulfilled" ? txRes.value : { data: null, error: txRes.reason };
         if (!res.error && Array.isArray(res.data)) {
           if (shouldPersist(res.data)) {
-            reconcileStockTransactionsWithRemote(res.data as any, { persist: true });
+            reconcileStockTransactionsWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("stock_transactions");
           }
         } else if (res.error) {
@@ -2209,7 +2247,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         const res = routePlanRes.status === "fulfilled" ? routePlanRes.value : { data: null, error: routePlanRes.reason };
         if (!res.error && Array.isArray(res.data)) {
           if (shouldPersist(res.data)) {
-            reconcileRoutePlanWithRemote(res.data as any, { persist: true });
+            reconcileRoutePlanWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("route_plan");
           }
         } else if (res.error && res.error.code !== "PGRST205" && res.error.code !== "42P01" && !String(res.error.message || "").includes("schema cache")) {
@@ -2224,7 +2262,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         const res = handoversRes.status === "fulfilled" ? handoversRes.value : { data: null, error: handoversRes.reason };
         if (!res.error && Array.isArray(res.data)) {
           if (shouldPersist(res.data)) {
-            reconcileHandoversWithRemote(res.data as any, { persist: true });
+            reconcileHandoversWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("handovers");
           }
         } else if (res.error && res.error.code !== "PGRST205" && res.error.code !== "42P01" && !String(res.error.message || "").includes("schema cache")) {
@@ -2234,12 +2272,12 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         console.warn("[CloudSync] Handovers reconcile notice:", e);
       }
 
-      // Reconstruct and hydrate Procurement Chalans & Supplier Payments from cloud stock_transactions & expenses
+      // Reconstruct and hydrate Procurement Chalans & Supplier Payments silently (SYNC-03: reads must NEVER broadcast mutations)
       reconstructProcurementFromCloudData();
-      recalculateSupplierBalances();
+      recalculateSupplierBalances({ silent: true, skipCloudWrite: true });
 
       if (updatedTables.length > 0 || options?.force) {
-        const detail = { type: "cloud_pull_completed", updatedTables };
+        const detail = { type: "cloud_pull_completed", updatedTables, fromPull: true };
         window.dispatchEvent(new CustomEvent("sales_erp_storage_update", { detail }));
         broadcastCrossTabSync({ detail });
       }

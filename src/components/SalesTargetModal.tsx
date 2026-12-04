@@ -7,6 +7,7 @@ import { Select } from "@/components/ui/select";
 import { Loader2 } from "lucide-react";
 import { useI18n } from "@/lib/i18n";
 import type { SalesTarget, UserProfile } from "@/lib/supabase";
+import { toast } from "sonner";
 
 export interface SalesTargetModalProps {
   open: boolean;
@@ -76,9 +77,22 @@ export function SalesTargetModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const amt = Number(targetAmount) || 0;
+    if (saving) return;
+    const amt = Number(targetAmount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      toast.error("Target amount must be greater than 0");
+      return;
+    }
     const finalStartDate = startDate || new Date().toISOString().slice(0, 10);
     const finalEndDate = endDate || new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
+    if (isNaN(Date.parse(finalStartDate)) || isNaN(Date.parse(finalEndDate))) {
+      toast.error("Please select valid start and end dates");
+      return;
+    }
+    if (finalEndDate < finalStartDate) {
+      toast.error("End date must be on or after start date");
+      return;
+    }
 
     await onSave({
       period,

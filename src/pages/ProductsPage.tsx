@@ -112,6 +112,7 @@ export function ProductsPage() {
   const [editing, setEditing] = useState<Product | null>(null);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [saving, setSaving] = useState(false);
+  const [deletingProductId, setDeletingProductId] = useState<string | null>(null);
   const [form, setForm] = useState<any>({ sku: '', name: '', brand: '', category_id: '', base_price: 0, purchase_cost: 0, reorder_level: 10, unit: 'pcs' });
 
   // Category management sub-modal state
@@ -265,10 +266,9 @@ export function ProductsPage() {
           (a.name || "").localeCompare(b.name || "")
         );
 
-        // Persist authoritative live cloud catalog back to localStorage with empty-wipe protection
+        // Persist authoritative live cloud catalog back to localStorage silently (SYNC-03: reads must NEVER broadcast cross-device mutations)
         if (merged.length > 0) {
-          reconcileProductsWithRemote(merged as any, { persist: true });
-          dispatchGlobalStateUpdate();
+          reconcileProductsWithRemote(merged as any, { persist: true, silent: true });
           if (mountedRef.current) setProducts(merged);
         } else {
           const existingLocal = filterActiveProducts(getProducts() as Product[], deletedIds);
@@ -638,12 +638,14 @@ export function ProductsPage() {
   }
 
   async function deleteProduct(p: Product) {
+    if (deletingProductId) return;
     if (!canManageProducts) {
       toast.error("You do not have permission to delete products.");
       return;
     }
     if (!confirm(t("confirmDelete"))) return;
 
+    setDeletingProductId(p.id);
     const nowIso = new Date().toISOString();
     let softDeleted = false;
 
@@ -703,84 +705,84 @@ export function ProductsPage() {
 
       // Clean up orphan inventory rows for the deleted/archived product
       await supabase.from("inventory").delete().eq("product_id", p.id);
+
+      // 3. Persist deletion in deleted IDs tombstone set ONLY after DB confirmed
+      saveDeletedId(STORAGE_KEYS.DELETED_PRODUCTS, p.id);
+
+      // 4. Update state and localStorage for products & inventory (CRUD-12: keep state updater pure)
+      const remainingProducts = products.filter((item) => item.id !== p.id);
+      setProducts(remainingProducts);
+      setLocalData(STORAGE_KEYS.PRODUCTS, remainingProducts);
+      try {
+        const localInv = getLocalData<any[]>(STORAGE_KEYS.INVENTORY, []);
+        if (Array.isArray(localInv) && localInv.some((inv) => String(inv.product_id) === String(p.id))) {
+          setLocalData(
+            STORAGE_KEYS.INVENTORY,
+            localInv.filter((inv) => String(inv.product_id) !== String(p.id))
+          );
+        }
+      } catch {
+        // ignore local inventory cleanup errors
+      }
+
+      // 5. Preserve original product name & SKU snapshots on all historical local orders (DEL-06)
+      try {
+        const currentOrders = getOrders();
+        let ordersUpdated = false;
+        const nextOrders = currentOrders.map((ord: any) => {
+          const items = ord.order_items || ord.items;
+          if (Array.isArray(items) && items.some((it: any) => String(it.product_id) === String(p.id))) {
+            ordersUpdated = true;
+            const preservedItems = items.map((it: any) => {
+              if (String(it.product_id) !== String(p.id)) return it;
+              const preservedName = it.product_name || it.product?.name || p.name;
+              const preservedSku = it.sku_code || it.product?.sku_code || p.sku_code;
+              return {
+                ...it,
+                product_name: preservedName,
+                sku_code: preservedSku,
+                product: {
+                  ...(it.product || {}),
+                  id: p.id,
+                  name: preservedName,
+                  sku_code: preservedSku,
+                  is_active: false,
+                },
+              };
+            });
+            return {
+              ...ord,
+              order_items: preservedItems,
+              items: preservedItems,
+            };
+          }
+          return ord;
+        });
+        if (ordersUpdated) {
+          setLocalData(STORAGE_KEYS.ORDERS, nextOrders);
+        }
+      } catch (err) {
+        console.warn("Historical order product snapshot preservation notice:", err);
+      }
+
+      window.dispatchEvent(new Event("sales_erp_storage_update"));
+      dispatchGlobalStateUpdate({ type: "product_deleted", recordId: p.id });
+
+      toast.success(
+        softDeleted
+          ? "Product archived (original product name preserved on historical invoices)"
+          : t("deleted")
+      );
     } catch (err: any) {
       console.error("Supabase product delete exception:", err);
       toast.error(`Failed to delete product: ${err?.message || "Server error"}`);
-      return;
+    } finally {
+      setDeletingProductId(null);
     }
-
-    // 3. Persist deletion in deleted IDs tombstone set ONLY after DB confirmed
-    saveDeletedId(STORAGE_KEYS.DELETED_PRODUCTS, p.id);
-
-    // 4. Update state and localStorage for products & inventory
-    setProducts((prev) => {
-      const updated = prev.filter((item) => item.id !== p.id);
-      setLocalData(STORAGE_KEYS.PRODUCTS, updated);
-      return updated;
-    });
-    try {
-      const localInv = getLocalData<any[]>(STORAGE_KEYS.INVENTORY, []);
-      if (Array.isArray(localInv) && localInv.some((inv) => String(inv.product_id) === String(p.id))) {
-        setLocalData(
-          STORAGE_KEYS.INVENTORY,
-          localInv.filter((inv) => String(inv.product_id) !== String(p.id))
-        );
-      }
-    } catch {
-      // ignore local inventory cleanup errors
-    }
-
-    // 5. Preserve original product name & SKU snapshots on all historical local orders (DEL-06)
-    try {
-      const currentOrders = getOrders();
-      let ordersUpdated = false;
-      const nextOrders = currentOrders.map((ord: any) => {
-        const items = ord.order_items || ord.items;
-        if (Array.isArray(items) && items.some((it: any) => String(it.product_id) === String(p.id))) {
-          ordersUpdated = true;
-          const preservedItems = items.map((it: any) => {
-            if (String(it.product_id) !== String(p.id)) return it;
-            const preservedName = it.product_name || it.product?.name || p.name;
-            const preservedSku = it.sku_code || it.product?.sku_code || p.sku_code;
-            return {
-              ...it,
-              product_name: preservedName,
-              sku_code: preservedSku,
-              product: {
-                ...(it.product || {}),
-                id: p.id,
-                name: preservedName,
-                sku_code: preservedSku,
-                is_active: false,
-              },
-            };
-          });
-          return {
-            ...ord,
-            order_items: preservedItems,
-            items: preservedItems,
-          };
-        }
-        return ord;
-      });
-      if (ordersUpdated) {
-        setLocalData(STORAGE_KEYS.ORDERS, nextOrders);
-      }
-    } catch (err) {
-      console.warn("Historical order product snapshot preservation notice:", err);
-    }
-
-    window.dispatchEvent(new Event("sales_erp_storage_update"));
-    dispatchGlobalStateUpdate({ type: "product_deleted", recordId: p.id });
-
-    toast.success(
-      softDeleted
-        ? "Product archived (original product name preserved on historical invoices)"
-        : t("deleted")
-    );
   }
 
   async function handleSaveProduct(productData?: ProductFormData) {
+    if (saving) return;
     if (!canManageProducts) {
       toast.error("You do not have permission to manage products.");
       return;
@@ -939,6 +941,7 @@ export function ProductsPage() {
   }
 
   async function handleCreateCategory() {
+    if (savingCat) return;
     const catName = canonicalizeCategoryName(newCatName);
     if (!catName) {
       toast.error("Category name required");
@@ -1005,7 +1008,7 @@ export function ProductsPage() {
   }
 
   async function handleUpdateCategory() {
-    if (!editingCat) return;
+    if (!editingCat || savingCat) return;
     const catName = canonicalizeCategoryName(newCatName);
     if (!catName) {
       toast.error("Category name required");

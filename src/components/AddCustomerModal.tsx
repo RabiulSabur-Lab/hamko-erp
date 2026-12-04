@@ -519,6 +519,7 @@ export function AddCustomerModal({
     if (e && typeof e.preventDefault === "function") {
       e.preventDefault();
     }
+    if (saving) return;
     const outletName = (form.outlet_name || form.name || "").trim();
     if (!outletName) {
       toast.error("Outlet Name is required");
@@ -559,6 +560,17 @@ export function AddCustomerModal({
         form.status === "Inactive" || form.is_active === false ? "Inactive" : "Active";
       const finalIsActive = finalStatus === "Active";
 
+      const rawLat = form.latitude !== null && form.latitude !== undefined && String(form.latitude).trim() !== "" ? Number(form.latitude) : null;
+      const rawLng = form.longitude !== null && form.longitude !== undefined && String(form.longitude).trim() !== "" ? Number(form.longitude) : null;
+      if (rawLat !== null && (!Number.isFinite(rawLat) || rawLat < -90 || rawLat > 90)) {
+        toast.error("Latitude must be a valid number between -90 and 90");
+        return;
+      }
+      if (rawLng !== null && (!Number.isFinite(rawLng) || rawLng < -180 || rawLng > 180)) {
+        toast.error("Longitude must be a valid number between -180 and 180");
+        return;
+      }
+
       const payload: Partial<Customer> = {
         name: outletName,
         outlet_name: outletName,
@@ -570,8 +582,8 @@ export function AddCustomerModal({
         alt_phone: altPhone || null,
         address: form.address?.trim() || null,
         postal_code: form.postal_code?.trim() || null,
-        latitude: form.latitude !== null && form.latitude !== undefined && !isNaN(Number(form.latitude)) ? Number(form.latitude) : null,
-        longitude: form.longitude !== null && form.longitude !== undefined && !isNaN(Number(form.longitude)) ? Number(form.longitude) : null,
+        latitude: rawLat,
+        longitude: rawLng,
         trade_license_number: form.trade_license_number?.trim() || null,
         opening_balance: r2(Number(form.opening_balance) || 0),
         current_due: r2(Number(form.current_due) || 0),
@@ -705,18 +717,22 @@ export function AddCustomerModal({
           }
         }
 
-        // Recalculate customer ledger to ensure due reflects new opening balance & orders/collections
-        getCustomerLedgerDetails(customerId, undefined, undefined, { persist: true });
+        // Recalculate customer ledger to ensure due reflects opening balance + orders - collections (CRUD-05: never overwrite with stale form due)
+        const recomputedLedger = getCustomerLedgerDetails(customerId, undefined, undefined, { persist: true });
+        const authoritativeCurrentDue = r2(Number(recomputedLedger.currentDue ?? payload.current_due ?? 0));
+        const authoritativeDueStatus: "Clear" | "Partial" | "Overdue" =
+          authoritativeCurrentDue > 0 ? "Partial" : "Clear";
 
         // 5. Remote Supabase persistence BEFORE invoking onSaved/loadData so cloud sync never races with stale notes
-        let finalRecord: Customer = updatedRecord;
+        let finalRecord: Customer = {
+          ...updatedRecord,
+          current_due: authoritativeCurrentDue,
+          due_status: authoritativeDueStatus,
+        };
         try {
           const validCustType = ["Dealer", "Retailer", "Wholesale"].includes(String(payload.customer_type || ""))
             ? String(payload.customer_type)
             : "Retailer";
-          const validDueStatus = ["Clear", "Overdue", "Partial"].includes(String(payload.due_status))
-            ? payload.due_status
-            : (Number(payload.current_due || 0) > 0 ? "Partial" : "Clear");
 
           // Standard Supabase customers table columns (is_active is boolean; notes holds metadata tags incl. Security Cheque)
           const supabasePayload: Record<string, any> = {
@@ -728,8 +744,8 @@ export function AddCustomerModal({
             city: finalArea || null,
             trade_license_number: payload.trade_license_number || null,
             opening_balance: Number(payload.opening_balance ?? 0),
-            current_due: Number(payload.current_due ?? 0),
-            due_status: validDueStatus,
+            current_due: authoritativeCurrentDue,
+            due_status: authoritativeDueStatus,
             notes: combinedNotes,
             latitude: payload.latitude ?? null,
             longitude: payload.longitude ?? null,

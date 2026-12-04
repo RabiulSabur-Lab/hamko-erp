@@ -422,23 +422,8 @@ async function renderElementToPdfBytes(
   document.body.appendChild(stage);
 
   try {
-    // Wait for embedded logos/images to finish decoding before canvas snapshot
-    const images = Array.from(clone.querySelectorAll("img"));
-    await Promise.all(
-      images.map(
-        (img) =>
-          new Promise<void>((resolve) => {
-            if (img.complete) {
-              resolve();
-              return;
-            }
-            const done = () => resolve();
-            img.addEventListener("load", done, { once: true });
-            img.addEventListener("error", done, { once: true });
-            setTimeout(done, 1200);
-          }),
-      ),
-    );
+    // Wait for embedded logos/images to finish loading & decoding before canvas snapshot
+    await waitForImagesLoaded(clone, 2500);
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 
     const arrayBuf = (await html2pdf()
@@ -465,6 +450,77 @@ async function renderElementToPdfBytes(
       stage.parentNode.removeChild(stage);
     }
   }
+}
+
+/**
+ * Waits for every <img> inside `container` to finish loading and decoding before
+ * invoking `html2canvas` PDF generation or `window.print()` (CRUD-11).
+ */
+async function waitForImagesLoaded(container: ParentNode, timeoutMs = 2500): Promise<void> {
+  const images = Array.from(container.querySelectorAll("img"));
+  if (images.length === 0) return;
+
+  await Promise.all(
+    images.map(
+      (img) =>
+        new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          };
+          const timer = setTimeout(finish, timeoutMs);
+
+          const decodeAndFinish = () => {
+            if (typeof img.decode === "function") {
+              img.decode().catch(() => null).finally(() => {
+                clearTimeout(timer);
+                finish();
+              });
+            } else {
+              clearTimeout(timer);
+              finish();
+            }
+          };
+
+          if (img.complete) {
+            if (img.naturalWidth > 0) {
+              decodeAndFinish();
+              return;
+            }
+            // If primary logo failed before clone mounted, apply fallback logo and wait for it
+            if (img.getAttribute("src") === "/logo.png" && !img.dataset.fallbackApplied) {
+              img.dataset.fallbackApplied = "1";
+              img.addEventListener("load", decodeAndFinish, { once: true });
+              img.addEventListener("error", () => { clearTimeout(timer); finish(); }, { once: true });
+              img.src = "/Hamko.png";
+              return;
+            }
+            clearTimeout(timer);
+            finish();
+            return;
+          }
+
+          img.addEventListener("load", decodeAndFinish, { once: true });
+          img.addEventListener(
+            "error",
+            () => {
+              if (img.getAttribute("src") === "/logo.png" && !img.dataset.fallbackApplied) {
+                img.dataset.fallbackApplied = "1";
+                img.addEventListener("load", decodeAndFinish, { once: true });
+                img.addEventListener("error", () => { clearTimeout(timer); finish(); }, { once: true });
+                img.src = "/Hamko.png";
+                return;
+              }
+              clearTimeout(timer);
+              finish();
+            },
+            { once: true },
+          );
+        }),
+    ),
+  );
 }
 
 /**
@@ -579,6 +635,10 @@ export async function printElementOrDocument(options: CrossPlatformPrintOptions 
 
   // Desktop browsers with native print support
   if (!isMobileEnvironment() && typeof window.print === "function") {
+    const printTarget = elementId ? document.getElementById(elementId) : null;
+    if (printTarget) {
+      await waitForImagesLoaded(printTarget, 2000);
+    }
     if (bodyPrintClass) {
       document.body.classList.add(bodyPrintClass);
       const cleanup = () => {

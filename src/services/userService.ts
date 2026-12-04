@@ -13,7 +13,43 @@ import {
 } from "@/utils/localStore";
 import { TTL } from "@/lib/storageManager";
 
-export type SystemRole = "super_admin" | "sales_officer";
+export type SystemRole =
+  | "super_admin"
+  | "admin"
+  | "sales_manager"
+  | "accountant"
+  | "distributor"
+  | "sales_officer";
+
+/**
+ * Normalizes any raw role or role_name into canonical SystemRole + display label
+ * without ever silently demoting Sales Manager, Accountant, Distributor, or Admin roles (CRUD-06).
+ */
+export function normalizeSystemRole(raw?: string | null): { role: SystemRole; role_name: string } {
+  const clean = String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]+/g, "");
+  if (clean === "superadmin" || clean.includes("superadmin")) {
+    return { role: "super_admin", role_name: "Super Admin" };
+  }
+  if (clean === "admin") {
+    return { role: "admin", role_name: "Admin" };
+  }
+  if (clean === "salesmanager" || clean.includes("manager")) {
+    return { role: "sales_manager", role_name: "Sales Manager" };
+  }
+  if (clean === "accountant" || clean.includes("account")) {
+    return { role: "accountant", role_name: "Accountant" };
+  }
+  if (clean === "distributor" || clean.includes("distribut")) {
+    return { role: "distributor", role_name: "Distributor" };
+  }
+  if (clean.includes("admin")) {
+    return { role: "super_admin", role_name: "Super Admin" };
+  }
+  return { role: "sales_officer", role_name: "Sales Officer" };
+}
 
 export interface ManagedUser {
   id: string;
@@ -457,18 +493,9 @@ export function normalizeManagedUserRecord(raw: any): ManagedUser | null {
   if (!rawId && !rawEmail) return null;
 
   const resolvedId = isPlaceholderUUID(rawId) ? normalizeUserId(rawId, rawEmail) : rawId;
-  const rawRoleStr = String(raw.role_name || raw.roleName || raw.role || "")
-    .trim()
-    .toLowerCase()
-    .replace(/[\s_-]+/g, "");
-  const isSuperAdmin = rawRoleStr.includes("admin");
-  const normalizedRole: SystemRole = isSuperAdmin ? "super_admin" : "sales_officer";
-  const normalizedRoleName =
-    raw.role_name && ["Super Admin", "Sales Manager", "Sales Officer", "Distributor", "Accountant"].includes(raw.role_name)
-      ? raw.role_name
-      : isSuperAdmin
-        ? "Super Admin"
-        : "Sales Officer";
+  const { role: normalizedRole, role_name: normalizedRoleName } = normalizeSystemRole(
+    raw.role_name || raw.roleName || raw.role,
+  );
 
   const fullName =
     String(raw.full_name || raw.fullName || raw.name || "").trim() ||
@@ -916,15 +943,16 @@ export async function fetchManagedUsers(): Promise<ManagedUser[]> {
         if (!existingIds.has(resolvedId) && (!lowerEmail || !existingEmails.has(lowerEmail))) {
           existingIds.add(resolvedId);
           if (lowerEmail) existingEmails.add(lowerEmail);
-          const rawRole = (u.role_name || u.role || "").toLowerCase().replace(/[\s_-]+/g, "");
-          const normalizedRole: SystemRole = rawRole.includes("admin") ? "super_admin" : "sales_officer";
+          const { role: normalizedRole, role_name: normalizedRoleName } = normalizeSystemRole(
+            u.role_name || u.role,
+          );
           remoteList.push({
             id: resolvedId,
             email: u.email,
-            full_name: u.full_name || u.name || "User",
+            full_name: u.full_name || u.name || (u.email ? String(u.email).split("@")[0] : "User"),
             phone: u.phone || null,
             role: normalizedRole,
-            role_name: u.role_name || (normalizedRole === "super_admin" ? "Super Admin" : "Sales Officer"),
+            role_name: normalizedRoleName,
             is_active: u.is_active ?? true,
             created_at: u.created_at || new Date().toISOString(),
             updated_at: u.updated_at,
@@ -955,7 +983,7 @@ export async function updateManagedUser(
   },
   currentAuthUser?: any
 ): Promise<{ success: boolean; user: ManagedUser; warning?: string; credentialsUpdated?: boolean }> {
-  const roleLabel = updates.role === "super_admin" ? "Super Admin" : "Sales Officer";
+  const { role: canonicalRole, role_name: roleLabel } = normalizeSystemRole(updates.role);
   const now = new Date().toISOString();
 
   // Ensure unique ID is maintained (or normalized if legacy placeholder)
@@ -982,7 +1010,7 @@ export async function updateManagedUser(
     email: updates.email,
     password: updates.newPassword,
     full_name: updates.fullName,
-    role: updates.role,
+    role: canonicalRole,
     role_name: roleLabel,
     is_active: updates.is_active,
     oldEmail: editingUser.email,
@@ -1031,7 +1059,7 @@ export async function updateManagedUser(
     email: updates.email.trim().toLowerCase(),
     full_name: updates.fullName.trim(),
     phone: updates.phone ? updates.phone.trim() : null,
-    role: updates.role,
+    role: canonicalRole,
     role_name: roleLabel,
     is_active: updates.is_active,
     updated_at: now,
@@ -1190,8 +1218,7 @@ export async function createManagedUser(formData: {
   const email = formData.email.trim().toLowerCase();
   const phone = formData.phone.trim();
   const password = formData.password.trim();
-  const role: SystemRole = formData.role === "super_admin" ? "super_admin" : "sales_officer";
-  const roleLabel = role === "super_admin" ? "Super Admin" : "Sales Officer";
+  const { role, role_name: roleLabel } = normalizeSystemRole(formData.role);
   const now = new Date().toISOString();
 
   // If this email was previously deleted/tombstoned, untombstone it
@@ -1314,15 +1341,8 @@ export function updatePasswordByEmail(_email: string, _newPassword: string): boo
 export async function fetchActiveSalesOfficers(): Promise<ManagedUser[]> {
   const all: ManagedUser[] = await fetchManagedUsers();
   const filtered = all.filter((u: ManagedUser) => {
-    const rawRole = (u.role_name || u.role || "").toLowerCase().replace(/[\s_-]+/g, "");
-    return (
-      (u.is_active ?? true) &&
-      (rawRole === "salesofficer" ||
-        rawRole === "salesrep" ||
-        rawRole.includes("officer") ||
-        rawRole.includes("rep") ||
-        (!rawRole.includes("admin") && rawRole !== "accountant"))
-    );
+    const { role } = normalizeSystemRole(u.role_name || u.role);
+    return (u.is_active ?? true) && (role === "sales_officer" || role === "sales_manager");
   });
 
   return filtered.length > 0
@@ -1336,15 +1356,8 @@ export async function fetchActiveSalesOfficers(): Promise<ManagedUser[]> {
 export function getLocalSalesOfficers(): ManagedUser[] {
   const localUsers = getStoredUsers();
   const officers = localUsers.filter((u: ManagedUser) => {
-    const rawRole = (u.role_name || u.role || "").toLowerCase().replace(/[\s_-]+/g, "");
-    return (
-      (u.is_active ?? true) &&
-      (rawRole === "salesofficer" ||
-        rawRole === "salesrep" ||
-        rawRole.includes("officer") ||
-        rawRole.includes("rep") ||
-        (!rawRole.includes("admin") && rawRole !== "accountant"))
-    );
+    const { role } = normalizeSystemRole(u.role_name || u.role);
+    return (u.is_active ?? true) && (role === "sales_officer" || role === "sales_manager");
   });
   if (officers.length > 0) return officers;
   return DEFAULT_SYSTEM_USERS.filter((u) => u.role === "sales_officer");

@@ -569,7 +569,13 @@ export function getLocalData<T = any>(key: string, defaultValue?: T): T {
   }
 }
 
-export function setLocalData<T = any>(key: string, value: T, ttlMs?: number | null, silent = false): void {
+export function setLocalData<T = any>(
+  key: string,
+  value: T,
+  ttlMs?: number | null,
+  silent = false,
+  broadcastToCloudDevices = true,
+): void {
   if (typeof window === "undefined" || !window.localStorage) return;
   try {
     let sanitizedValue = value;
@@ -591,7 +597,9 @@ export function setLocalData<T = any>(key: string, value: T, ttlMs?: number | nu
       try {
         window.dispatchEvent(new CustomEvent('sales_erp_storage_update', { detail: { key } }));
         broadcastCrossTabSync({ key, detail: { key } });
-        broadcastCrossDeviceRealtimeMutation({ type: key });
+        if (broadcastToCloudDevices) {
+          broadcastCrossDeviceRealtimeMutation({ type: key });
+        }
       } catch {
         // ignore
       } finally {
@@ -2141,7 +2149,7 @@ export function encodeCustomerNotesFromRecord(cust: any): string | null {
  */
 export function mergeAndEnrichCustomers(
   remoteCustomers: Customer[],
-  options?: { persist?: boolean; incremental?: boolean },
+  options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): Customer[] {
   const deletedCustomerIds = getDeletedIds(STORAGE_KEYS.DELETED_CUSTOMERS);
   const validRemote: Customer[] = (Array.isArray(remoteCustomers) ? remoteCustomers : []).filter(
@@ -2149,7 +2157,10 @@ export function mergeAndEnrichCustomers(
   );
   const remoteIdSet = new Set<string>(validRemote.map((c: Customer) => String(c.id)));
   const currentLocal: Customer[] = getCustomers().filter((c) => !deletedCustomerIds.has(c.id));
-  const localNotOnRemote = currentLocal.filter((lc: Customer) => !remoteIdSet.has(String(lc.id)));
+  // SYNC-01: Retain ONLY genuinely unsynced offline local customers; evict cloud-deleted records
+  const localNotOnRemote = currentLocal.filter(
+    (lc: Customer) => !remoteIdSet.has(String(lc.id)) && isPendingOfflineRecord(lc),
+  );
 
   const localMap = new Map<string, Customer>(currentLocal.map((c: Customer) => [String(c.id), c]));
   const enrichedRemote: Customer[] = validRemote.map((rc: Customer) => {
@@ -2282,7 +2293,7 @@ export function mergeAndEnrichCustomers(
       (a.outlet_name || a.name || "").localeCompare(b.outlet_name || b.name || "")
     );
     if (options?.persist !== false) {
-      setLocalData(STORAGE_KEYS.CUSTOMERS, result, null, false);
+      setLocalData(STORAGE_KEYS.CUSTOMERS, result, null, Boolean(options?.silent), false);
     }
     return result;
   }
@@ -2292,7 +2303,7 @@ export function mergeAndEnrichCustomers(
   );
 
   if (options?.persist !== false) {
-    setLocalData(STORAGE_KEYS.CUSTOMERS, merged, null, false);
+    setLocalData(STORAGE_KEYS.CUSTOMERS, merged, null, Boolean(options?.silent), false);
   }
   return merged;
 }
@@ -2304,7 +2315,7 @@ export function mergeAndEnrichCustomers(
  */
 export function reconcileOrdersWithRemote(
   remoteOrders: Order[],
-  options?: { persist?: boolean; maxCache?: number; incremental?: boolean },
+  options?: { persist?: boolean; maxCache?: number; incremental?: boolean; silent?: boolean },
 ): Order[] {
   const deletedOrderIds = getDeletedIds(STORAGE_KEYS.DELETED_ORDERS);
   const currentLocal = getOrders().filter((o) => Boolean(o && o.id) && !deletedOrderIds.has(o.id));
@@ -2371,7 +2382,7 @@ export function reconcileOrdersWithRemote(
       excludeCancelled: false,
     }) as Order[];
     if (options?.persist !== false) {
-      setLocalData(STORAGE_KEYS.ORDERS, result, null, false);
+      setLocalData(STORAGE_KEYS.ORDERS, result, null, Boolean(options?.silent), false);
     }
     return result;
   }
@@ -2383,6 +2394,7 @@ export function reconcileOrdersWithRemote(
 
   const localNotOnRemote = currentLocal.filter(
     (lo) =>
+      isPendingOfflineRecord(lo) &&
       !remoteIdSet.has(String(lo.id)) &&
       (!lo.order_number || !remoteNumSet.has(String(lo.order_number).trim().toUpperCase()))
   );
@@ -2395,7 +2407,7 @@ export function reconcileOrdersWithRemote(
   ) as Order[];
 
   if (options?.persist !== false) {
-    setLocalData(STORAGE_KEYS.ORDERS, reconciled, null, false);
+    setLocalData(STORAGE_KEYS.ORDERS, reconciled, null, Boolean(options?.silent), false);
   }
   return reconciled;
 }
@@ -2407,7 +2419,7 @@ export function reconcileOrdersWithRemote(
  */
 export function reconcileCollectionsWithRemote(
   remoteCols: Collection[],
-  options?: { persist?: boolean; maxCache?: number; incremental?: boolean },
+  options?: { persist?: boolean; maxCache?: number; incremental?: boolean; silent?: boolean },
 ): Collection[] {
   const deletedColIds = getDeletedIds(STORAGE_KEYS.DELETED_COLLECTIONS);
   const currentLocal = getCollections().filter((c) => Boolean(c && c.id) && !deletedColIds.has(c.id));
@@ -2457,7 +2469,7 @@ export function reconcileCollectionsWithRemote(
     });
     const result = deduplicateCollections(Array.from(map.values()));
     if (options?.persist !== false) {
-      setLocalData(STORAGE_KEYS.COLLECTIONS, result, null, false);
+      setLocalData(STORAGE_KEYS.COLLECTIONS, result, null, Boolean(options?.silent), false);
     }
     return result;
   }
@@ -2469,6 +2481,7 @@ export function reconcileCollectionsWithRemote(
 
   const localNotOnRemote = currentLocal.filter(
     (lc) =>
+      isPendingOfflineRecord(lc) &&
       !remoteIdSet.has(String(lc.id)) &&
       (!lc.collection_number || !remoteColNumSet.has(String(lc.collection_number).trim().toUpperCase()))
   );
@@ -2478,7 +2491,7 @@ export function reconcileCollectionsWithRemote(
   );
 
   if (options?.persist !== false) {
-    setLocalData(STORAGE_KEYS.COLLECTIONS, reconciled, null, false);
+    setLocalData(STORAGE_KEYS.COLLECTIONS, reconciled, null, Boolean(options?.silent), false);
   }
   return reconciled;
 }
@@ -2489,7 +2502,7 @@ export function reconcileCollectionsWithRemote(
  */
 export function reconcileProductsWithRemote(
   remoteProducts: Product[],
-  options?: { persist?: boolean; incremental?: boolean },
+  options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): Product[] {
   const deletedProdIds = getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS);
   const localProds = getProducts().filter(
@@ -2581,7 +2594,7 @@ export function reconcileProductsWithRemote(
     });
     const result = Array.from(map.values()).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
     if (options?.persist !== false) {
-      setLocalData(STORAGE_KEYS.PRODUCTS, result, null, false);
+      setLocalData(STORAGE_KEYS.PRODUCTS, result, null, Boolean(options?.silent), false);
     }
     return result;
   }
@@ -2600,7 +2613,7 @@ export function reconcileProductsWithRemote(
 
   const reconciled = [...localNotOnRemote, ...validRemote].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
   if (options?.persist !== false) {
-    setLocalData(STORAGE_KEYS.PRODUCTS, reconciled, null, false);
+    setLocalData(STORAGE_KEYS.PRODUCTS, reconciled, null, Boolean(options?.silent), false);
   }
   return reconciled;
 }
@@ -2610,7 +2623,7 @@ export function reconcileProductsWithRemote(
  */
 export function reconcileCategoriesWithRemote(
   remoteCats: Category[],
-  options?: { persist?: boolean; incremental?: boolean },
+  options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): Category[] {
   const currentLocal = getLocalData<Category[]>(STORAGE_KEYS.CATEGORIES, []);
   const validRemote = (Array.isArray(remoteCats) ? remoteCats : []).filter((c) => Boolean(c && c.id));
@@ -2634,7 +2647,7 @@ export function reconcileCategoriesWithRemote(
     }
     const result = Array.from(map.values()).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
     if (options?.persist !== false) {
-      setLocalData(STORAGE_KEYS.CATEGORIES, result, null, false);
+      setLocalData(STORAGE_KEYS.CATEGORIES, result, null, Boolean(options?.silent), false);
     }
     return result;
   }
@@ -2650,7 +2663,7 @@ export function reconcileCategoriesWithRemote(
   );
   const reconciled = [...localNotOnRemote, ...validRemote].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
   if (options?.persist !== false) {
-    setLocalData(STORAGE_KEYS.CATEGORIES, reconciled, null, false);
+    setLocalData(STORAGE_KEYS.CATEGORIES, reconciled, null, Boolean(options?.silent), false);
   }
   return reconciled;
 }
@@ -2660,7 +2673,7 @@ export function reconcileCategoriesWithRemote(
  */
 export function reconcileExpensesWithRemote(
   remoteExp: Expense[],
-  options?: { persist?: boolean; incremental?: boolean },
+  options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): Expense[] {
   const deletedExpIds = getDeletedIds(STORAGE_KEYS.DELETED_EXPENSES);
   const currentLocal = getLocalData<Expense[]>(STORAGE_KEYS.EXPENSES, []).filter(
@@ -2685,7 +2698,7 @@ export function reconcileExpensesWithRemote(
       (a, b) => new Date(b.expense_date || b.created_at || 0).getTime() - new Date(a.expense_date || a.created_at || 0).getTime(),
     );
     if (options?.persist !== false) {
-      setLocalData(STORAGE_KEYS.EXPENSES, result, null, false);
+      setLocalData(STORAGE_KEYS.EXPENSES, result, null, Boolean(options?.silent), false);
     }
     return result;
   }
@@ -2698,7 +2711,7 @@ export function reconcileExpensesWithRemote(
     (a, b) => new Date(b.expense_date || b.created_at || 0).getTime() - new Date(a.expense_date || a.created_at || 0).getTime(),
   );
   if (options?.persist !== false) {
-    setLocalData(STORAGE_KEYS.EXPENSES, reconciled, null, false);
+    setLocalData(STORAGE_KEYS.EXPENSES, reconciled, null, Boolean(options?.silent), false);
     reconstructProcurementFromCloudData(undefined, reconciled);
   }
   return reconciled;
@@ -2709,7 +2722,7 @@ export function reconcileExpensesWithRemote(
  */
 export function reconcileVisitsWithRemote(
   remoteVisits: Visit[],
-  options?: { persist?: boolean; incremental?: boolean },
+  options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): Visit[] {
   const deletedVisitIds = getDeletedIds(STORAGE_KEYS.DELETED_VISITS);
   const currentLocal = getLocalData<Visit[]>(STORAGE_KEYS.VISITS, []).filter(
@@ -2734,7 +2747,7 @@ export function reconcileVisitsWithRemote(
       (a, b) => new Date(b.visit_date || b.created_at || 0).getTime() - new Date(a.visit_date || a.created_at || 0).getTime(),
     );
     if (options?.persist !== false) {
-      setLocalData(STORAGE_KEYS.VISITS, result, null, false);
+      setLocalData(STORAGE_KEYS.VISITS, result, null, Boolean(options?.silent), false);
     }
     return result;
   }
@@ -2747,7 +2760,7 @@ export function reconcileVisitsWithRemote(
     (a, b) => new Date(b.visit_date || b.created_at || 0).getTime() - new Date(a.visit_date || a.created_at || 0).getTime(),
   );
   if (options?.persist !== false) {
-    setLocalData(STORAGE_KEYS.VISITS, reconciled, null, false);
+    setLocalData(STORAGE_KEYS.VISITS, reconciled, null, Boolean(options?.silent), false);
   }
   return reconciled;
 }
@@ -2757,7 +2770,7 @@ export function reconcileVisitsWithRemote(
  */
 export function reconcileAreasWithRemote(
   remoteTerritories: any[],
-  options?: { persist?: boolean; incremental?: boolean },
+  options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): Area[] {
   const deletedAreaIds = getDeletedIds(STORAGE_KEYS.DELETED_AREAS);
   const currentLocal = getLocalData<Area[]>(STORAGE_KEYS.AREAS, []).filter(
@@ -2800,7 +2813,7 @@ export function reconcileAreasWithRemote(
     }
     const result = Array.from(map.values()).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
     if (options?.persist !== false) {
-      setLocalData(STORAGE_KEYS.AREAS, result, null, false);
+      setLocalData(STORAGE_KEYS.AREAS, result, null, Boolean(options?.silent), false);
     }
     return result;
   }
@@ -2811,6 +2824,7 @@ export function reconcileAreasWithRemote(
     .filter(
       (la) =>
         la &&
+        isPendingOfflineRecord(la) &&
         !remoteIdSet.has(String(la.id)) &&
         !remoteNameSet.has(la.name.trim().toLowerCase()),
     )
@@ -2820,7 +2834,7 @@ export function reconcileAreasWithRemote(
     }));
   const reconciled = [...localNotOnRemote, ...validRemote].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
   if (options?.persist !== false) {
-    setLocalData(STORAGE_KEYS.AREAS, reconciled, null, false);
+    setLocalData(STORAGE_KEYS.AREAS, reconciled, null, Boolean(options?.silent), false);
   }
   return reconciled;
 }
@@ -2830,7 +2844,7 @@ export function reconcileAreasWithRemote(
  */
 export function reconcileInventoryWithRemote(
   remoteInv: any[],
-  options?: { persist?: boolean; incremental?: boolean },
+  options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): any[] {
   const currentLocal = getLocalData<any[]>(STORAGE_KEYS.INVENTORY, []);
   const validRemote = (Array.isArray(remoteInv) ? remoteInv : []).filter((i) => Boolean(i && (i.id || i.product_id)));
@@ -2857,7 +2871,7 @@ export function reconcileInventoryWithRemote(
   }
   const result = Array.from(map.values());
   if (options?.persist !== false) {
-    setLocalData(STORAGE_KEYS.INVENTORY, result, null, false);
+    setLocalData(STORAGE_KEYS.INVENTORY, result, null, Boolean(options?.silent), false);
   }
   return result;
 }
@@ -2867,7 +2881,7 @@ export function reconcileInventoryWithRemote(
  */
 export function reconcileSuppliersWithRemote(
   remoteSuppliers: Supplier[],
-  options?: { persist?: boolean; incremental?: boolean },
+  options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): Supplier[] {
   const currentLocal = getSuppliers();
   const localByName = new Map<string, Supplier>();
@@ -2921,7 +2935,7 @@ export function reconcileSuppliersWithRemote(
     }
     const result = Array.from(map.values());
     if (options?.persist !== false) {
-      setLocalData(STORAGE_KEYS.SUPPLIERS, result, null, false);
+      setLocalData(STORAGE_KEYS.SUPPLIERS, result, null, Boolean(options?.silent), false);
     }
     return result;
   }
@@ -2939,7 +2953,7 @@ export function reconcileSuppliersWithRemote(
   const reconciled = [...localNotOnRemote, ...validRemote];
   const finalResult = reconciled.length > 0 ? reconciled : DEFAULT_SUPPLIERS;
   if (options?.persist !== false) {
-    setLocalData(STORAGE_KEYS.SUPPLIERS, finalResult, null, false);
+    setLocalData(STORAGE_KEYS.SUPPLIERS, finalResult, null, Boolean(options?.silent), false);
   }
   return finalResult;
 }
@@ -2949,7 +2963,7 @@ export function reconcileSuppliersWithRemote(
  */
 export function reconcilePurchaseInvoicesWithRemote(
   remoteInvoices: PurchaseInvoice[],
-  options?: { persist?: boolean; incremental?: boolean },
+  options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): PurchaseInvoice[] {
   const deletedInvKeys = getDeletedIds(STORAGE_KEYS.DELETED_PURCHASE_INVOICES);
   const isDeletedInvoice = (inv: any): boolean => {
@@ -2996,7 +3010,7 @@ export function reconcilePurchaseInvoicesWithRemote(
       (a, b) => new Date(b.invoice_date || b.created_at || 0).getTime() - new Date(a.invoice_date || a.created_at || 0).getTime(),
     );
     if (options?.persist !== false) {
-      setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, result, null, false);
+      setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, result, null, Boolean(options?.silent), false);
     }
     return result;
   }
@@ -3009,7 +3023,7 @@ export function reconcilePurchaseInvoicesWithRemote(
     (a, b) => new Date(b.invoice_date || b.created_at || 0).getTime() - new Date(a.invoice_date || a.created_at || 0).getTime(),
   );
   if (options?.persist !== false) {
-    setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, reconciled, null, false);
+    setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, reconciled, null, Boolean(options?.silent), false);
   }
   return reconciled;
 }
@@ -3019,7 +3033,7 @@ export function reconcilePurchaseInvoicesWithRemote(
  */
 export function reconcileSupplierPaymentsWithRemote(
   remotePayments: SupplierPayment[],
-  options?: { persist?: boolean; incremental?: boolean },
+  options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): SupplierPayment[] {
   const deletedPayKeys = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS);
   const isDeletedPayment = (pay: any): boolean => {
@@ -3081,7 +3095,7 @@ export function reconcileSupplierPaymentsWithRemote(
       (a, b) => new Date(b.payment_date || b.created_at || 0).getTime() - new Date(a.payment_date || a.created_at || 0).getTime(),
     );
     if (options?.persist !== false) {
-      setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, result, null, false);
+      setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, result, null, Boolean(options?.silent), false);
     }
     return result;
   }
@@ -3094,7 +3108,7 @@ export function reconcileSupplierPaymentsWithRemote(
     (a, b) => new Date(b.payment_date || b.created_at || 0).getTime() - new Date(a.payment_date || a.created_at || 0).getTime(),
   );
   if (options?.persist !== false) {
-    setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, reconciled, null, false);
+    setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, reconciled, null, Boolean(options?.silent), false);
   }
   return reconciled;
 }
@@ -3104,7 +3118,7 @@ export function reconcileSupplierPaymentsWithRemote(
  */
 export function reconcileSalesTargetsWithRemote(
   remoteTargets: any[],
-  options?: { persist?: boolean; incremental?: boolean },
+  options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): any[] {
   const deletedTargetIds = getDeletedIds(STORAGE_KEYS.DELETED_TARGETS);
   const currentLocal = getLocalData<any[]>(STORAGE_KEYS.TARGETS, []).filter(
@@ -3127,7 +3141,7 @@ export function reconcileSalesTargetsWithRemote(
     }
     const result = Array.from(map.values());
     if (options?.persist !== false) {
-      setLocalData(STORAGE_KEYS.TARGETS, result, null, false);
+      setLocalData(STORAGE_KEYS.TARGETS, result, null, Boolean(options?.silent), false);
     }
     return result;
   }
@@ -3138,7 +3152,7 @@ export function reconcileSalesTargetsWithRemote(
   );
   const reconciled = [...localNotOnRemote, ...validRemote];
   if (options?.persist !== false) {
-    setLocalData(STORAGE_KEYS.TARGETS, reconciled, null, false);
+    setLocalData(STORAGE_KEYS.TARGETS, reconciled, null, Boolean(options?.silent), false);
   }
   return reconciled;
 }
@@ -3148,7 +3162,7 @@ export function reconcileSalesTargetsWithRemote(
  */
 export function reconcileNotificationsWithRemote(
   remoteNotifs: any[],
-  options?: { persist?: boolean; incremental?: boolean },
+  options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): any[] {
   const deletedNotifIds = getDeletedIds(STORAGE_KEYS.DELETED_NOTIFICATIONS);
   const currentLocal = getLocalData<any[]>(STORAGE_KEYS.NOTIFICATIONS, []).filter(
@@ -3173,27 +3187,27 @@ export function reconcileNotificationsWithRemote(
       (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime(),
     );
     if (options?.persist !== false) {
-      setLocalData(STORAGE_KEYS.NOTIFICATIONS, result, null, false);
+      setLocalData(STORAGE_KEYS.NOTIFICATIONS, result, null, Boolean(options?.silent), false);
     }
     return result;
   }
 
   const remoteIdSet = new Set(validRemote.map((n) => String(n.id)));
   const localNotOnRemote = currentLocal.filter(
-    (ln) => ln && !remoteIdSet.has(String(ln.id))
+    (ln) => ln && !remoteIdSet.has(String(ln.id)) && isPendingOfflineRecord(ln),
   );
   const reconciled = [...localNotOnRemote, ...validRemote].sort(
     (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime(),
   );
   if (options?.persist !== false) {
-    setLocalData(STORAGE_KEYS.NOTIFICATIONS, reconciled, null, false);
+    setLocalData(STORAGE_KEYS.NOTIFICATIONS, reconciled, null, Boolean(options?.silent), false);
   }
   return reconciled;
 }
 
 /**
- * Normalizes a raw user record into a consistent ManagedUser object with guaranteed
- * id, email, full_name, role ("super_admin" | "sales_officer"), and role_name.
+ * Normalizes a raw user record into a consistent ManagedUser object while preserving
+ * all valid ERP roles (Super Admin, Admin, Sales Manager, Accountant, Distributor, Sales Officer) (CRUD-06).
  */
 function normalizeUserEntry(raw: any): any | null {
   if (!raw || typeof raw !== "object") return null;
@@ -3214,14 +3228,31 @@ function normalizeUserEntry(raw: any): any | null {
     .trim()
     .toLowerCase()
     .replace(/[\s_-]+/g, "");
-  const isSuperAdmin = rawRoleStr.includes("admin");
-  const normalizedRole = isSuperAdmin ? "super_admin" : "sales_officer";
-  const normalizedRoleName =
-    raw.role_name && ["Super Admin", "Sales Manager", "Sales Officer", "Distributor", "Accountant"].includes(raw.role_name)
-      ? raw.role_name
-      : isSuperAdmin
-        ? "Super Admin"
-        : "Sales Officer";
+
+  let normalizedRole: string;
+  let normalizedRoleName: string;
+  if (rawRoleStr === "superadmin" || rawRoleStr.includes("superadmin")) {
+    normalizedRole = "super_admin";
+    normalizedRoleName = "Super Admin";
+  } else if (rawRoleStr === "admin") {
+    normalizedRole = "admin";
+    normalizedRoleName = "Admin";
+  } else if (rawRoleStr === "salesmanager" || rawRoleStr.includes("manager")) {
+    normalizedRole = "sales_manager";
+    normalizedRoleName = "Sales Manager";
+  } else if (rawRoleStr === "accountant" || rawRoleStr.includes("account")) {
+    normalizedRole = "accountant";
+    normalizedRoleName = "Accountant";
+  } else if (rawRoleStr === "distributor" || rawRoleStr.includes("distribut")) {
+    normalizedRole = "distributor";
+    normalizedRoleName = "Distributor";
+  } else if (rawRoleStr.includes("admin")) {
+    normalizedRole = "super_admin";
+    normalizedRoleName = "Super Admin";
+  } else {
+    normalizedRole = "sales_officer";
+    normalizedRoleName = "Sales Officer";
+  }
 
   const fullName =
     String(raw.full_name || raw.fullName || raw.name || "").trim() ||
@@ -3250,7 +3281,7 @@ function normalizeUserEntry(raw: any): any | null {
  */
 export function reconcileUsersWithRemote(
   remoteUsers: any[],
-  options?: { persist?: boolean; incremental?: boolean },
+  options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): any[] {
   const deletedUserIds = getDeletedIds(STORAGE_KEYS.DELETED_USERS);
   const isDeletedUser = (u: any): boolean => {
@@ -3371,11 +3402,16 @@ export function reconcileUsersWithRemote(
       }
     }
 
-    // Strictly preserve all locally created users that are not yet present in remote
+    // SYNC-01: When remote returned an authoritative list, preserve ONLY pending offline local users
+    // so cloud-deleted users are cleanly evicted instead of resurrecting from stale browser cache.
     for (const lu of currentLocal) {
       const uid = String(lu.id);
       const uemail = lu.email ? String(lu.email).toLowerCase() : "";
-      if (!mergedById.has(uid) && (!uemail || !seenEmails.has(uemail))) {
+      if (
+        (validRemote.length === 0 || isPendingOfflineRecord(lu)) &&
+        !mergedById.has(uid) &&
+        (!uemail || !seenEmails.has(uemail))
+      ) {
         upsertIntoMerged(lu);
       }
     }
@@ -3386,7 +3422,7 @@ export function reconcileUsersWithRemote(
   );
 
   if (options?.persist !== false) {
-    setLocalData(STORAGE_KEYS.USERS, reconciled, null, false);
+    setLocalData(STORAGE_KEYS.USERS, reconciled, null, Boolean(options?.silent), false);
   }
   return reconciled;
 }
@@ -3396,7 +3432,7 @@ export function reconcileUsersWithRemote(
  */
 export function reconcileRoutePlanWithRemote(
   remoteRoutes: any[],
-  options?: { persist?: boolean; incremental?: boolean },
+  options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): any[] {
   const currentLocal = getLocalData<any[]>(STORAGE_KEYS.ROUTE_PLAN, []);
   const validRemote = (Array.isArray(remoteRoutes) ? remoteRoutes : []).filter(
@@ -3416,8 +3452,8 @@ export function reconcileRoutePlanWithRemote(
     }
     const result = Array.from(map.values());
     if (options?.persist !== false) {
-      setLocalData(STORAGE_KEYS.ROUTE_PLAN, result, null, false);
-      setLocalData(STORAGE_KEYS.ROUTE_VISITS, result, null, false);
+      setLocalData(STORAGE_KEYS.ROUTE_PLAN, result, null, Boolean(options?.silent), false);
+      setLocalData(STORAGE_KEYS.ROUTE_VISITS, result, null, Boolean(options?.silent), false);
     }
     return result;
   }
@@ -3439,8 +3475,8 @@ export function reconcileRoutePlanWithRemote(
   );
   const reconciled = [...filteredRemote, ...localNotOnRemote];
   if (options?.persist !== false) {
-    setLocalData(STORAGE_KEYS.ROUTE_PLAN, reconciled, null, false);
-    setLocalData(STORAGE_KEYS.ROUTE_VISITS, reconciled, null, false);
+    setLocalData(STORAGE_KEYS.ROUTE_PLAN, reconciled, null, Boolean(options?.silent), false);
+    setLocalData(STORAGE_KEYS.ROUTE_VISITS, reconciled, null, Boolean(options?.silent), false);
   }
   return reconciled;
 }
@@ -3450,7 +3486,7 @@ export function reconcileRoutePlanWithRemote(
  */
 export function reconcileHandoversWithRemote(
   remoteHandovers: any[],
-  options?: { persist?: boolean; incremental?: boolean },
+  options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): any[] {
   const currentLocal = getLocalData<any[]>(STORAGE_KEYS.HANDOVERS, []);
   const validRemote = (Array.isArray(remoteHandovers) ? remoteHandovers : []).filter(
@@ -3470,20 +3506,20 @@ export function reconcileHandoversWithRemote(
       (a, b) => new Date(b.handover_date || b.created_at || 0).getTime() - new Date(a.handover_date || a.created_at || 0).getTime(),
     );
     if (options?.persist !== false) {
-      setLocalData(STORAGE_KEYS.HANDOVERS, result, null, false);
+      setLocalData(STORAGE_KEYS.HANDOVERS, result, null, Boolean(options?.silent), false);
     }
     return result;
   }
 
   const remoteIdSet = new Set(validRemote.map((h) => String(h.id)));
   const localNotOnRemote = currentLocal.filter(
-    (lh) => lh && !remoteIdSet.has(String(lh.id)),
+    (lh) => lh && !remoteIdSet.has(String(lh.id)) && isPendingOfflineRecord(lh),
   );
   const reconciled = [...localNotOnRemote, ...validRemote].sort(
     (a, b) => new Date(b.handover_date || b.created_at || 0).getTime() - new Date(a.handover_date || a.created_at || 0).getTime(),
   );
   if (options?.persist !== false) {
-    setLocalData(STORAGE_KEYS.HANDOVERS, reconciled, null, false);
+    setLocalData(STORAGE_KEYS.HANDOVERS, reconciled, null, Boolean(options?.silent), false);
   }
   return reconciled;
 }
@@ -3493,7 +3529,7 @@ export function reconcileHandoversWithRemote(
  */
 export function reconcileStockTransactionsWithRemote(
   remoteTransactions: any[],
-  options?: { persist?: boolean; incremental?: boolean },
+  options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): any[] {
   const deletedTxKeys = getDeletedIds(STORAGE_KEYS.DELETED_STOCK_TRANSACTIONS);
   const isDeletedTx = (tx: any): boolean => {
@@ -3543,7 +3579,7 @@ export function reconcileStockTransactionsWithRemote(
   );
 
   if (options?.persist !== false) {
-    setLocalData(STORAGE_KEYS.TRANSACTIONS, result, null, false);
+    setLocalData(STORAGE_KEYS.TRANSACTIONS, result, null, Boolean(options?.silent), false);
     reconstructProcurementFromCloudData(result, undefined);
   }
   return result;
@@ -5139,25 +5175,48 @@ export interface TransactionLedgerDetail {
 export type GlobalStateUpdateDetail = TransactionLedgerDetail;
 
 let crossDeviceRealtimeChannel: any = null;
+let fallbackBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingFallbackBroadcastDetail: TransactionLedgerDetail | undefined;
 
 function broadcastCrossDeviceRealtimeMutation(detail?: TransactionLedgerDetail) {
   try {
+    if (
+      detail?.fromRemoteBroadcast === true ||
+      detail?.fromPull === true ||
+      detail?.type === "cloud_pull_completed" ||
+      detail?.type === "live_sync_forced"
+    ) {
+      return;
+    }
     if (typeof window !== "undefined" && typeof (window as any).__hamkoRealtimeBroadcast === "function") {
       void (window as any).__hamkoRealtimeBroadcast(detail);
       return;
     }
     if (!supabase?.channel) return;
-    if (!crossDeviceRealtimeChannel) {
-      crossDeviceRealtimeChannel = supabase.channel("hamko-cross-device-sync", {
-        config: { broadcast: { self: false } },
-      });
-      crossDeviceRealtimeChannel.subscribe();
+    pendingFallbackBroadcastDetail = detail;
+    if (fallbackBroadcastTimer) {
+      clearTimeout(fallbackBroadcastTimer);
     }
-    void crossDeviceRealtimeChannel.send({
-      type: "broadcast",
-      event: "erp_mutation",
-      payload: { detail: detail || { type: "mutation" }, ts: Date.now() },
-    });
+    fallbackBroadcastTimer = setTimeout(() => {
+      fallbackBroadcastTimer = null;
+      const toSend = pendingFallbackBroadcastDetail;
+      pendingFallbackBroadcastDetail = undefined;
+      try {
+        if (!crossDeviceRealtimeChannel) {
+          crossDeviceRealtimeChannel = supabase.channel("hamko-cross-device-sync", {
+            config: { broadcast: { self: false } },
+          });
+          crossDeviceRealtimeChannel.subscribe();
+        }
+        void crossDeviceRealtimeChannel.send({
+          type: "broadcast",
+          event: "erp_mutation",
+          payload: { detail: toSend || { type: "mutation" }, ts: Date.now() },
+        });
+      } catch {
+        // Ignore transient websocket broadcast errors when offline
+      }
+    }, 600);
   } catch {
     // Ignore transient websocket broadcast errors when offline
   }
@@ -7779,30 +7838,39 @@ export function saveSupplierDebitNote(data: {
 
 /**
  * Fully synchronizes and recalculates suppliers' current_payable balances and purchase invoices.
+ * Accepts `{ silent, skipCloudWrite }` so background cloud pulls recompute balances cleanly
+ * without firing redundant Supabase UPDATEs or cross-device Realtime broadcast loops (SYNC-03).
  */
-export function recalculateSupplierBalances(): void {
+export function recalculateSupplierBalances(options?: {
+  silent?: boolean;
+  skipCloudWrite?: boolean;
+}): void {
+  const isSilent = Boolean(options?.silent);
+  const skipCloudWrite = Boolean(options?.skipCloudWrite);
   const suppliers = getSuppliers();
   const rawInvoices = getLocalData<PurchaseInvoice[]>(STORAGE_KEYS.PURCHASE_INVOICES, []);
   const payments = getSupplierPayments();
 
   const updatedInvoices = calculateInvoicesWithPayments(rawInvoices, payments);
-  setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, updatedInvoices);
+  setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, updatedInvoices, null, isSilent, !isSilent);
 
   // Sync any recalculated purchase invoice paid/due/status changes to Supabase
-  updatedInvoices.forEach((inv) => {
-    const prev = rawInvoices.find((r) => r.id === inv.id);
-    if (
-      isValidUuid(inv.id) &&
-      (!prev || prev.paid_amount !== inv.paid_amount || prev.due_amount !== inv.due_amount || prev.status !== inv.status)
-    ) {
-      const cleanInv = sanitizePurchaseInvoicePayload(inv, false);
-      supabase
-        .from("purchase_invoices")
-        .update(cleanInv)
-        .eq("id", inv.id)
-        .then(undefined, () => {});
-    }
-  });
+  if (!skipCloudWrite) {
+    updatedInvoices.forEach((inv) => {
+      const prev = rawInvoices.find((r) => r.id === inv.id);
+      if (
+        isValidUuid(inv.id) &&
+        (!prev || prev.paid_amount !== inv.paid_amount || prev.due_amount !== inv.due_amount || prev.status !== inv.status)
+      ) {
+        const cleanInv = sanitizePurchaseInvoicePayload(inv, false);
+        supabase
+          .from("purchase_invoices")
+          .update(cleanInv)
+          .eq("id", inv.id)
+          .then(undefined, () => {});
+      }
+    });
+  }
 
   const recalculatedSuppliers = suppliers.map((sup) => {
     const supInvoices = updatedInvoices.filter((i) => matchesSupplierRecord(i, sup, suppliers.length));
@@ -7818,21 +7886,25 @@ export function recalculateSupplierBalances(): void {
     };
   });
 
-  setLocalData(STORAGE_KEYS.SUPPLIERS, recalculatedSuppliers);
+  setLocalData(STORAGE_KEYS.SUPPLIERS, recalculatedSuppliers, null, isSilent, !isSilent);
 
   // Sync recalculated supplier payables back to Supabase (DEL-03)
-  recalculatedSuppliers.forEach((sup) => {
-    const prev = suppliers.find((s) => s.id === sup.id);
-    if (isValidUuid(sup.id) && (!prev || prev.current_payable !== sup.current_payable)) {
-      supabase
-        .from("suppliers")
-        .update({ current_payable: sup.current_payable, updated_at: new Date().toISOString() })
-        .eq("id", sup.id)
-        .then(undefined, () => {});
-    }
-  });
+  if (!skipCloudWrite) {
+    recalculatedSuppliers.forEach((sup) => {
+      const prev = suppliers.find((s) => s.id === sup.id);
+      if (isValidUuid(sup.id) && (!prev || prev.current_payable !== sup.current_payable)) {
+        supabase
+          .from("suppliers")
+          .update({ current_payable: sup.current_payable, updated_at: new Date().toISOString() })
+          .eq("id", sup.id)
+          .then(undefined, () => {});
+      }
+    });
+  }
 
-  dispatchGlobalStateUpdate({ type: "supplier_balances_recalculated" });
+  if (!isSilent) {
+    dispatchGlobalStateUpdate({ type: "supplier_balances_recalculated" });
+  }
 }
 
 /**

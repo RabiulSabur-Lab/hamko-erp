@@ -83,19 +83,32 @@ export function ProcurementBackupModal({
       try {
         const text = event.target?.result as string;
         const parsed = JSON.parse(text);
-        if (!parsed || typeof parsed !== "object") {
-          throw new Error("Invalid backup structure");
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("Invalid backup structure: expected a JSON object");
+        }
+        const hasSuppliers = Array.isArray(parsed.suppliers);
+        const hasInvoices = Array.isArray(parsed.purchase_invoices);
+        const hasPayments = Array.isArray(parsed.supplier_payments);
+        if (!hasSuppliers && !hasInvoices && !hasPayments) {
+          throw new Error("Backup file is missing procurement tables (suppliers, purchase_invoices, or supplier_payments)");
+        }
+        if (
+          (hasSuppliers && !parsed.suppliers.every((x: any) => x && typeof x === "object" && (x.id || x.name))) ||
+          (hasInvoices && !parsed.purchase_invoices.every((x: any) => x && typeof x === "object" && (x.id || x.invoice_number))) ||
+          (hasPayments && !parsed.supplier_payments.every((x: any) => x && typeof x === "object" && (x.id || x.payment_number || x.amount !== undefined)))
+        ) {
+          throw new Error("Backup file contains malformed records that failed schema validation");
         }
         setParsedBackup(parsed);
-      } catch (err) {
-        setFileError("Failed to parse JSON file. The file may be corrupt.");
+      } catch (err: any) {
+        setFileError(err?.message || "Failed to parse JSON file. The file may be corrupt.");
       }
     };
     reader.readAsText(file);
   }
 
   async function handleConfirmRestore() {
-    if (!parsedBackup) return;
+    if (!parsedBackup || restoring) return;
 
     if (!window.confirm("Restore dataset from this backup file? Existing balances will be updated.")) {
       return;

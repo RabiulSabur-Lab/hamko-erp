@@ -5,10 +5,11 @@ import { resolveOrderProduct, formatTierLabel } from "@/utils/productUtils";
 import { useUsers } from "@/context/UsersContext";
 
 function fmt(amount: number | string | null | undefined): string {
-  const n = Number(amount);
+  const cleaned = typeof amount === "string" ? amount.replace(/[৳,\s]/g, "") : amount;
+  const n = Number(cleaned);
   const val = Number.isFinite(n) ? r2(n) : 0;
   return new Intl.NumberFormat("en-BD", {
-    minimumFractionDigits: 1,
+    minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   }).format(val);
 }
@@ -22,13 +23,24 @@ function tierLabel(tier?: string | null): string {
   return formatTierLabel(tier) || "DP";
 }
 
-function formatPrintDate(dateStr: string | null): string {
+function formatPrintDate(dateStr: string | null | undefined): string {
   if (!dateStr) return "—";
   const d = new Date(dateStr);
+  if (isNaN(d.getTime())) return "—";
   const day = String(d.getDate()).padStart(2, "0");
   const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   const yy = String(d.getFullYear()).slice(-2);
   return `${day}-${months[d.getMonth()]}-${yy}`;
+}
+
+function deriveInvoiceYearSuffix(dateStr: string | null | undefined): string {
+  if (dateStr) {
+    const d = new Date(dateStr);
+    if (!isNaN(d.getTime())) {
+      return String(d.getFullYear()).slice(-2);
+    }
+  }
+  return String(new Date().getFullYear()).slice(-2);
 }
 
 const EMPTY_ROWS = 4;
@@ -124,6 +136,7 @@ export function OrderPrintInvoice({ order }: { order: Order }) {
             src="/Hamko.png"
             alt="Hamko Logo"
             className="pi-logo"
+            loading="eager"
             style={{
               height: "40px",
               maxHeight: "40px",
@@ -209,7 +222,7 @@ export function OrderPrintInvoice({ order }: { order: Order }) {
           </div>
           <div className="pi-meta-row" style={{ display: "flex", gap: "6px" }}>
             <span className="pi-meta-label" style={{ fontWeight: "bold", minWidth: "80px" }}>Ref No:</span>
-            <span className="pi-meta-value">{`D4-${(order.order_number || "").replace(/[^0-9]/g, "").slice(-5).padStart(4, "0")}/26`}</span>
+            <span className="pi-meta-value">{`D4-${(order.order_number || "").replace(/[^0-9]/g, "").slice(-5).padStart(4, "0")}/${deriveInvoiceYearSuffix(order.order_date || order.created_at)}`}</span>
           </div>
           <div className="pi-meta-row" style={{ display: "flex", gap: "6px" }}>
             <span className="pi-meta-label" style={{ fontWeight: "bold", minWidth: "80px" }}>Date:</span>
@@ -245,7 +258,7 @@ export function OrderPrintInvoice({ order }: { order: Order }) {
           <div className="pi-meta-row" style={{ display: "flex", gap: "6px" }}>
             <span className="pi-meta-label" style={{ fontWeight: "bold", minWidth: "80px" }}>Party Name:</span>
             <span className="pi-meta-value font-bold text-gray-900">
-              {custRecord?.outlet_name || custRecord?.name || order.customer?.outlet_name || order.customer?.name || "M/S Swarna Enterprise"}
+              {custRecord?.outlet_name || custRecord?.name || order.customer?.outlet_name || order.customer?.name || "Walk-in Customer"}
             </span>
           </div>
           <div className="pi-meta-row" style={{ display: "flex", gap: "6px" }}>
@@ -259,7 +272,7 @@ export function OrderPrintInvoice({ order }: { order: Order }) {
             <span className="pi-meta-value">{custRecord?.phone ?? order.customer?.phone ?? "—"}</span>
           </div>
           <div className="pi-meta-row" style={{ display: "flex", gap: "6px" }}>
-            <span className="pi-meta-label" style={{ fontWeight: "bold", minWidth: "80px" }}>NID:</span>
+            <span className="pi-meta-label" style={{ fontWeight: "bold", minWidth: "80px" }}>Trade License:</span>
             <span className="pi-meta-value">{custRecord?.trade_license_number ?? order.customer?.trade_license_number ?? "—"}</span>
           </div>
         </div>

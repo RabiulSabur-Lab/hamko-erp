@@ -1,5 +1,29 @@
 import React from 'react';
 
+function parseSafeNumber(val: unknown): number | null {
+  if (val === null || val === undefined || val === '') return null;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  const cleaned = String(val).replace(/[৳,\s]/g, '');
+  if (!cleaned) return null;
+  const parsed = Number(cleaned);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function formatSafeAmount(val: unknown): string {
+  const num = parseSafeNumber(val);
+  if (num === null) return '0.00';
+  return num.toLocaleString('en-BD', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function formatRunningBalanceCell(item: any): string {
+  if (item?.status) return String(item.status);
+  const rawBal = item?.running_balance !== undefined ? item.running_balance : item?.runningBalance;
+  const num = parseSafeNumber(rawBal);
+  if (num === null) return '';
+  const absFmt = Math.abs(num).toLocaleString('en-BD', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return num >= 0 ? `Due: ৳ ${absFmt}` : `Adv: ৳ ${absFmt}`;
+}
+
 export const LedgerPdfTemplate = ({ data }: { data: any }) => {
   const items = data?.items || [];
 
@@ -35,7 +59,9 @@ export const LedgerPdfTemplate = ({ data }: { data: any }) => {
             padding: 0 !important;
           }
 
-          #root, #__next, .ledger-pdf-container {
+          body.printing-ledger #root,
+          body.printing-ledger #__next,
+          .ledger-pdf-container {
             visibility: visible !important;
             display: block !important;
           }
@@ -108,9 +134,13 @@ export const LedgerPdfTemplate = ({ data }: { data: any }) => {
               <img
                 src="/logo.png"
                 alt="HAMKO"
+                loading="eager"
                 style={{ maxHeight: '42px', maxWidth: '120px', width: 'auto', display: 'block' }}
                 onError={(e: any) => {
-                  e.currentTarget.src = '/Hamko.png';
+                  if (!e.currentTarget.dataset.fallbackApplied) {
+                    e.currentTarget.dataset.fallbackApplied = '1';
+                    e.currentTarget.src = '/Hamko.png';
+                  }
                 }}
               />
             </td>
@@ -246,15 +276,15 @@ export const LedgerPdfTemplate = ({ data }: { data: any }) => {
           <tr>
             <td style={{ border: '1px solid #000000', padding: '6px', textAlign: 'center', fontSize: '9.5px', width: '25%' }}>
               <div>OPENING BALANCE</div>
-              <div style={{ fontSize: '11.5px', fontWeight: 'bold', marginTop: '3px' }}>৳{data?.openingBalance || 0}</div>
+              <div style={{ fontSize: '11.5px', fontWeight: 'bold', marginTop: '3px' }}>৳ {formatSafeAmount(data?.openingBalance ?? 0)}</div>
             </td>
             <td style={{ border: '1px solid #000000', padding: '6px', textAlign: 'center', fontSize: '9.5px', width: '25%' }}>
               <div>TOTAL INVOICED (+৳)</div>
-              <div style={{ fontSize: '11.5px', fontWeight: 'bold', marginTop: '3px' }}>+৳ {data?.totalInvoiced || '0'}</div>
+              <div style={{ fontSize: '11.5px', fontWeight: 'bold', marginTop: '3px' }}>+৳ {formatSafeAmount(data?.totalInvoiced ?? 0)}</div>
             </td>
             <td style={{ border: '1px solid #000000', padding: '6px', textAlign: 'center', fontSize: '9.5px', width: '25%' }}>
               <div>TOTAL PAYMENTS (-৳)</div>
-              <div style={{ fontSize: '11.5px', fontWeight: 'bold', marginTop: '3px' }}>-৳ {data?.totalPayments || '0'}</div>
+              <div style={{ fontSize: '11.5px', fontWeight: 'bold', marginTop: '3px' }}>-৳ {formatSafeAmount(data?.totalPayments ?? 0)}</div>
             </td>
             <td style={{ border: '1px solid #000000', padding: '6px', textAlign: 'center', fontSize: '9.5px', width: '25%' }}>
               <div>CURRENT STATUS</div>
@@ -292,10 +322,10 @@ export const LedgerPdfTemplate = ({ data }: { data: any }) => {
                   <div style={{ fontWeight: 'bold' }}>{item.refNo || item.particulars}</div>
                   {item.note && <div style={{ fontSize: '9.5px', color: '#333' }}>{item.note}</div>}
                 </td>
-                <td className="text-right">{item.invoiceAmount ? `+৳ ${item.invoiceAmount}` : ''}</td>
-                <td className="text-right">{item.paymentAmount ? `-৳ ${item.paymentAmount}` : ''}</td>
+                <td className="text-right">{parseSafeNumber(item.invoiceAmount) ? `+৳ ${formatSafeAmount(item.invoiceAmount)}` : ''}</td>
+                <td className="text-right">{parseSafeNumber(item.paymentAmount) ? `-৳ ${formatSafeAmount(item.paymentAmount)}` : ''}</td>
                 <td className="text-right" style={{ fontWeight: 'bold' }}>
-                  {item.status || (item.running_balance !== undefined ? (item.running_balance >= 0 ? `Due: ৳ ${item.running_balance}` : `Adv: ৳ ${Math.abs(item.running_balance)}`) : (item.runningBalance !== undefined ? (item.runningBalance >= 0 ? `Due: ৳ ${item.runningBalance}` : `Adv: ৳ ${Math.abs(item.runningBalance)}`) : ''))}
+                  {formatRunningBalanceCell(item)}
                 </td>
               </tr>
             ))

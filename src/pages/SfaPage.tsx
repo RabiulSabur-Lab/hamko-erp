@@ -133,6 +133,7 @@ export function SfaPage() {
   const [routeAreaFilter, setRouteAreaFilter] = useState("");
   const [areas, setAreas] = useState<Area[]>(() => getAreas());
   const [areaModalOpen, setAreaModalOpen] = useState(false);
+  const [deletingTargetId, setDeletingTargetId] = useState<string | null>(null);
   const [routeModalOpen, setRouteModalOpen] = useState(false);
   const [editingRoute, setEditingRoute] = useState<RouteItem | null>(null);
   const [routeForm, setRouteForm] = useState<{ day_of_week: string; notes: string; customer_id?: string }>({
@@ -240,7 +241,7 @@ export function SfaPage() {
         timeoutPromise,
       ]);
       if (!vRes.error && Array.isArray(vRes.data)) {
-        const reconciledVisits = reconcileVisitsWithRemote(vRes.data as Visit[], { persist: true });
+        const reconciledVisits = reconcileVisitsWithRemote(vRes.data as Visit[], { persist: true, silent: true });
         setVisits(reconciledVisits);
       }
       const deletedCustIds = getDeletedIds(STORAGE_KEYS.DELETED_CUSTOMERS);
@@ -253,18 +254,18 @@ export function SfaPage() {
         setCustomers(activeCustomers);
       }
       if (!tRes.error && Array.isArray(tRes.data)) {
-        const reconciledTargets = reconcileSalesTargetsWithRemote(tRes.data as SalesTarget[], { persist: true });
+        const reconciledTargets = reconcileSalesTargetsWithRemote(tRes.data as SalesTarget[], { persist: true, silent: true });
         setTargets(reconciledTargets);
       }
       if (uRes.data && Array.isArray(uRes.data)) {
-        const reconciledUsers = reconcileUsersWithRemote(uRes.data as any[], { persist: true });
+        const reconciledUsers = reconcileUsersWithRemote(uRes.data as any[], { persist: true, silent: true });
         setUsers(reconciledUsers as UserProfile[]);
       } else {
         setUsers(getLocalData<UserProfile[]>(STORAGE_KEYS.USERS, []));
       }
 
       if (!oRes.error && Array.isArray(oRes.data)) {
-        const reconciledOrders = reconcileOrdersWithRemote(oRes.data as Order[], { persist: true });
+        const reconciledOrders = reconcileOrdersWithRemote(oRes.data as Order[], { persist: true, silent: true });
         setOrders(reconciledOrders);
       }
 
@@ -286,7 +287,7 @@ export function SfaPage() {
             day_of_week: r.day_of_week || "Monday",
           };
         });
-        const reconciledRoutes = reconcileRoutePlanWithRemote(hydratedRoutes, { persist: true });
+        const reconciledRoutes = reconcileRoutePlanWithRemote(hydratedRoutes, { persist: true, silent: true });
         setRoutes(reconciledRoutes);
       }
 
@@ -366,6 +367,7 @@ export function SfaPage() {
   const openEditTarget = handleEditTarget;
 
   async function handleDeleteTarget(target: string | SalesTarget) {
+    if (deletingTargetId) return;
     if (!isManagerOrAdmin) {
       toast.error("Access Denied: Only Administrators or Sales Managers can delete sales targets.");
       return;
@@ -377,9 +379,10 @@ export function SfaPage() {
         : target;
     if (!window.confirm(t("confirmDelete") || "Are you sure you want to delete this sales target?")) return;
 
-    const isOfflineOnly = Boolean(targetObj && isPendingOfflineRecord(targetObj));
-    if (!isOfflineOnly) {
-      try {
+    setDeletingTargetId(targetId);
+    try {
+      const isOfflineOnly = Boolean(targetObj && isPendingOfflineRecord(targetObj));
+      if (!isOfflineOnly) {
         const { data: deletedRows, error } = await supabase
           .from("sales_targets")
           .delete()
@@ -400,25 +403,24 @@ export function SfaPage() {
             return;
           }
         }
-      } catch (err: any) {
-        toast.error(`Failed to delete sales target: ${err?.message || "Server error"}`);
-        return;
       }
-    }
 
-    // Confirmed in DB: persist tombstone & update local state
-    saveDeletedId(STORAGE_KEYS.DELETED_TARGETS, targetId);
-    setTargets((prev) => {
-      const updated = prev.filter((item) => String(item.id).trim() !== String(targetId).trim());
+      // Confirmed in DB: persist tombstone & update local state
+      saveDeletedId(STORAGE_KEYS.DELETED_TARGETS, targetId);
+      const updated = targets.filter((item) => String(item.id).trim() !== String(targetId).trim());
+      setTargets(updated);
       setLocalData(STORAGE_KEYS.TARGETS, updated);
-      return updated;
-    });
 
-    setTimeout(() => {
-      window.dispatchEvent(new Event("sales_erp_storage_update"));
-    }, 0);
+      setTimeout(() => {
+        window.dispatchEvent(new Event("sales_erp_storage_update"));
+      }, 0);
 
-    toast.success(t("deleted"));
+      toast.success(t("deleted"));
+    } catch (err: any) {
+      toast.error(`Failed to delete sales target: ${err?.message || "Server error"}`);
+    } finally {
+      setDeletingTargetId(null);
+    }
   }
 
   const removeTarget = handleDeleteTarget;
@@ -432,11 +434,20 @@ export function SfaPage() {
     target_amount: number;
     user_id: string | null;
   }) {
+    if (savingTarget) return;
+    const amt = r2(Number(payload.target_amount) || 0);
+    const sDate = payload.period_start || payload.start_date || new Date().toISOString().slice(0, 10);
+    const eDate = payload.period_end || payload.end_date || new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      toast.error("Target amount must be greater than 0");
+      return;
+    }
+    if (isNaN(Date.parse(sDate)) || isNaN(Date.parse(eDate)) || eDate < sDate) {
+      toast.error("End date must be on or after start date");
+      return;
+    }
     setSavingTarget(true);
     try {
-      const amt = r2(Number(payload.target_amount) || 0);
-      const sDate = payload.period_start || payload.start_date || new Date().toISOString().slice(0, 10);
-      const eDate = payload.period_end || payload.end_date || new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
 
       if (editingTarget?.id) {
         const targetId = String(editingTarget.id).trim();
@@ -575,14 +586,18 @@ export function SfaPage() {
     latitude?: number | null;
     longitude?: number | null;
   }) {
+    if (saving) return;
     setSaving(true);
     try {
       const parsedDate = new Date(payload.visit_date);
       const startOfToday = new Date();
       startOfToday.setHours(0, 0, 0, 0);
+      if (isNaN(parsedDate.getTime())) {
+        toast.error("Please enter a valid visit date and time.");
+        return;
+      }
       if (parsedDate.getTime() < startOfToday.getTime()) {
         toast.error("Backdated visit logs are strictly prohibited. Visits must be recorded in real-time.");
-        setSaving(false);
         return;
       }
 
@@ -652,6 +667,7 @@ export function SfaPage() {
   }
 
   async function handleDeleteVisit(target?: string | Visit | null) {
+    if (deletingVisitLoading) return;
     const itemToDelete = target || deletingVisit;
     if (!itemToDelete) return;
     const visitObj =
@@ -746,27 +762,23 @@ export function SfaPage() {
   }
 
   function moveRouteUp(index: number) {
-    if (index <= 0) return;
-    setRoutes((prev) => {
-      const next = [...prev];
-      const temp = next[index];
-      next[index] = next[index - 1];
-      next[index - 1] = temp;
-      persistRoutePlan(next);
-      return next;
-    });
+    if (index <= 0 || index >= routes.length) return;
+    const next = [...routes];
+    const temp = next[index];
+    next[index] = next[index - 1];
+    next[index - 1] = temp;
+    setRoutes(next);
+    persistRoutePlan(next);
   }
 
   function moveRouteDown(index: number) {
-    setRoutes((prev) => {
-      if (index >= prev.length - 1) return prev;
-      const next = [...prev];
-      const temp = next[index];
-      next[index] = next[index + 1];
-      next[index + 1] = temp;
-      persistRoutePlan(next);
-      return next;
-    });
+    if (index < 0 || index >= routes.length - 1) return;
+    const next = [...routes];
+    const temp = next[index];
+    next[index] = next[index + 1];
+    next[index + 1] = temp;
+    setRoutes(next);
+    persistRoutePlan(next);
   }
 
   async function removeRoute(id: string) {
@@ -794,11 +806,9 @@ export function SfaPage() {
     if (target?.customer_id) saveDeletedId(STORAGE_KEYS.DELETED_ROUTE_PLAN, target.customer_id);
     saveDeletedId(STORAGE_KEYS.DELETED_ROUTE_PLAN, id);
 
-    setRoutes((prev) => {
-      const next = prev.filter((r) => r.id !== id && (!target?.customer_id || r.customer_id !== target.customer_id));
-      persistRoutePlan(next);
-      return next;
-    });
+    const next = routes.filter((r) => r.id !== id && (!target?.customer_id || r.customer_id !== target.customer_id));
+    setRoutes(next);
+    persistRoutePlan(next);
     toast.success("Route stop removed");
   }
 
@@ -817,15 +827,13 @@ export function SfaPage() {
 
   function saveRouteEdit() {
     if (!editingRoute) return;
-    setRoutes((prev) => {
-      const next = prev.map((r) =>
-        r.id === editingRoute.id
-          ? { ...r, day_of_week: routeForm.day_of_week, notes: routeForm.notes.trim() }
-          : r
-      );
-      persistRoutePlan(next);
-      return next;
-    });
+    const next = routes.map((r) =>
+      r.id === editingRoute.id
+        ? { ...r, day_of_week: routeForm.day_of_week, notes: routeForm.notes.trim() }
+        : r
+    );
+    setRoutes(next);
+    persistRoutePlan(next);
     setRouteModalOpen(false);
     toast.success("Route stop updated");
   }
@@ -846,11 +854,9 @@ export function SfaPage() {
       notes: routeForm.notes.trim(),
       day_of_week: routeForm.day_of_week || "Monday",
     };
-    setRoutes((prev) => {
-      const next = [...prev, newRoute];
-      persistRoutePlan(next);
-      return next;
-    });
+    const next = [...routes, newRoute];
+    setRoutes(next);
+    persistRoutePlan(next);
     setAddRouteOpen(false);
     toast.success("Customer added to route plan");
   }

@@ -3,7 +3,7 @@
  * Strict Network-First for HTML & Hashed Assets so new deployments take effect immediately
  */
 
-const CACHE_NAME = "hamko-erp-cache-v26-20261203";
+const CACHE_NAME = "hamko-erp-cache-v27-20261204";
 
 const STATIC_ASSETS = [
   "/",
@@ -15,9 +15,8 @@ const STATIC_ASSETS = [
   "/version.json",
 ];
 
-// 1. Installation - Bypass HTTP disk cache when pre-caching core shell & activate immediately
+// 1. Installation - Pre-cache core shell cleanly; wait for explicit SKIP_WAITING message so active forms are never interrupted
 self.addEventListener("install", (event) => {
-  self.skipWaiting();
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
       return Promise.all(
@@ -89,12 +88,8 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Strategy A: HTML Documents, Page Navigations, and JS/CSS Bundles -> Strict NETWORK-FIRST (no-store)
-  if (
-    req.mode === "navigate" ||
-    req.headers.get("accept")?.includes("text/html") ||
-    url.pathname.startsWith("/assets/")
-  ) {
+  // Strategy A1: HTML Documents & Page Navigations -> Strict NETWORK-FIRST with index.html fallback
+  if (req.mode === "navigate" || req.headers.get("accept")?.includes("text/html")) {
     event.respondWith(
       fetch(req, { cache: "no-store" })
         .then((networkRes) => {
@@ -106,6 +101,32 @@ self.addEventListener("fetch", (event) => {
         })
         .catch(() => {
           return caches.match(req).then((cached) => cached || caches.match("/index.html") || caches.match("/"));
+        }),
+    );
+    return;
+  }
+
+  // Strategy A2: Hashed JS/CSS Assets -> Network-First with exact cache fallback ONLY (never return index.html for a JS/CSS chunk!)
+  if (url.pathname.startsWith("/assets/")) {
+    event.respondWith(
+      fetch(req, { cache: "no-store" })
+        .then((networkRes) => {
+          if (networkRes && networkRes.status === 200) {
+            const resClone = networkRes.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, resClone));
+          }
+          return networkRes;
+        })
+        .catch(() => {
+          return caches.match(req).then(
+            (cached) =>
+              cached ||
+              new Response("Offline asset unavailable", {
+                status: 503,
+                statusText: "Service Unavailable",
+                headers: { "Content-Type": "text/plain" },
+              }),
+          );
         }),
     );
     return;

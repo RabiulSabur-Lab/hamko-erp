@@ -59,7 +59,7 @@ export function EditSupplierModal({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!supplier) return;
+    if (!supplier || saving) return;
 
     const trimmedName = name.trim();
     if (!trimmedName) {

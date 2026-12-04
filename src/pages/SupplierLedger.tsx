@@ -498,7 +498,7 @@ export function SupplierLedger() {
       totalPayments: periodPayments,
       closingBalance,
     };
-  }, [selectedSupplierId, supplier, suppliers, startDate, endDate, dataVersion, sortOrder]);
+  }, [selectedSupplierId, supplier, suppliers, purchaseInvoices, supplierPayments, startDate, endDate, dataVersion, sortOrder]);
 
   // Print Handler — renders PDF template into a portal, then triggers window.print()
   const [isPrinting, setIsPrinting] = useState(false);
@@ -512,6 +512,7 @@ export function SupplierLedger() {
       void printElementOrDocument({
         elementId: "print-supplier-ledger",
         filename: `Supplier_Ledger_${safeName}_${dateStr}`,
+        bodyPrintClass: "printing-supplier-ledger",
         orientation: "portrait",
         title: `Supplier Ledger - ${supplier?.name || "HAMKO Industries Ltd."}`,
       }).finally(() => {
