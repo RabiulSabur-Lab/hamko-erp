@@ -294,18 +294,28 @@ export function generateUUID(): string {
 export const OPTIMISTIC_LOCK_GRACE_PERIOD_MS = 25000;
 
 /**
- * Checks whether a record has an active, recently modified local state or pending mutation.
+ * Strictly checks whether a record exists ONLY offline/unsynced locally
+ * (never treating a freshly-synced cloud record < 25s old as offline-only).
+ */
+export function isOfflineOnlyRecord(record?: any): boolean {
+  if (!record || typeof record !== "object") return false;
+  if (record._unsynced === true || record.is_offline === true || record._isPending === true) return true;
+  const id = record.id !== undefined && record.id !== null ? String(record.id).trim() : "";
+  if (id && !isValidUUID(id)) return true;
+  return false;
+}
+
+/**
+ * Checks whether a record has an active unsynced/offline mutation that must be preserved locally
+ * and pushed to Supabase. Records explicitly confirmed synced (`_unsynced === false && is_offline === false`)
+ * are NEVER misclassified as pending offline solely due to a recent timestamp.
  */
 export function isPendingOfflineRecord(record?: any): boolean {
   if (!record || typeof record !== "object") return false;
-  // If explicitly flagged as unsynced, offline, or pending mutation, protect indefinitely
   if (record._unsynced === true || record.is_offline === true || record._isPending === true) return true;
-  if (record._unsynced || record.is_offline || record._isPending) return true;
-
-  const localTs = parseRecordTimestamp(record);
-  if (localTs > 0 && Date.now() - localTs < OPTIMISTIC_LOCK_GRACE_PERIOD_MS) {
-    return true;
-  }
+  if (record._unsynced === false && record.is_offline === false) return false;
+  const id = record.id !== undefined && record.id !== null ? String(record.id).trim() : "";
+  if (id && !isValidUUID(id)) return true;
   return false;
 }
 
@@ -847,39 +857,59 @@ export async function deleteCustomer(id: string): Promise<{ success: boolean; er
   }
 
   const prevCustomers = getLocalData<any>(STORAGE_KEYS.CUSTOMERS, []);
-  const updated = prevCustomers.filter((c: any) => c.id !== id);
-  setLocalData(STORAGE_KEYS.CUSTOMERS, updated);
+  const targetCustomer = prevCustomers.find((c: any) => String(c?.id) === String(id));
+  const isOfflineOnly = !isValidUUID(id) || (targetCustomer ? isOfflineOnlyRecord(targetCustomer) : false);
 
-  saveDeletedId(STORAGE_KEYS.DELETED_CUSTOMERS, id);
-
-  try {
-    const { error } = await supabase.from("customers").delete().eq("id", id);
-    if (error) throw error;
-    return { success: true };
-  } catch (err: any) {
-    console.error("deleteCustomer failed, reverting local storage:", err);
-    setLocalData(STORAGE_KEYS.CUSTOMERS, prevCustomers);
+  // 1. Confirm deletion in Supabase FIRST (verifying returned row count to catch silent 0-row RLS denials)
+  if (!isOfflineOnly) {
     try {
-      const set = getDeletedIds(STORAGE_KEYS.DELETED_CUSTOMERS);
-      set.delete(id);
-      setItemWithTTL(STORAGE_KEYS.DELETED_CUSTOMERS, Array.from(set), TTL.LONG);
-    } catch {}
+      const { data: deletedRows, error } = await supabase
+        .from("customers")
+        .delete()
+        .eq("id", id)
+        .select("id");
 
-    const isFkError =
-      err?.code === "23503" ||
-      (err?.message &&
-        (err.message.includes("foreign key") ||
-          err.message.includes("violates") ||
-          err.message.includes("23503") ||
-          err.message.includes("orders") ||
-          err.message.includes("collections")));
+      if (error) throw error;
 
-    const message = isFkError
-      ? "Cannot delete customer with existing orders or financial history. Mark as Inactive instead."
-      : (err.message || "Failed to delete customer");
+      if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+        const { data: stillExists, error: chkErr } = await supabase
+          .from("customers")
+          .select("id")
+          .eq("id", id)
+          .maybeSingle();
+        if (chkErr) throw chkErr;
+        if (stillExists) {
+          return {
+            success: false,
+            error: "Permission denied: Database blocked deletion of this customer (0 rows deleted). Check RLS DELETE policy on customers.",
+          };
+        }
+      }
+    } catch (err: any) {
+      console.error("deleteCustomer failed:", err);
+      const isFkError =
+        err?.code === "23503" ||
+        (err?.message &&
+          (err.message.includes("foreign key") ||
+            err.message.includes("violates") ||
+            err.message.includes("23503") ||
+            err.message.includes("orders") ||
+            err.message.includes("collections") ||
+            err.message.includes("visits")));
 
-    return { success: false, error: message };
+      const message = isFkError
+        ? "Cannot delete customer with existing orders, visits, or financial history. Mark as Inactive instead."
+        : (err?.message || "Failed to delete customer");
+
+      return { success: false, error: message };
+    }
   }
+
+  // 2. Database confirmed (or offline-only): persist tombstone and update local cache
+  const updated = prevCustomers.filter((c: any) => String(c?.id) !== String(id));
+  saveDeletedId(STORAGE_KEYS.DELETED_CUSTOMERS, id);
+  setLocalData(STORAGE_KEYS.CUSTOMERS, updated);
+  return { success: true };
 }
 
 /**
@@ -2552,7 +2582,7 @@ export function reconcileProductsWithRemote(
         } as Product;
       }
       const lpPending = isPendingOfflineRecord(lp);
-      const remoteWins = !lpPending && isRemoteAuthoritative(rp, lp);
+      const remoteWins = !lpPending || isRemoteAuthoritative(rp, lp);
       const resolvedStock = remoteWins
         ? remoteStock
         : Math.max(0, Math.round(Number(lp.stock_quantity ?? (lp as any).stock ?? remoteStock)));
@@ -8180,7 +8210,7 @@ export async function deletePurchaseInvoice(invoiceId: string): Promise<{ succes
     );
 
   if (isValidUuid(invoiceId)) {
-    const { error: piErr } = await supabase
+    const { data: deletedRows, error: piErr } = await supabase
       .from("purchase_invoices")
       .delete()
       .eq("id", invoiceId)
@@ -8188,8 +8218,24 @@ export async function deletePurchaseInvoice(invoiceId: string): Promise<{ succes
     if (piErr && !isMissingTable(piErr)) {
       return { success: false, error: `Database delete failed: ${piErr.message}` };
     }
+    if (!piErr && (!Array.isArray(deletedRows) || deletedRows.length === 0)) {
+      const { data: stillExists, error: chkErr } = await supabase
+        .from("purchase_invoices")
+        .select("id")
+        .eq("id", invoiceId)
+        .maybeSingle();
+      if (chkErr && !isMissingTable(chkErr)) {
+        return { success: false, error: `Could not verify chalan deletion: ${chkErr.message}` };
+      }
+      if (stillExists) {
+        return {
+          success: false,
+          error: "Permission denied: Database blocked deletion of this purchase chalan (0 rows deleted). Only Super Admin can delete procurement chalans.",
+        };
+      }
+    }
   } else if (invoice.invoice_number) {
-    const { error: piErr } = await supabase
+    const { data: deletedRows, error: piErr } = await supabase
       .from("purchase_invoices")
       .delete()
       .eq("invoice_number", invoice.invoice_number)
@@ -8197,16 +8243,47 @@ export async function deletePurchaseInvoice(invoiceId: string): Promise<{ succes
     if (piErr && !isMissingTable(piErr)) {
       return { success: false, error: `Database delete failed: ${piErr.message}` };
     }
+    if (!piErr && (!Array.isArray(deletedRows) || deletedRows.length === 0)) {
+      const { data: stillExists, error: chkErr } = await supabase
+        .from("purchase_invoices")
+        .select("id")
+        .eq("invoice_number", invoice.invoice_number)
+        .maybeSingle();
+      if (chkErr && !isMissingTable(chkErr)) {
+        return { success: false, error: `Could not verify chalan deletion: ${chkErr.message}` };
+      }
+      if (stillExists) {
+        return {
+          success: false,
+          error: "Permission denied: Database blocked deletion of this purchase chalan (0 rows deleted). Only Super Admin can delete procurement chalans.",
+        };
+      }
+    }
   }
 
-  // Delete mirrored stock_transactions in Supabase BEFORE firing realtime/storage events
+  // Delete mirrored stock_transactions in Supabase BEFORE mutating local stock/state (also verifying 0-row RLS blocks)
   if (invoice.invoice_number) {
-    const { error: txErr } = await supabase
+    const cleanRef = invoice.invoice_number.trim();
+    const { data: deletedTxs, error: txErr } = await supabase
       .from("stock_transactions")
       .delete()
-      .eq("reference", invoice.invoice_number.trim());
+      .eq("reference", cleanRef)
+      .select("id");
     if (txErr && !isMissingTable(txErr)) {
-      console.warn("Supabase stock_transactions delete notice:", txErr.message);
+      return { success: false, error: `Failed to delete chalan stock movements: ${txErr.message}` };
+    }
+    if (!txErr && (!Array.isArray(deletedTxs) || deletedTxs.length === 0)) {
+      const { data: txStillExists } = await supabase
+        .from("stock_transactions")
+        .select("id")
+        .eq("reference", cleanRef)
+        .limit(1);
+      if (Array.isArray(txStillExists) && txStillExists.length > 0) {
+        return {
+          success: false,
+          error: "Permission denied: Database blocked deletion of chalan stock movements (0 rows deleted). Only Super Admin can delete procurement chalans.",
+        };
+      }
     }
   }
 
@@ -8466,9 +8543,9 @@ export async function deleteSupplierPayment(paymentId: string): Promise<{ succes
           String(err.message || "").toLowerCase().includes("does not exist")),
     );
 
-  // 1. Delete from Supabase first
+  // 1. Delete from Supabase first (verifying returned row count so silent 0-row RLS denials never corrupt cloud payables)
   if (isValidUuid(paymentId)) {
-    const { error: spErr } = await supabase
+    const { data: deletedRows, error: spErr } = await supabase
       .from("supplier_payments")
       .delete()
       .eq("id", paymentId)
@@ -8476,14 +8553,46 @@ export async function deleteSupplierPayment(paymentId: string): Promise<{ succes
     if (spErr && !isMissingTable(spErr)) {
       return { success: false, error: `Database delete failed: ${spErr.message}` };
     }
+    if (!spErr && (!Array.isArray(deletedRows) || deletedRows.length === 0)) {
+      const { data: stillExists, error: chkErr } = await supabase
+        .from("supplier_payments")
+        .select("id")
+        .eq("id", paymentId)
+        .maybeSingle();
+      if (chkErr && !isMissingTable(chkErr)) {
+        return { success: false, error: `Could not verify payment deletion: ${chkErr.message}` };
+      }
+      if (stillExists) {
+        return {
+          success: false,
+          error: "Permission denied: Database blocked deletion of this supplier payment (0 rows deleted). Only Super Admin can delete supplier payments.",
+        };
+      }
+    }
   } else if (payment.payment_number) {
-    const { error: spErr } = await supabase
+    const { data: deletedRows, error: spErr } = await supabase
       .from("supplier_payments")
       .delete()
       .eq("payment_number", payment.payment_number)
       .select("id");
     if (spErr && !isMissingTable(spErr)) {
       return { success: false, error: `Database delete failed: ${spErr.message}` };
+    }
+    if (!spErr && (!Array.isArray(deletedRows) || deletedRows.length === 0)) {
+      const { data: stillExists, error: chkErr } = await supabase
+        .from("supplier_payments")
+        .select("id")
+        .eq("payment_number", payment.payment_number)
+        .maybeSingle();
+      if (chkErr && !isMissingTable(chkErr)) {
+        return { success: false, error: `Could not verify payment deletion: ${chkErr.message}` };
+      }
+      if (stillExists) {
+        return {
+          success: false,
+          error: "Permission denied: Database blocked deletion of this supplier payment (0 rows deleted). Only Super Admin can delete supplier payments.",
+        };
+      }
     }
   }
 

@@ -65,7 +65,8 @@ import {
   reconcileSalesTargetsWithRemote,
   reconcileRoutePlanWithRemote,
   reconcileUsersWithRemote,
-  isPendingOfflineRecord,
+  isOfflineOnlyRecord,
+  isValidUUID,
   getVisits,
   getAreas,
   type Area,
@@ -381,7 +382,7 @@ export function SfaPage() {
 
     setDeletingTargetId(targetId);
     try {
-      const isOfflineOnly = Boolean(targetObj && isPendingOfflineRecord(targetObj));
+      const isOfflineOnly = !isValidUUID(targetId) || Boolean(targetObj && isOfflineOnlyRecord(targetObj));
       if (!isOfflineOnly) {
         const { data: deletedRows, error } = await supabase
           .from("sales_targets")
@@ -684,7 +685,7 @@ export function SfaPage() {
 
     setDeletingVisitLoading(true);
     try {
-      const isOfflineOnly = Boolean(visitObj && isPendingOfflineRecord(visitObj));
+      const isOfflineOnly = !isValidUUID(visitId) || Boolean(visitObj && isOfflineOnlyRecord(visitObj));
       if (!isOfflineOnly) {
         const { data: deletedRows, error } = await supabase
           .from("visits")

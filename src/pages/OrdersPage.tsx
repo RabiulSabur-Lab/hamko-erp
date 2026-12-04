@@ -92,7 +92,7 @@ import {
   generateCollectionNumber,
   voidOrderCollections,
   voidOrderCollectionsVerified,
-  isPendingOfflineRecord,
+  isOfflineOnlyRecord,
 } from "@/utils/localStore";
 import { resolveOrderProduct, sanitizeFormulaInput, formatTierLabel } from "@/utils/productUtils";
 import { triggerGlobalLiveSync, clearCloudPullThrottle } from "@/utils/cloudSync";
@@ -1447,7 +1447,7 @@ export function OrdersPage() {
 
     const nowIso = new Date().toISOString();
     const nowTs = Date.now();
-    const isOfflineOnly = isPendingOfflineRecord(o) || !isValidUuid(o.id);
+    const isOfflineOnly = !isValidUuid(o.id) || isOfflineOnlyRecord(o);
 
     // 2. Confirm order status transition in Supabase FIRST before mutating local state, stock, or collections
     if (!isOfflineOnly) {
