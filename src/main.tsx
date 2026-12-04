@@ -7,7 +7,7 @@ import { Toaster } from "sonner";
 import "./styles.css";
 import { AuthProvider } from "./lib/auth";
 import { UsersProvider } from "./context/UsersContext";
-import { ThemeProvider } from "./lib/theme";
+import { ThemeProvider, useTheme } from "./lib/theme";
 import { I18nProvider } from "./lib/i18n";
 import { RouterProvider } from "./router";
 import { App } from "./App";
@@ -46,6 +46,11 @@ const queryClient = new QueryClient({
   defaultOptions: { queries: { staleTime: 30000, refetchOnWindowFocus: false } },
 });
 
+function ThemedToaster() {
+  const { theme } = useTheme();
+  return <Toaster theme={theme} position="top-right" richColors closeButton />;
+}
+
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <ErrorBoundary name="Root">
@@ -56,7 +61,7 @@ createRoot(document.getElementById("root")!).render(
               <I18nProvider>
                 <RouterProvider>
                   <App />
-                  <Toaster position="top-right" richColors closeButton />
+                  <ThemedToaster />
                 </RouterProvider>
               </I18nProvider>
             </ThemeProvider>

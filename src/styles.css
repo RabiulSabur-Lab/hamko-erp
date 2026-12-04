@@ -35,6 +35,7 @@
 }
 
 :root {
+  color-scheme: light;
   --background: 0 0% 100%;
   --foreground: 222 47% 11%;
   --card: 0 0% 100%;
@@ -66,6 +67,7 @@
 }
 
 .dark {
+  color-scheme: dark;
   --background: 222 47% 7%;
   --foreground: 210 40% 98%;
   --card: 222 47% 10%;
@@ -113,6 +115,8 @@ html[lang="bn"] body {
 html {
   scroll-behavior: smooth;
   font-size: 16px;
+  background-color: hsl(var(--background));
+  color: hsl(var(--foreground));
 }
 
 /* Ergonomic Enterprise Desktop Scaling (prevents zoomed-in feel on 125%/150% DPI laptops & large monitors) */
@@ -304,6 +308,7 @@ html {
   /* Universal Standalone Liquid Glass Card Utility (for non-<Card> containers) */
   .apple-glass-card {
     position: relative;
+    color: hsl(var(--card-foreground));
     background-color: rgba(255, 255, 255, 0.4);
     background-image: linear-gradient(
       135deg,
@@ -360,6 +365,14 @@ html {
     radial-gradient(ellipse 55% 48% at 86% 90%, rgba(14, 165, 233, 0.16), transparent 64%),
     linear-gradient(135deg, #050a16 0%, #0a1428 48%, #070e1d 100%);
   background-attachment: fixed;
+}
+
+/* Mobile Safari & Android WebView render background-attachment: fixed poorly with multi-stop gradients */
+@media (max-width: 1023px) {
+  .erp-glass-canvas,
+  .dark .erp-glass-canvas {
+    background-attachment: scroll;
+  }
 }
 
 @media print {

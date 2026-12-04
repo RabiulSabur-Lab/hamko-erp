@@ -294,13 +294,13 @@ export function AppLayout({ children }: { children: ReactNode }) {
       {/* Main content */}
       <div className="relative z-10 lg:pl-56 xl:pl-60 min-w-0">
         {isMobileViewport ? (
-          /* Mobile-Only Top Header (<768px): Official Hamko Corporate Deep Blue/Navy */
-          <header className="md:hidden sticky top-0 z-20 flex h-16 items-center gap-2.5 border-b border-blue-950/20 bg-gradient-to-r from-[#0a2540] via-[#0f3460] to-[#1e3a8a] text-white px-3.5 shadow-xs">
+          /* Mobile Top Header (<768px): Synchronized Apple Liquid Glass matching Desktop Web Header */
+          <header className="md:hidden sticky top-0 z-20 flex h-14 items-center gap-2 border-b border-white/75 dark:border-white/12 bg-white/65 dark:bg-slate-950/65 text-foreground px-3 backdrop-blur-2xl backdrop-saturate-200 shadow-[0_4px_24px_0_rgba(31,38,135,0.05)] dark:shadow-[0_4px_24px_0_rgba(0,0,0,0.3)]">
             {activeRoute !== "dashboard" && (
               <Button
                 variant="ghost"
                 size="icon"
-                className="h-9 w-9 text-white hover:bg-white/15 hover:text-white shrink-0"
+                className="h-9 w-9 shrink-0"
                 onClick={() => navigate("dashboard")}
                 title={lang === "bn" ? "ড্যাশবোর্ডে ফিরুন" : "Back to Dashboard"}
               >
@@ -310,17 +310,17 @@ export function AppLayout({ children }: { children: ReactNode }) {
             <Button
               variant="ghost"
               size="icon"
-              className="h-9 w-9 text-white hover:bg-white/15 hover:text-white shrink-0"
+              className="h-9 w-9 shrink-0"
               onClick={() => setSidebarOpen(true)}
             >
               <Menu className="h-5 w-5" />
             </Button>
 
             <div className="flex-1 min-w-0">
-              <h1 className="text-sm font-bold truncate text-white">
+              <h1 className="text-sm font-semibold truncate text-foreground">
                 {t(navItems.find((n) => String(n.path) === String(activeRoute))?.key ?? "dashboard")}
               </h1>
-              <p className="text-[10px] text-blue-200 truncate leading-tight">
+              <p className="text-[10px] text-muted-foreground truncate leading-tight">
                 HAMKO Group • Cookware Sales ERP
               </p>
             </div>
@@ -329,7 +329,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
               variant="ghost"
               size="sm"
               onClick={() => setLang(lang === "en" ? "bn" : "en")}
-              className="gap-1 h-8 px-2 text-white hover:bg-white/15 hover:text-white"
+              className="gap-1 h-8 px-2"
             >
               <Globe className="h-4 w-4" />
               <span className="text-xs font-semibold">{lang === "en" ? "EN" : "বাং"}</span>
@@ -339,7 +339,8 @@ export function AppLayout({ children }: { children: ReactNode }) {
               variant="ghost"
               size="icon"
               onClick={toggleTheme}
-              className="h-8 w-8 text-white hover:bg-white/15 hover:text-white"
+              className="h-8 w-8"
+              aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
             >
               {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </Button>
@@ -348,20 +349,20 @@ export function AppLayout({ children }: { children: ReactNode }) {
               variant="ghost"
               size="icon"
               onClick={() => navigate("notifications")}
-              className="relative h-8 w-8 text-white hover:bg-white/15 hover:text-white"
+              className="relative h-8 w-8"
             >
               <Bell className="h-4 w-4" />
               {unreadCount > 0 && (
-                <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-rose-400 ring-2 ring-[#0f3460]" />
+                <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-destructive ring-2 ring-background" />
               )}
             </Button>
 
             <div className="relative">
               <button
                 onClick={() => setUserMenuOpen(!userMenuOpen)}
-                className="flex items-center gap-1.5 rounded-lg p-1 hover:bg-white/15 transition-colors"
+                className="flex items-center gap-1.5 rounded-lg p-1 hover:bg-accent transition-colors"
               >
-                <div className="flex h-8 w-8 items-center justify-center rounded-full bg-white/20 text-xs font-bold text-white border border-white/30">
+                <div className="flex h-8 w-8 items-center justify-center rounded-full bg-primary text-xs font-semibold text-primary-foreground shadow-xs">
                   {initials(displayFullName)}
                 </div>
               </button>
@@ -514,7 +515,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
       {isMobileViewport && (
       <nav
         aria-label="Mobile quick navigation"
-        className="fixed bottom-0 inset-x-0 z-30 md:hidden border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md shadow-[0_-4px_20px_rgba(10,37,64,0.08)] print:hidden"
+        className="fixed bottom-0 inset-x-0 z-30 md:hidden border-t border-white/75 dark:border-white/12 bg-white/75 dark:bg-slate-950/75 backdrop-blur-2xl backdrop-saturate-200 shadow-[0_-4px_24px_rgba(31,38,135,0.06)] dark:shadow-[0_-4px_24px_rgba(0,0,0,0.35)] print:hidden"
       >
         <div className="grid grid-cols-5 items-center h-16 px-2 max-w-md mx-auto">
           {/* 1. Home / Dashboard */}
@@ -527,8 +528,8 @@ export function AppLayout({ children }: { children: ReactNode }) {
             className={cn(
               "flex flex-col items-center justify-center gap-0.5 py-1 rounded-xl transition-colors",
               activeRoute === "dashboard"
-                ? "text-[#0f3460] dark:text-sky-400 font-bold"
-                : "text-slate-500 dark:text-slate-400 hover:text-foreground",
+                ? "text-primary font-bold"
+                : "text-muted-foreground hover:text-foreground",
             )}
           >
             <LayoutDashboard className="h-5 w-5" />
@@ -545,15 +546,15 @@ export function AppLayout({ children }: { children: ReactNode }) {
             className={cn(
               "flex flex-col items-center justify-center gap-0.5 py-1 rounded-xl transition-colors",
               activeRoute === "orders" && path !== "/orders/create"
-                ? "text-[#0f3460] dark:text-sky-400 font-bold"
-                : "text-slate-500 dark:text-slate-400 hover:text-foreground",
+                ? "text-primary font-bold"
+                : "text-muted-foreground hover:text-foreground",
             )}
           >
             <ShoppingCart className="h-5 w-5" />
             <span className="text-[10px] leading-tight">{lang === "bn" ? "অর্ডার" : "Orders"}</span>
           </button>
 
-          {/* 3. Center Floating Corporate Brand Action: + New Order */}
+          {/* 3. Center Floating Brand Action: + New Order */}
           <div className="flex flex-col items-center justify-center">
             <button
               type="button"
@@ -561,12 +562,12 @@ export function AppLayout({ children }: { children: ReactNode }) {
                 setSidebarOpen(false);
                 navigate("orders/create");
               }}
-              className="-mt-5 flex h-12 w-12 items-center justify-center rounded-full bg-gradient-to-br from-[#0a2540] via-[#0f3460] to-[#1e3a8a] text-white shadow-lg ring-4 ring-white dark:ring-slate-900 active:scale-95 transition-transform"
+              className="-mt-5 flex h-12 w-12 items-center justify-center rounded-full bg-gradient-to-br from-sky-500 via-primary to-blue-600 text-white shadow-lg shadow-primary/30 ring-4 ring-white/90 dark:ring-slate-950/90 active:scale-95 transition-transform"
               title={lang === "bn" ? "+ নতুন অর্ডার" : "+ New Order"}
             >
               <Plus className="h-6 w-6" />
             </button>
-            <span className="text-[10px] font-bold text-[#0f3460] dark:text-sky-400 leading-tight mt-0.5">
+            <span className="text-[10px] font-bold text-primary leading-tight mt-0.5">
               {lang === "bn" ? "+ নতুন" : "+ New"}
             </span>
           </div>
@@ -581,8 +582,8 @@ export function AppLayout({ children }: { children: ReactNode }) {
             className={cn(
               "flex flex-col items-center justify-center gap-0.5 py-1 rounded-xl transition-colors",
               activeRoute === "customers"
-                ? "text-[#0f3460] dark:text-sky-400 font-bold"
-                : "text-slate-500 dark:text-slate-400 hover:text-foreground",
+                ? "text-primary font-bold"
+                : "text-muted-foreground hover:text-foreground",
             )}
           >
             <Users className="h-5 w-5" />
@@ -596,8 +597,8 @@ export function AppLayout({ children }: { children: ReactNode }) {
             className={cn(
               "flex flex-col items-center justify-center gap-0.5 py-1 rounded-xl transition-colors",
               sidebarOpen
-                ? "text-[#0f3460] dark:text-sky-400 font-bold"
-                : "text-slate-500 dark:text-slate-400 hover:text-foreground",
+                ? "text-primary font-bold"
+                : "text-muted-foreground hover:text-foreground",
             )}
           >
             <Menu className="h-5 w-5" />

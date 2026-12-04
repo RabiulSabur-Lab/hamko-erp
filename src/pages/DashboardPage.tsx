@@ -522,7 +522,7 @@ export function DashboardPage() {
         label: lang === "bn" ? "অর্ডার এন্ট্রি" : "Order Entry",
         sub: lang === "bn" ? "+ নতুন ইনভয়েস" : "+ New Invoice",
         icon: ShoppingCart,
-        iconStyle: "bg-[#0f3460]/10 text-[#0f3460] dark:bg-sky-500/15 dark:text-sky-300 border-[#0f3460]/20",
+        iconStyle: "bg-sky-500/12 text-sky-600 dark:bg-sky-500/15 dark:text-sky-300 border-sky-500/20",
         onClick: () => navigate("orders/create"),
       },
       {
@@ -599,22 +599,25 @@ export function DashboardPage() {
   if (isMobileViewport) {
     return (
       <div className="mobile-only-dashboard-shell md:hidden max-w-md mx-auto space-y-4">
-        {/* 1. Official Hamko Corporate Brand Header Card & Segmented Toggle Tabs */}
-        <div className="rounded-2xl bg-gradient-to-br from-[#0a2540] via-[#0f3460] to-[#1e3a8a] text-white p-4 shadow-md space-y-3.5">
-          <div className="flex items-center justify-between gap-2">
-            <div>
+        {/* 1. Unified Apple Liquid Glass Overview Card & Segmented Toggle Tabs (matches PC dashboard) */}
+        <Card className="bg-gradient-to-br from-white/65 via-white/45 to-sky-100/45 dark:from-slate-900/60 dark:via-slate-900/45 dark:to-sky-950/40 p-4 space-y-3.5">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-white/15 border border-white/25 px-2.5 py-0.5 text-[10px] font-bold tracking-wide text-sky-200">
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  {lang === "bn" ? "হামকো কর্পোরেট ইআরপি" : "HAMKO CORPORATE ERP"}
-                </span>
+                <Badge
+                  variant="outline"
+                  className="text-[10px] font-semibold border-emerald-500/40 text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 px-2 py-0.5"
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 mr-1.5 animate-pulse" />
+                  {lang === "bn" ? "লাইভ ইআরপি" : "Enterprise Live"}
+                </Badge>
               </div>
-              <h2 className="text-base font-extrabold tracking-tight text-white mt-1.5">
+              <h2 className="text-base font-bold tracking-tight text-foreground mt-1.5 truncate">
                 {lang === "bn" ? "সেলস ও অপারেশনস সারসংক্ষেপ" : "Sales & Operations Overview"}
               </h2>
               {lastSynced && (
-                <p className="text-[10.5px] text-blue-200 mt-0.5">
-                  {lang === "bn" ? "লাইভ সিঙ্ক: " : "Last synced: "}
+                <p className="text-[11px] text-muted-foreground mt-0.5">
+                  {lang === "bn" ? "সর্বশেষ আপডেট: " : "Last synced: "}
                   {lastSynced.toLocaleTimeString(lang === "bn" ? "bn-BD" : "en", {
                     hour: "2-digit",
                     minute: "2-digit",
@@ -623,63 +626,65 @@ export function DashboardPage() {
               )}
             </div>
 
-            <button
+            <Button
               type="button"
+              variant="outline"
+              size="sm"
               onClick={() => void refresh(true)}
               disabled={refreshing}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 px-3 py-1.5 text-xs font-bold text-white transition-colors active:scale-95"
+              className="gap-1.5 h-8 rounded-lg text-xs shrink-0 bg-white/60 dark:bg-slate-900/60"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
-              <span>{refreshing ? (lang === "bn" ? "সিঙ্ক..." : "Sync...") : (lang === "bn" ? "সিঙ্ক" : "Sync")}</span>
-            </button>
+              <span>{refreshing ? (lang === "bn" ? "সিঙ্ক..." : "Sync...") : (lang === "bn" ? "রিফ্রেশ" : "Sync")}</span>
+            </Button>
           </div>
 
-          {/* Compact Corporate KPI Summary Strip inside Deep Blue Header */}
-          <div className="grid grid-cols-3 gap-2 pt-1">
+          {/* Compact KPI Summary Strip matching PC Liquid Glass tokens */}
+          <div className="grid grid-cols-3 gap-2 pt-0.5">
             <div
               onClick={() => navigate("orders")}
-              className="rounded-xl bg-white/10 border border-white/15 px-2.5 py-2 cursor-pointer"
+              className="rounded-xl border border-white/75 dark:border-white/10 bg-white/55 dark:bg-white/[0.04] px-2.5 py-2 cursor-pointer hover:bg-white/80 dark:hover:bg-white/[0.08] transition-colors"
             >
-              <p className="text-[10px] text-blue-200 truncate">
+              <p className="text-[10px] font-medium text-muted-foreground truncate">
                 {lang === "bn" ? "আজকের বিক্রি" : "Today's Sales"}
               </p>
-              <p className="text-xs font-extrabold text-white mt-0.5 truncate">
+              <p className="text-xs font-bold tabular-nums text-foreground mt-0.5 truncate">
                 {formatBDT(kpi.todaySales, lang)}
               </p>
             </div>
             <div
               onClick={() => navigate("accounts")}
-              className="rounded-xl bg-white/10 border border-white/15 px-2.5 py-2 cursor-pointer"
+              className="rounded-xl border border-white/75 dark:border-white/10 bg-white/55 dark:bg-white/[0.04] px-2.5 py-2 cursor-pointer hover:bg-white/80 dark:hover:bg-white/[0.08] transition-colors"
             >
-              <p className="text-[10px] text-blue-200 truncate">
+              <p className="text-[10px] font-medium text-muted-foreground truncate">
                 {lang === "bn" ? "মাসের আদায়" : "Collection"}
               </p>
-              <p className="text-xs font-extrabold text-emerald-300 mt-0.5 truncate">
+              <p className="text-xs font-bold tabular-nums text-emerald-600 dark:text-emerald-400 mt-0.5 truncate">
                 {formatBDT(kpi.collection, lang)}
               </p>
             </div>
             <div
               onClick={() => navigate("customers")}
-              className="rounded-xl bg-white/10 border border-white/15 px-2.5 py-2 cursor-pointer"
+              className="rounded-xl border border-white/75 dark:border-white/10 bg-white/55 dark:bg-white/[0.04] px-2.5 py-2 cursor-pointer hover:bg-white/80 dark:hover:bg-white/[0.08] transition-colors"
             >
-              <p className="text-[10px] text-blue-200 truncate">
+              <p className="text-[10px] font-medium text-muted-foreground truncate">
                 {lang === "bn" ? "মার্কেট বকেয়া" : "Market Due"}
               </p>
-              <p className="text-xs font-extrabold text-amber-300 mt-0.5 truncate">
+              <p className="text-xs font-bold tabular-nums text-amber-600 dark:text-amber-400 mt-0.5 truncate">
                 {formatBDT(kpi.outstandingDue, lang)}
               </p>
             </div>
           </div>
 
-          {/* Segmented Toggle Tabs (ড্যাশবোর্ড / টাইমলাইন) */}
-          <div className="grid grid-cols-2 rounded-xl bg-[#07192e]/70 p-1 border border-white/15">
+          {/* Segmented Toggle Tabs matching shared Tabs styling */}
+          <div className="grid grid-cols-2 rounded-xl bg-muted/70 dark:bg-slate-900/60 p-1 border border-border/60">
             <button
               type="button"
               onClick={() => setMobileTab("dashboard")}
-              className={`py-1.5 rounded-lg text-xs font-bold transition-all ${
+              className={`py-1.5 rounded-lg text-xs font-semibold transition-all ${
                 mobileTab === "dashboard"
-                  ? "bg-white text-[#0a2540] shadow-xs"
-                  : "text-blue-100 hover:text-white"
+                  ? "bg-background text-primary shadow-xs"
+                  : "text-muted-foreground hover:text-foreground"
               }`}
             >
               {lang === "bn" ? "মডিউলসমূহ" : "Modules"}
@@ -687,26 +692,26 @@ export function DashboardPage() {
             <button
               type="button"
               onClick={() => setMobileTab("timeline")}
-              className={`py-1.5 rounded-lg text-xs font-bold transition-all ${
+              className={`py-1.5 rounded-lg text-xs font-semibold transition-all ${
                 mobileTab === "timeline"
-                  ? "bg-white text-[#0a2540] shadow-xs"
-                  : "text-blue-100 hover:text-white"
+                  ? "bg-background text-primary shadow-xs"
+                  : "text-muted-foreground hover:text-foreground"
               }`}
             >
               {lang === "bn" ? "টাইমলাইন" : "Timeline"}
             </button>
           </div>
-        </div>
+        </Card>
 
-        {/* 2A. Mobile Tab 1: 3-Column Rounded Icon Card Grid + Corporate Summary Cards */}
+        {/* 2A. Mobile Tab 1: 3-Column Rounded Icon Card Grid + Summary KPI Cards */}
         {mobileTab === "dashboard" ? (
           <>
-            <div className="rounded-2xl apple-glass-card p-3.5 space-y-3">
+            <Card className="p-3.5 space-y-3">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-extrabold text-[#0a2540] dark:text-sky-300 uppercase tracking-wide">
+                <span className="text-xs font-bold text-foreground uppercase tracking-wide">
                   {lang === "bn" ? "কর্পোরেট মডিউল ও সেবা (Quick Modules)" : "Enterprise Modules"}
                 </span>
-                <span className="text-[10px] font-semibold text-muted-foreground">
+                <span className="text-[10px] font-medium text-muted-foreground">
                   {lang === "bn" ? "ট্যাপ করে খুলুন" : "Tap to open"}
                 </span>
               </div>
@@ -720,14 +725,14 @@ export function DashboardPage() {
                       key={mod.key}
                       type="button"
                       onClick={mod.onClick}
-                      className="group flex flex-col items-center justify-center rounded-2xl border border-white/70 dark:border-slate-800/80 bg-white/60 dark:bg-slate-900/55 backdrop-blur-md hover:bg-white/90 dark:hover:bg-slate-800/80 p-3 text-center shadow-xs transition-all active:scale-95 focus:outline-none"
+                      className="group flex flex-col items-center justify-center rounded-2xl border border-white/75 dark:border-white/10 bg-white/55 dark:bg-white/[0.04] backdrop-blur-md hover:bg-white/85 dark:hover:bg-white/[0.08] p-3 text-center shadow-xs transition-all active:scale-95 focus:outline-none"
                     >
                       <div
                         className={`flex h-11 w-11 items-center justify-center rounded-2xl border shadow-2xs ${mod.iconStyle}`}
                       >
                         <ModIcon className="h-5 w-5" />
                       </div>
-                      <span className="mt-2 text-xs font-bold text-foreground leading-tight line-clamp-1">
+                      <span className="mt-2 text-xs font-semibold text-foreground leading-tight line-clamp-1">
                         {mod.label}
                       </span>
                       <span className="mt-0.5 text-[10px] text-muted-foreground leading-tight line-clamp-1">
@@ -737,17 +742,18 @@ export function DashboardPage() {
                   );
                 })}
               </div>
-            </div>
+            </Card>
 
-            {/* Secondary 2-Column Mobile KPI Status Cards */}
+            {/* Secondary 2-Column Mobile KPI Status Cards (identical <Card> primitive as PC) */}
             <div className="grid grid-cols-2 gap-2.5">
               {kpiCards.map((card: any) => {
                 const Icon = card.icon;
                 return (
-                  <div
+                  <Card
                     key={card.label}
+                    interactive
                     onClick={() => navigate(card.route)}
-                    className="rounded-2xl apple-glass-card p-3.5 cursor-pointer hover:-translate-y-1 hover:shadow-[0_12px_40px_0_rgba(31,38,135,0.12)] dark:hover:shadow-[0_12px_40px_0_rgba(0,0,0,0.5)] dark:hover:border-white/25 active:scale-[0.99] transition-all duration-300"
+                    className="p-3.5 cursor-pointer active:scale-[0.99]"
                   >
                     <div className="flex items-center justify-between">
                       <div className={`flex h-8 w-8 items-center justify-center rounded-xl ${card.bg} ring-1 ring-inset ring-black/[0.04] dark:ring-white/[0.08]`}>
@@ -758,27 +764,27 @@ export function DashboardPage() {
                       </Badge>
                     </div>
                     <p className="text-[11px] font-medium text-muted-foreground mt-2 truncate">{card.label}</p>
-                    <p className="text-sm font-extrabold tabular-nums text-foreground mt-0.5 truncate">{card.value}</p>
-                  </div>
+                    <p className="text-sm font-bold tabular-nums text-foreground mt-0.5 truncate">{card.value}</p>
+                  </Card>
                 );
               })}
             </div>
           </>
         ) : (
-          /* 2B. Mobile Tab 2: Timeline & Card-Based List Modules (Recent Orders & Top Products) */
+          /* 2B. Mobile Tab 2: Timeline & Card-Based List Modules matching PC Recent Orders */
           <div className="space-y-3.5">
-            <div className="rounded-2xl apple-glass-card p-3.5 space-y-2.5">
+            <Card className="p-3.5 space-y-2.5">
               <div className="flex items-center justify-between border-b border-border/60 pb-2">
                 <div className="flex items-center gap-1.5">
-                  <Clock className="h-4 w-4 text-[#0f3460] dark:text-sky-400" />
-                  <span className="text-xs font-extrabold text-foreground">
+                  <Clock className="h-4 w-4 text-primary" />
+                  <span className="text-xs font-bold text-foreground">
                     {lang === "bn" ? "সাম্প্রতিক অর্ডার টাইমলাইন" : "Recent Order Activity"}
                   </span>
                 </div>
                 <button
                   type="button"
                   onClick={() => navigate("orders")}
-                  className="text-[11px] font-bold text-[#0f3460] dark:text-sky-400"
+                  className="text-[11px] font-semibold text-primary hover:underline"
                 >
                   {t("viewAll")} →
                 </button>
@@ -795,14 +801,14 @@ export function DashboardPage() {
                       <div
                         key={o?.id || o?.order_number || idx}
                         onClick={() => navigate("orders")}
-                        className="flex items-center justify-between rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/50 p-3 cursor-pointer"
+                        className="flex items-center justify-between rounded-xl border border-white/70 dark:border-white/10 bg-white/35 dark:bg-white/[0.04] hover:bg-white/60 dark:hover:bg-white/[0.08] p-3 cursor-pointer transition-colors"
                       >
                         <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#0f3460]/10 dark:bg-sky-500/15 text-[#0f3460] dark:text-sky-300 mt-0.5">
+                          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary mt-0.5">
                             <CheckCircle2 className="h-4 w-4" />
                           </div>
                           <div className="min-w-0 flex-1">
-                            <p className="text-xs font-bold text-foreground truncate">
+                            <p className="text-xs font-semibold text-foreground truncate">
                               {o?.customer?.name ?? "Retail Outlet"}
                             </p>
                             <p className="text-[10.5px] font-mono text-muted-foreground truncate">
@@ -811,25 +817,22 @@ export function DashboardPage() {
                           </div>
                         </div>
                         <div className="text-right ml-2 shrink-0">
-                          <p className="text-xs font-extrabold text-foreground">
+                          <p className="text-xs font-bold tabular-nums text-foreground">
                             {formatBDT(Number(o?.total_amount || 0), lang)}
                           </p>
-                          <span
-                            className={`inline-block mt-0.5 rounded-full px-2 py-0.5 text-[9.5px] font-bold ${
-                              isComplete
-                                ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                                : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                            }`}
+                          <Badge
+                            variant={isComplete ? "success" : statusLabel === "Cancelled" ? "destructive" : "secondary"}
+                            className="mt-0.5 rounded-md px-2 text-[9.5px]"
                           >
                             {isComplete ? (lang === "bn" ? "Complete" : "Complete") : statusLabel}
-                          </span>
+                          </Badge>
                         </div>
                       </div>
                     );
                   })}
                 </div>
               )}
-            </div>
+            </Card>
           </div>
         )}
       </div>
