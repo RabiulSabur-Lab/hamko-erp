@@ -1,27 +1,38 @@
 apply plugin: 'com.android.application'
-import groovy.json.JsonSlurper
+
+def extractJsonString(File jsonFile, String key) {
+    if (!jsonFile.exists()) return null
+    def matcher = (jsonFile.getText("UTF-8") =~ /"${key}"\s*:\s*"([^"]+)"/)
+    return matcher.find() ? matcher.group(1)?.trim() : null
+}
+
+def extractJsonInt(File jsonFile, String key) {
+    if (!jsonFile.exists()) return null
+    def matcher = (jsonFile.getText("UTF-8") =~ /"${key}"\s*:\s*(\d+)/)
+    return matcher.find() ? matcher.group(1).toInteger() : null
+}
 
 def resolveAppVersionInfo() {
     def pkgFile = file("../../package.json")
     def verFile = file("../../public/version.json")
-    def pkgJson = pkgFile.exists() ? new JsonSlurper().parseText(pkgFile.getText("UTF-8")) : [:]
-    def verJson = verFile.exists() ? new JsonSlurper().parseText(verFile.getText("UTF-8")) : [:]
 
     def propVerName = project.hasProperty("VERSION_NAME") ? project.property("VERSION_NAME")?.toString()?.trim() : null
     def envVerName = System.getenv("APP_VERSION_NAME")?.trim()
-    def resolvedName = propVerName ?: envVerName ?: verJson.version?.toString()?.trim() ?: pkgJson.version?.toString()?.trim() ?: "1.2.2"
+    def resolvedName = propVerName ?: envVerName ?: extractJsonString(verFile, "version") ?: extractJsonString(pkgFile, "version") ?: "1.2.2"
 
     def propVerCode = project.hasProperty("VERSION_CODE") ? project.property("VERSION_CODE")?.toString()?.trim() : null
     def envVerCode = System.getenv("APP_VERSION_CODE")?.trim()
+    def verJsonCode = extractJsonInt(verFile, "versionCode")
+    def pkgJsonCode = extractJsonInt(pkgFile, "versionCode")
     def resolvedCode = 122
     if (propVerCode && propVerCode.isInteger()) {
         resolvedCode = propVerCode.toInteger()
     } else if (envVerCode && envVerCode.isInteger()) {
         resolvedCode = envVerCode.toInteger()
-    } else if (verJson.versionCode != null) {
-        resolvedCode = (verJson.versionCode as Integer)
-    } else if (pkgJson.versionCode != null) {
-        resolvedCode = (pkgJson.versionCode as Integer)
+    } else if (verJsonCode != null) {
+        resolvedCode = verJsonCode
+    } else if (pkgJsonCode != null) {
+        resolvedCode = pkgJsonCode
     } else {
         def parts = resolvedName.replaceAll(/[^0-9.]/, "").tokenize(".")
         def major = parts.size() > 0 && parts[0].isInteger() ? parts[0].toInteger() : 1
@@ -40,16 +51,16 @@ android {
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
         applicationId "com.hamko.erp"
-        minSdkVersion rootProject.ext.minSdkVersion
-        targetSdkVersion rootProject.ext.targetSdkVersion
+        minSdk rootProject.ext.minSdkVersion
+        targetSdk rootProject.ext.targetSdkVersion
         versionCode appVersionInfo.versionCode
         versionName appVersionInfo.versionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
-        aaptOptions {
-             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
-             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
-            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
-        }
+    }
+    androidResources {
+        // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
+        // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+        ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
     }
     signingConfigs {
         release {
