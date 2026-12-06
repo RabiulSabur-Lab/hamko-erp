@@ -27,7 +27,8 @@ import {
   getDeletedIds,
   STORAGE_KEYS,
 } from "@/utils/localStore";
-import { filterActiveProducts, classifyProductStock } from "@/utils/productUtils";
+import { useAuth, resolveVerifiedRole } from "@/lib/auth";
+import { filterActiveProducts, needsStockReplenishment } from "@/utils/productUtils";
 
 interface KpiData {
   todaySales: number;
@@ -158,6 +159,8 @@ function KpiSkeleton() {
 
 export function DashboardPage() {
   const { t, lang } = useI18n();
+  const { profile, user } = useAuth();
+  const { isFinancialAuditor } = resolveVerifiedRole(profile, user);
   const { navigate } = useRouter();
   const [mobileTab, setMobileTab] = useState<"dashboard" | "timeline">("dashboard");
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
@@ -189,6 +192,19 @@ export function DashboardPage() {
     refresh,
   } = useDashboardData(lang === "bn" ? "bn" : "en");
 
+  // Single-pass memoized order deduplication shared across KPIs, 7-day trend, top products, recent orders & status pie
+  const dedupedAllOrders = useMemo(
+    () => deduplicateOrders(orders, { excludeDrafts: false, excludeCancelled: false }),
+    [orders],
+  );
+  const dedupedValidOrders = useMemo(
+    () => dedupedAllOrders.filter((o) => {
+      const st = String(o.status || "").trim().toLowerCase();
+      return st !== "draft" && st !== "cancelled" && st !== "canceled";
+    }),
+    [dedupedAllOrders],
+  );
+
   // ── High-Performance KPI & Growth calculations (Single-Pass, Safe Fallback) ──
   const { kpi, trends } = useMemo(() => {
     try {
@@ -201,7 +217,7 @@ export function DashboardPage() {
       const prevMoNum = todayMo === 1 ? 12 : todayMo - 1;
       const prevMonthPrefix = `${prevMoYr}-${String(prevMoNum).padStart(2, "0")}`;
 
-      const validOrders = deduplicateOrders(orders, { excludeDrafts: true, excludeCancelled: true });
+      const validOrders = dedupedValidOrders;
 
       let todaySales = 0;
       let yesterdaySales = 0;
@@ -272,11 +288,11 @@ export function DashboardPage() {
       }
       const totalCustomers = custList.length;
 
-      // CALC-19: Match Inventory's exact Low Stock definition (0 < stock <= reorder_level, disjoint from out_of_stock)
+      // Include BOTH low-stock and out-of-stock active products in replenishment alert KPI
       let lowStockCount = 0;
       const activeProducts = filterActiveProducts(products, getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS));
       for (let i = 0; i < activeProducts.length; i++) {
-        if (classifyProductStock(activeProducts[i]) === "low_stock") {
+        if (needsStockReplenishment(activeProducts[i])) {
           lowStockCount++;
         }
       }
@@ -302,7 +318,7 @@ export function DashboardPage() {
       console.warn("[Dashboard] KPI calculation fallback triggered:", err);
       return { kpi: EMPTY_KPI, trends: EMPTY_TRENDS };
     }
-  }, [orders, collections, customers, products, prevMetrics]);
+  }, [orders, dedupedValidOrders, collections, customers, products, prevMetrics]);
 
   // ── 7-day Sales Trend (Asia/Dhaka +06:00 calendar days, deduplicated orders - CALC-18 & CALC-19) ──
   const trend = useMemo(() => {
@@ -320,7 +336,7 @@ export function DashboardPage() {
       days.push({ date: label, sales: 0 });
     }
 
-    const dedupedValid = deduplicateOrders(orders, { excludeDrafts: true, excludeCancelled: true });
+    const dedupedValid = dedupedValidOrders;
     if (dedupedValid.length === 0) return days;
 
     try {
@@ -338,11 +354,11 @@ export function DashboardPage() {
     }
 
     return days;
-  }, [orders, lang]);
+  }, [dedupedValidOrders, lang]);
 
   // ── Top 5 Products (Deduplicated Orders, O(1) Catalog Map - CALC-19) ───────
   const topProducts = useMemo(() => {
-    const dedupedValid = deduplicateOrders(orders, { excludeDrafts: true, excludeCancelled: true });
+    const dedupedValid = dedupedValidOrders;
     if (dedupedValid.length === 0) return [];
 
     try {
@@ -398,11 +414,14 @@ export function DashboardPage() {
       console.warn("[Dashboard] Top products fallback triggered:", err);
       return [];
     }
-  }, [orders, products]);
+  }, [dedupedValidOrders, products]);
 
   // ── Recent Orders (Deduplicated) ───────────────────────────────────────────
   const recentOrders = useMemo(() => {
-    const deduped = deduplicateOrders(orders, { excludeDrafts: false, excludeCancelled: true });
+    const deduped = dedupedAllOrders.filter((o) => {
+      const st = String(o.status || "").trim().toLowerCase();
+      return st !== "cancelled" && st !== "canceled";
+    });
     if (deduped.length === 0) return [];
     try {
       return [...deduped]
@@ -415,11 +434,11 @@ export function DashboardPage() {
     } catch {
       return [];
     }
-  }, [orders]);
+  }, [dedupedAllOrders]);
 
   // ── Sales by Status (Deduplicated) ─────────────────────────────────────────
   const salesByStatus = useMemo(() => {
-    const deduped = deduplicateOrders(orders, { excludeDrafts: false, excludeCancelled: false });
+    const deduped = dedupedAllOrders;
     if (deduped.length === 0) return [];
     try {
       const statusMap: Record<string, number> = {};
@@ -434,7 +453,7 @@ export function DashboardPage() {
     } catch {
       return [];
     }
-  }, [orders]);
+  }, [dedupedAllOrders]);
 
   // ── KPI Card definitions ────────────────────────────────────────────────────
   const kpiCards = useMemo(
@@ -573,14 +592,18 @@ export function DashboardPage() {
         iconStyle: "bg-slate-700/10 text-slate-800 dark:bg-slate-500/15 dark:text-slate-300 border-slate-700/20",
         onClick: () => navigate("sfa"),
       },
-      {
-        key: "purchase-chalan",
-        label: lang === "bn" ? "পারচেজ চালান" : "Procurement",
-        sub: lang === "bn" ? "ফ্যাক্টরি চালান" : "Chalan & Ledger",
-        icon: Truck,
-        iconStyle: "bg-cyan-700/10 text-cyan-800 dark:bg-cyan-500/15 dark:text-cyan-300 border-cyan-700/20",
-        onClick: () => navigate("procurement"),
-      },
+      ...(isFinancialAuditor
+        ? [
+            {
+              key: "purchase-chalan",
+              label: lang === "bn" ? "পারচেজ চালান" : "Procurement",
+              sub: lang === "bn" ? "ফ্যাক্টরি চালান" : "Chalan & Ledger",
+              icon: Truck,
+              iconStyle: "bg-cyan-700/10 text-cyan-800 dark:bg-cyan-500/15 dark:text-cyan-300 border-cyan-700/20",
+              onClick: () => navigate("procurement"),
+            },
+          ]
+        : []),
       {
         key: "info-desk",
         label: lang === "bn" ? "Info Desk গাইড" : "Info Desk",
@@ -590,7 +613,7 @@ export function DashboardPage() {
         onClick: () => navigate("manual"),
       },
     ],
-    [lang, navigate],
+    [lang, navigate, isFinancialAuditor],
   );
 
   // ── Render ─────────────────────────────────────────────────────────────────

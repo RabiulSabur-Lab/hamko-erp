@@ -790,7 +790,10 @@ export function adjustProductStock(
         String(inv.product_id) === String(productId) &&
         (inv.warehouse === whDb || inv.warehouse === whRaw || (whDb === "Main" && !inv.warehouse))
     );
-    let nextWhQty = updatedStock;
+    const hasOtherWarehouseRows = inventoryList.some(
+      (inv: any) => String(inv.product_id) === String(productId)
+    );
+    let nextWhQty = hasOtherWarehouseRows ? Math.max(0, Math.round(deltaQty)) : updatedStock;
     if (invIdx >= 0) {
       const curInvQty = Number(inventoryList[invIdx].quantity) || 0;
       nextWhQty = Math.max(0, Math.round(curInvQty + deltaQty));
@@ -7700,7 +7703,8 @@ export function saveSupplierPayment(
   if (supplierIndex >= 0) {
     const sup = suppliers[supplierIndex];
     const prevPayable = Number(sup.current_payable || 0);
-    const newPayable = r2(Math.max(0, prevPayable - amount));
+    // Preserve signed advance balances (negative = advance paid to supplier)
+    const newPayable = r2(prevPayable - amount);
     suppliers[supplierIndex] = {
       ...sup,
       current_payable: newPayable,
@@ -8994,23 +8998,41 @@ export function restoreProcurementBackupData(backup: any): { success: boolean; m
   // Update purchase invoices with payments
   const updatedInvoices = calculateInvoicesWithPayments(invoices, payments);
 
-  // Recalculate suppliers' current_payable balances
+  // Recalculate suppliers' current_payable balances (preserve signed advance balances)
+  const restoreTs = Date.now();
   const recalculatedSuppliers = suppliers.map((sup) => {
     const supInvoices = updatedInvoices.filter((i) => i.supplier_id === sup.id);
     const supPayments = payments.filter((p) => p.supplier_id === sup.id);
     const opening = Number(sup.opening_balance || 0);
     const totalPurchased = supInvoices.reduce((s, i) => s + (Number(i.total_amount) || 0), 0);
     const totalPaid = supPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
-    const netPayable = r2(Math.max(0, opening + totalPurchased - totalPaid));
+    const netPayable = r2(opening + totalPurchased - totalPaid);
     return {
       ...sup,
       current_payable: netPayable,
+      _unsynced: true,
+      is_offline: true,
+      _modifiedAt: restoreTs,
     };
   });
 
+  const taggedInvoices = updatedInvoices.map((inv) => ({
+    ...inv,
+    _unsynced: true,
+    is_offline: true,
+    _modifiedAt: restoreTs,
+  }));
+
+  const taggedPayments = payments.map((p) => ({
+    ...p,
+    _unsynced: true,
+    is_offline: true,
+    _modifiedAt: restoreTs,
+  }));
+
   setLocalData(STORAGE_KEYS.SUPPLIERS, recalculatedSuppliers);
-  setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, updatedInvoices);
-  setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, payments);
+  setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, taggedInvoices);
+  setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, taggedPayments);
 
   const existingLogs = getProcurementAuditLogs();
   const mergedLogs = [...incomingLogs, ...existingLogs];

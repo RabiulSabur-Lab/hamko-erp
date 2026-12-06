@@ -167,6 +167,11 @@ export function DebitNoteModal({
         supplier_name: selectedSupplier.name,
         amount: returnAmount,
         payment_method: "debit_note",
+        payment_type: "Debit Note",
+        payment_mode: "Debit Note",
+        reason: reasonCategory,
+        invoice_id: selectedInvoiceId || null,
+        chalan_id: selectedInvoiceId || null,
         payment_date: returnDate,
         notes: combinedNotes,
       });
@@ -181,6 +186,11 @@ export function DebitNoteModal({
           supplier_name: selectedSupplier.name,
           amount: returnAmount,
           payment_method: "cash",
+          payment_type: "Debit Note",
+          payment_mode: "Debit Note",
+          reason: reasonCategory,
+          invoice_id: selectedInvoiceId || null,
+          chalan_id: selectedInvoiceId || null,
           payment_date: returnDate,
           notes: combinedNotes,
         });
@@ -191,7 +201,6 @@ export function DebitNoteModal({
         dnErr &&
         (dnErr.code === "PGRST205" ||
           dnErr.code === "42P01" ||
-          dnErr.code === "23503" ||
           String(dnErr.message || "").toLowerCase().includes("schema cache") ||
           String(dnErr.message || "").toLowerCase().includes("does not exist"));
 

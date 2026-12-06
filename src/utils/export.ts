@@ -242,10 +242,38 @@ export async function saveOrShareBinaryFile(
 }
 
 /**
+ * Neutralizes spreadsheet formula injection (CSV/Excel DDE) across every string cell in a workbook.
+ */
+function neutralizeFormulaCell(val: string): string {
+  if (/^[\s\t\r\n]*[=+\-@|]/.test(val)) {
+    return `'${val}`;
+  }
+  return val;
+}
+
+function sanitizeWorkbookCells(wb: XLSX.WorkBook): void {
+  for (const sheetName of wb.SheetNames || []) {
+    const ws = wb.Sheets?.[sheetName];
+    if (!ws) continue;
+    for (const key of Object.keys(ws)) {
+      if (key.startsWith("!")) continue;
+      const cell = ws[key];
+      if (cell && cell.t === "s" && typeof cell.v === "string") {
+        cell.v = neutralizeFormulaCell(cell.v);
+        if (typeof cell.w === "string") {
+          cell.w = neutralizeFormulaCell(cell.w);
+        }
+      }
+    }
+  }
+}
+
+/**
  * Exports a pre-built SheetJS `XLSX.WorkBook` across Desktop, Mobile Browsers, and Capacitor WebViews.
  */
 export async function exportWorkbookToExcel(wb: XLSX.WorkBook, filename: string): Promise<void> {
   try {
+    sanitizeWorkbookCells(wb);
     const safeFilename = sanitizeFileName(filename, ".xlsx");
     const arrayBuf = XLSX.write(wb, { bookType: "xlsx", type: "array" }) as ArrayBuffer;
     const bytes = new Uint8Array(arrayBuf);
@@ -581,37 +609,49 @@ function openPrintableHtmlView(targetEl: HTMLElement, docTitle: string): boolean
   if (typeof window === "undefined") return false;
   const previewWin = window.open("", "_blank");
   if (!previewWin) return false;
+  try {
+    previewWin.opener = null;
+  } catch {
+    // ignore read-only opener in restricted browsers
+  }
 
-  const clone = targetEl.cloneNode(true) as HTMLElement;
+  const previewDoc = previewWin.document;
+  previewDoc.open();
+  previewDoc.write("<!DOCTYPE html><html><head><meta charset='utf-8' /><meta name='viewport' content='width=device-width, initial-scale=1.0' /></head><body></body></html>");
+  previewDoc.close();
+
+  const titleEl = previewDoc.createElement("title");
+  titleEl.textContent = docTitle || "Document Print";
+  previewDoc.head.appendChild(titleEl);
+
+  const styleEl = previewDoc.createElement("style");
+  styleEl.textContent = [
+    "body { font-family: Arial, Helvetica, sans-serif; background: #fff; color: #000; margin: 16px; }",
+    "table { width: 100%; border-collapse: collapse; }",
+    "th, td { border: 1px solid #000; padding: 6px 8px; font-size: 11px; }",
+    "th { background: #f2f2f2; font-weight: 700; }",
+    ".toolbar { display: flex; gap: 8px; margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid #ddd; }",
+    ".btn { padding: 8px 14px; border-radius: 6px; border: 1px solid #0ea5e9; background: #0ea5e9; color: #fff; font-weight: 600; font-size: 13px; cursor: pointer; }",
+    "@media print { .toolbar { display: none !important; } body { margin: 0; } }",
+  ].join("\n");
+  previewDoc.head.appendChild(styleEl);
+
+  const toolbar = previewDoc.createElement("div");
+  toolbar.className = "toolbar";
+  const printBtn = previewDoc.createElement("button");
+  printBtn.type = "button";
+  printBtn.className = "btn";
+  printBtn.textContent = "Print / Save PDF";
+  printBtn.addEventListener("click", () => previewWin.print());
+  toolbar.appendChild(printBtn);
+  previewDoc.body.appendChild(toolbar);
+
+  const clone = previewDoc.importNode(targetEl, true) as HTMLElement;
   clone.classList.remove("hidden", "print:block");
   clone.style.display = "block";
-  clone.querySelectorAll(".no-print, button").forEach((n) => n.remove());
+  clone.querySelectorAll(".no-print, button, script, iframe").forEach((n) => n.remove());
+  previewDoc.body.appendChild(clone);
 
-  previewWin.document.open();
-  previewWin.document.write(`<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${docTitle.replace(/[<>]/g, "")}</title>
-  <style>
-    body { font-family: Arial, Helvetica, sans-serif; background: #fff; color: #000; margin: 16px; }
-    table { width: 100%; border-collapse: collapse; }
-    th, td { border: 1px solid #000; padding: 6px 8px; font-size: 11px; }
-    th { background: #f2f2f2; font-weight: 700; }
-    .toolbar { display: flex; gap: 8px; margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid #ddd; }
-    .btn { padding: 8px 14px; border-radius: 6px; border: 1px solid #0ea5e9; background: #0ea5e9; color: #fff; font-weight: 600; font-size: 13px; cursor: pointer; }
-    @media print { .toolbar { display: none !important; } body { margin: 0; } }
-  </style>
-</head>
-<body>
-  <div class="toolbar">
-    <button class="btn" onclick="window.print()">Print / Save PDF</button>
-  </div>
-  ${clone.outerHTML}
-</body>
-</html>`);
-  previewWin.document.close();
   return true;
 }
 

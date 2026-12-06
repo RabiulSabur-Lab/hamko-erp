@@ -107,7 +107,10 @@ export function NewOrderModal({
   const { profile, user } = useAuth();
   const isEditing = Boolean(order && order.id);
 
-  const { isSuperAdmin: isAdmin } = resolveVerifiedRole(profile, user);
+  const { isSuperAdmin: isAdmin, isManagerOrAdmin } = resolveVerifiedRole(profile, user);
+  const allowedStatuses = isManagerOrAdmin
+    ? orderStatuses
+    : orderStatuses.filter((s) => s === "Draft" || s === "Pending" || s === status);
 
   const [customerId, setCustomerId] = useState("");
   const [status, setStatus] = useState("Draft");
@@ -974,7 +977,7 @@ export function NewOrderModal({
           <div className="space-y-1.5">
             <Label>{t("status")}</Label>
             <Select value={status} onChange={(e) => setStatus(e.target.value)}>
-              {orderStatuses.map((s) => (
+              {allowedStatuses.map((s) => (
                 <option key={s} value={s}>
                   {t(s.toLowerCase())}
                 </option>

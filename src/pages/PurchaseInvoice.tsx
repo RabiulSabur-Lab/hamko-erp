@@ -228,7 +228,7 @@ export function PurchaseInvoice() {
 
   const immediatePaid = useMemo(() => {
     const paid = Number(paidAmount) || 0;
-    return Math.min(totalAmount, Math.max(0, paid));
+    return r2(Math.min(totalAmount, Math.max(0, paid)));
   }, [paidAmount, totalAmount]);
 
   const netPayableAdded = useMemo(() => {
@@ -320,7 +320,12 @@ export function PurchaseInvoice() {
         };
       });
 
-      // 1. Direct Supabase insertion into purchase_invoices (gracefully continues to stock_transactions mirror if purchase_invoices table is not in schema cache)
+      // Derive header totals directly from freshly rounded line items
+      const computedTotal = r2(lineItems.reduce((s, li) => r2(s + li.subtotal), 0));
+      const computedPaid = r2(Math.min(computedTotal, Math.max(0, Number(paidAmount) || 0)));
+      const computedDue = r2(Math.max(0, computedTotal - computedPaid));
+
+      // 1. Direct Supabase insertion into purchase_invoices (strictly surface FK/constraint errors — never swallow 23503!)
       const cleanChalan = {
         id: invoiceId,
         invoice_number: invoiceNumber.trim(),
@@ -328,10 +333,12 @@ export function PurchaseInvoice() {
         supplier_name: selectedSupplier.name,
         chalan_number: invoiceNumber.trim(),
         invoice_date: invoiceDate,
-        total_amount: totalAmount,
-        paid_amount: immediatePaid,
-        due_amount: netPayableAdded,
-        payment_status: netPayableAdded <= 0 ? "paid" : immediatePaid > 0 ? "partial" : "unpaid",
+        warehouse: warehouse.trim() || "Main",
+        status: "Received",
+        total_amount: computedTotal,
+        paid_amount: computedPaid,
+        due_amount: computedDue,
+        payment_status: computedDue <= 0 && computedTotal > 0 ? "paid" : computedPaid > 0 ? "partial" : "unpaid",
         items: lineItems,
         notes: notes.trim() || null,
       };
@@ -341,7 +348,6 @@ export function PurchaseInvoice() {
         piErr &&
         (piErr.code === "PGRST205" ||
           piErr.code === "42P01" ||
-          piErr.code === "23503" ||
           String(piErr.message || "").toLowerCase().includes("schema cache") ||
           String(piErr.message || "").toLowerCase().includes("does not exist"));
 

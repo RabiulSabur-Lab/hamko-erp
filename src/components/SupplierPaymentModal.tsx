@@ -160,6 +160,14 @@ export function SupplierPaymentModal({
       toast.error("Please enter a valid positive payment amount");
       return;
     }
+    if (paymentMode === "Cheque" && (!chequeNo.trim() || !bankName.trim())) {
+      toast.error("Please enter both Cheque Number and Bank Name for cheque payments");
+      return;
+    }
+    if (paymentMode === "Bank Transfer" && !bankName.trim()) {
+      toast.error("Please enter the Bank Name for bank transfer payments");
+      return;
+    }
 
     setSaving(true);
     try {
@@ -176,7 +184,15 @@ export function SupplierPaymentModal({
       }
 
       const paymentId = generateUuid();
-      const dbPaymentMethod = paymentMode.toLowerCase().includes("bank") ? "bank" : paymentMode.toLowerCase().includes("cheque") ? "cheque" : paymentMode.toLowerCase().includes("bkash") ? "mfs" : "cash";
+      const modeLower = paymentMode.toLowerCase();
+      const dbPaymentMethod =
+        modeLower.includes("cheque") || modeLower.includes("check")
+          ? "cheque"
+          : modeLower.includes("bank")
+            ? "bank"
+            : modeLower.includes("bkash") || modeLower.includes("mfs")
+              ? "mfs"
+              : "cash";
 
       const { error: spayErr } = await supabase.from("supplier_payments").insert({
         id: paymentId,
@@ -186,6 +202,16 @@ export function SupplierPaymentModal({
         supplier_name: selectedSupplier.name,
         amount: payAmount,
         payment_method: dbPaymentMethod,
+        payment_mode: paymentMode,
+        payment_type: "Payment",
+        bank_name: (paymentMode === "Bank Transfer" || paymentMode === "Cheque") ? bankName.trim() || null : null,
+        cheque_no: paymentMode === "Cheque" ? (chequeNo.trim() || null) : null,
+        cheque_date: paymentMode === "Cheque" ? (chequeDate || null) : null,
+        transaction_id: (paymentMode === "Bank Transfer" || paymentMode === "MFS/Bkash")
+          ? (transactionId.trim() || referenceNo.trim() || null)
+          : null,
+        invoice_id: selectedInvoiceId || null,
+        chalan_id: selectedInvoiceId || null,
         payment_date: paymentDate,
         notes: finalNotes || null,
       });
@@ -194,7 +220,6 @@ export function SupplierPaymentModal({
         spayErr &&
         (spayErr.code === "PGRST205" ||
           spayErr.code === "42P01" ||
-          spayErr.code === "23503" ||
           String(spayErr.message || "").toLowerCase().includes("schema cache") ||
           String(spayErr.message || "").toLowerCase().includes("does not exist"));
 

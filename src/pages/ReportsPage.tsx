@@ -335,28 +335,27 @@ export function ReportsPage() {
       if (mounted) setLoading(false);
     }, 3500);
 
+    let realtimeTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleSync = () => {
+      if (realtimeTimer) clearTimeout(realtimeTimer);
+      realtimeTimer = setTimeout(() => {
+        if (mounted) void syncRemoteData();
+      }, 400);
+    };
+
     const rChannel = supabase
       .channel("reports-page-realtime")
-      .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, () => {
-        if (mounted) void syncRemoteData();
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "collections" }, () => {
-        if (mounted) void syncRemoteData();
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "expenses" }, () => {
-        if (mounted) void syncRemoteData();
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, () => {
-        if (mounted) void syncRemoteData();
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "products" }, () => {
-        if (mounted) void syncRemoteData();
-      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, scheduleSync)
+      .on("postgres_changes", { event: "*", schema: "public", table: "collections" }, scheduleSync)
+      .on("postgres_changes", { event: "*", schema: "public", table: "expenses" }, scheduleSync)
+      .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, scheduleSync)
+      .on("postgres_changes", { event: "*", schema: "public", table: "products" }, scheduleSync)
       .subscribe();
 
     return () => {
       mounted = false;
       clearTimeout(watchdog);
+      if (realtimeTimer) clearTimeout(realtimeTimer);
       try {
         if (rChannel && supabase?.removeChannel) {
           supabase.removeChannel(rChannel);

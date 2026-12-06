@@ -182,36 +182,36 @@ export function CustomerLedgerModal({ open, onClose, customer }: CustomerLedgerM
         const targetName = String(currentCust.name || "").trim().toLowerCase();
         if (!targetId && !targetName) return;
 
-        // CALC-14: Paginated fetches for this customer's complete lifetime orders & collections
-        const targetParty = String(currentCust?.party_code || "").trim();
-        const { data: remoteOrders } = await fetchAllPaginated<Order>(
-          (from, to) =>
-            supabase
-              .from("orders")
-              .select(
-                "*, order_items(*, product:products(name, sku_code, unit_price)), customer:customers(name, phone, current_due)"
-              )
-              .or(
-                targetId
-                  ? `customer_id.eq.${targetId}`
-                  : `party_code.eq.${targetParty},customer_name.eq.${targetName}`
-              )
-              .not("status", "in", '("Cancelled","Draft")')
-              .order("order_date", { ascending: false })
-              .range(from, to) as unknown as PromiseLike<{ data: Order[] | null; error: any }>,
-          { label: "CustomerLedger orders" },
-        );
+        // CALC-14: Paginated fetches for this customer's complete lifetime orders & collections (UUID-validated to prevent PostgREST filter injection)
+        const isSafeUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(targetId);
+        const { data: remoteOrders } = isSafeUuid
+          ? await fetchAllPaginated<Order>(
+              (from, to) =>
+                supabase
+                  .from("orders")
+                  .select(
+                    "*, order_items(*, product:products(name, sku_code, unit_price)), customer:customers(name, phone, current_due)"
+                  )
+                  .eq("customer_id", targetId)
+                  .not("status", "in", '("Cancelled","Draft")')
+                  .order("order_date", { ascending: false })
+                  .range(from, to) as unknown as PromiseLike<{ data: Order[] | null; error: any }>,
+              { label: "CustomerLedger orders" },
+            )
+          : { data: [] as Order[] };
 
-        const { data: remoteCols } = await fetchAllPaginated<Collection>(
-          (from, to) =>
-            supabase
-              .from("collections")
-              .select("*")
-              .eq("customer_id", targetId)
-              .order("collection_date", { ascending: false })
-              .range(from, to) as unknown as PromiseLike<{ data: Collection[] | null; error: any }>,
-          { label: "CustomerLedger collections" },
-        );
+        const { data: remoteCols } = isSafeUuid
+          ? await fetchAllPaginated<Collection>(
+              (from, to) =>
+                supabase
+                  .from("collections")
+                  .select("*")
+                  .eq("customer_id", targetId)
+                  .order("collection_date", { ascending: false })
+                  .range(from, to) as unknown as PromiseLike<{ data: Collection[] | null; error: any }>,
+              { label: "CustomerLedger collections" },
+            )
+          : { data: [] as Collection[] };
 
         if (cancelled) return;
 

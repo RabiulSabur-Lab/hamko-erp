@@ -492,27 +492,47 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
           });
 
           // ── Connection diagnostics & user feedback ──────────────────────────
-          setConnectionIssue(null);
-          setIsFallbackData(false);
-          setLastSynced(new Date());
-
-          if (failedResources.length > 0) {
+          if (failedResources.length > 0 && firstError) {
+            const classified = classifySupabaseError(firstError);
+            setConnectionIssue({
+              kind: classified.kind,
+              message:
+                classified.userMessage ||
+                `Partial cloud sync (${failedResources.join(", ")} failed) — showing cached data.`,
+              messageBn:
+                classified.userMessageBn ||
+                `আংশিক ক্লাউড সিঙ্ক ব্যর্থ (${failedResources.join(", ")}) — ক্যাশড ডেটা দেখানো হচ্ছে।`,
+              failedResources,
+            });
+            setIsFallbackData(true);
             console.warn(
-              `[Dashboard] Non-critical resource notice (${failedResources.join(", ")}): using available state without banner.`,
+              `[Dashboard] Cloud resource failure (${failedResources.join(", ")}):`,
+              classified.rawMessage,
             );
-          } else if (isManual) {
-            toast.success(
-              langRef.current === "bn"
-                ? "ড্যাশবোর্ড সফলভাবে আপডেট হয়েছে"
-                : "Dashboard synced with cloud",
-              { duration: 2500 },
-            );
+          } else {
+            setConnectionIssue(null);
+            setIsFallbackData(false);
+            setLastSynced(new Date());
+            if (isManual) {
+              toast.success(
+                langRef.current === "bn"
+                  ? "ড্যাশবোর্ড সফলভাবে আপডেট হয়েছে"
+                  : "Dashboard synced with cloud",
+                { duration: 2500 },
+              );
+            }
           }
         } catch (err) {
           console.warn("Dashboard Supabase fetch error:", err);
           if (!mountedRef.current) return;
-          setConnectionIssue(null);
-          setIsFallbackData(false);
+          const classified = classifySupabaseError(err);
+          setConnectionIssue({
+            kind: classified.kind,
+            message: classified.userMessage || "Unable to reach cloud database — showing cached data.",
+            messageBn: classified.userMessageBn || "ক্লাউড ডেটাবেজে সংযোগ করা যাচ্ছে না — ক্যাশড ডেটা দেখানো হচ্ছে।",
+            failedResources: ["orders", "collections", "customers", "products"],
+          });
+          setIsFallbackData(true);
         } finally {
           inFlightRef.current = null;
           if (mountedRef.current) {

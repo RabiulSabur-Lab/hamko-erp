@@ -342,7 +342,7 @@ export function App() {
     return (
       <ErrorBoundary name="AppLayout">
         <AppLayout>
-          <ErrorBoundary name={`Page:${route}`}>
+          <ErrorBoundary key={route} name={`Page:${route}`}>
             {page}
           </ErrorBoundary>
         </AppLayout>

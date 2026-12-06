@@ -170,28 +170,27 @@ export function SfaPage() {
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
 
-    // Supabase Realtime Channel
+    // Debounced Supabase Realtime Channel (prevents burst re-fetch storms)
+    let realtimeTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleReload = () => {
+      if (realtimeTimer) clearTimeout(realtimeTimer);
+      realtimeTimer = setTimeout(() => {
+        void loadData();
+      }, 400);
+    };
+
     const sfaChannel = supabase
       .channel("sfa-page-realtime")
-      .on("postgres_changes", { event: "*", schema: "public", table: "visits" }, () => {
-        loadData();
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "sales_targets" }, () => {
-        loadData();
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, () => {
-        loadData();
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "route_plan" }, () => {
-        loadData();
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "handovers" }, () => {
-        loadData();
-      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "visits" }, scheduleReload)
+      .on("postgres_changes", { event: "*", schema: "public", table: "sales_targets" }, scheduleReload)
+      .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, scheduleReload)
+      .on("postgres_changes", { event: "*", schema: "public", table: "route_plan" }, scheduleReload)
+      .on("postgres_changes", { event: "*", schema: "public", table: "handovers" }, scheduleReload)
       .subscribe();
 
     return () => {
       clearTimeout(watchdog);
+      if (realtimeTimer) clearTimeout(realtimeTimer);
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
       try {
@@ -352,6 +351,10 @@ export function SfaPage() {
   }
 
   function openNewTarget() {
+    if (!isManagerOrAdmin) {
+      toast.error("Access Denied: Only Administrators or Sales Managers can create sales targets.");
+      return;
+    }
     setEditingTarget(null);
     setTargetModalOpen(true);
   }
@@ -436,6 +439,10 @@ export function SfaPage() {
     user_id: string | null;
   }) {
     if (savingTarget) return;
+    if (!isManagerOrAdmin) {
+      toast.error("Access Denied: Only Administrators or Sales Managers can manage sales targets.");
+      return;
+    }
     const amt = r2(Number(payload.target_amount) || 0);
     const sDate = payload.period_start || payload.start_date || new Date().toISOString().slice(0, 10);
     const eDate = payload.period_end || payload.end_date || new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
@@ -763,6 +770,10 @@ export function SfaPage() {
   }
 
   function moveRouteUp(index: number) {
+    if (!isManagerOrAdmin) {
+      toast.error("Access Denied: Only Administrators or Sales Managers can modify route plans.");
+      return;
+    }
     if (index <= 0 || index >= routes.length) return;
     const next = [...routes];
     const temp = next[index];
@@ -773,6 +784,10 @@ export function SfaPage() {
   }
 
   function moveRouteDown(index: number) {
+    if (!isManagerOrAdmin) {
+      toast.error("Access Denied: Only Administrators or Sales Managers can modify route plans.");
+      return;
+    }
     if (index < 0 || index >= routes.length - 1) return;
     const next = [...routes];
     const temp = next[index];
@@ -783,6 +798,10 @@ export function SfaPage() {
   }
 
   async function removeRoute(id: string) {
+    if (!isManagerOrAdmin) {
+      toast.error("Access Denied: Only Administrators or Sales Managers can modify route plans.");
+      return;
+    }
     if (!confirm("Remove this customer stop from the route plan?")) return;
     const target = routes.find((r) => r.id === id || r.customer_id === id);
 
@@ -827,6 +846,10 @@ export function SfaPage() {
   }
 
   function saveRouteEdit() {
+    if (!isManagerOrAdmin) {
+      toast.error("Access Denied: Only Administrators or Sales Managers can modify route plans.");
+      return;
+    }
     if (!editingRoute) return;
     const next = routes.map((r) =>
       r.id === editingRoute.id
@@ -840,6 +863,10 @@ export function SfaPage() {
   }
 
   function addCustomerToRoute(customerId: string) {
+    if (!isManagerOrAdmin) {
+      toast.error("Access Denied: Only Administrators or Sales Managers can modify route plans.");
+      return;
+    }
     const cust = customers.find((c) => c.id === customerId);
     if (!cust) return;
     clearRouteTombstones([cust.id]);
@@ -863,6 +890,10 @@ export function SfaPage() {
   }
 
   function syncRoutesWithCrm() {
+    if (!isManagerOrAdmin) {
+      toast.error("Access Denied: Only Administrators or Sales Managers can modify route plans.");
+      return;
+    }
     const activeCusts = Array.isArray(customers) && customers.length > 0 ? customers : (getCustomers() || []);
     const sortedCusts = [...activeCusts]
       .filter((c: Customer) => c.is_active !== false)
@@ -999,9 +1030,11 @@ export function SfaPage() {
           >
             <Receipt className="h-4 w-4" /> Day-End Handover & Cash Slip
           </Button>
-          <Button size="sm" variant="outline" onClick={openNewTarget} className="gap-1.5">
-            <Plus className="h-4 w-4" /> {t("salesTarget")}
-          </Button>
+          {isManagerOrAdmin && (
+            <Button size="sm" variant="outline" onClick={openNewTarget} className="gap-1.5">
+              <Plus className="h-4 w-4" /> {t("salesTarget")}
+            </Button>
+          )}
           <Button size="sm" onClick={openVisit} className="gap-1.5">
             <Plus className="h-4 w-4" /> {t("newVisit")}
           </Button>
@@ -1068,15 +1101,17 @@ export function SfaPage() {
                               <span className="text-xs text-muted-foreground">No GPS</span>
                             )}
                           </div>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            onClick={() => setDeletingVisit(v)}
-                            title={t("delete") || "Delete Visit"}
-                            className="h-7 w-7 text-muted-foreground hover:text-destructive hover:bg-destructive/10"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
+                          {(isManagerOrAdmin || (Boolean(v.visited_by) && String(v.visited_by).trim() === currentUserId)) && (
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              onClick={() => setDeletingVisit(v)}
+                              title={t("delete") || "Delete Visit"}
+                              className="h-8 w-8 text-muted-foreground hover:text-destructive hover:bg-destructive/10"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          )}
                         </div>
                       </div>
                     ))}
@@ -1127,15 +1162,19 @@ export function SfaPage() {
                               )}
                             </TableCell>
                             <TableCell className="text-right sticky right-0 z-10 bg-white/85 dark:bg-slate-900/90 backdrop-blur-md shadow-[-4px_0_8px_-2px_rgba(15,23,42,0.06)]">
-                              <Button
-                                variant="ghost"
-                                size="icon"
-                                onClick={() => setDeletingVisit(v)}
-                                title={t("delete") || "Delete Visit"}
-                                className="h-8 w-8 text-muted-foreground hover:text-destructive hover:bg-destructive/10"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </Button>
+                              {(isManagerOrAdmin || (Boolean(v.visited_by) && String(v.visited_by).trim() === currentUserId)) ? (
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  onClick={() => setDeletingVisit(v)}
+                                  title={t("delete") || "Delete Visit"}
+                                  className="h-8 w-8 text-muted-foreground hover:text-destructive hover:bg-destructive/10"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </Button>
+                              ) : (
+                                <span className="text-xs text-muted-foreground">—</span>
+                              )}
                             </TableCell>
                           </TableRow>
                         ))}
@@ -1195,26 +1234,28 @@ export function SfaPage() {
                             </div>
                           </div>
 
-                          <div className="flex items-center justify-end gap-1 pt-1 border-t border-border/40">
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              className="h-7 text-xs gap-1"
-                              onClick={() => handleEditTarget(tg)}
-                            >
-                              <Pencil className="h-3.5 w-3.5" />
-                              <span>Edit</span>
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              className="h-7 text-xs gap-1 text-destructive hover:bg-destructive/10"
-                              onClick={() => handleDeleteTarget(tg)}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                              <span>Delete</span>
-                            </Button>
-                          </div>
+                          {isManagerOrAdmin && (
+                            <div className="flex items-center justify-end gap-1 pt-1 border-t border-border/40">
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className="h-7 text-xs gap-1"
+                                onClick={() => handleEditTarget(tg)}
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                                <span>Edit</span>
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className="h-7 text-xs gap-1 text-destructive hover:bg-destructive/10"
+                                onClick={() => handleDeleteTarget(tg)}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                <span>Delete</span>
+                              </Button>
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -1280,24 +1321,28 @@ export function SfaPage() {
                                 </div>
                               </TableCell>
                               <TableCell className="text-right sticky right-0 z-10 bg-white/85 dark:bg-slate-900/90 backdrop-blur-md shadow-[-4px_0_8px_-2px_rgba(15,23,42,0.06)]">
-                                <div className="flex justify-end gap-1">
-                                  <Button
-                                    variant="ghost"
-                                    size="icon"
-                                    onClick={() => handleEditTarget(tg)}
-                                    title={t("edit") || "Edit Target"}
-                                  >
-                                    <Pencil className="h-3.5 w-3.5" />
-                                  </Button>
-                                  <Button
-                                    variant="ghost"
-                                    size="icon"
-                                    onClick={() => handleDeleteTarget(tg)}
-                                    title={t("delete") || "Delete Target"}
-                                  >
-                                    <Trash2 className="h-3.5 w-3.5 text-destructive" />
-                                  </Button>
-                                </div>
+                                {isManagerOrAdmin ? (
+                                  <div className="flex justify-end gap-1">
+                                    <Button
+                                      variant="ghost"
+                                      size="icon"
+                                      onClick={() => handleEditTarget(tg)}
+                                      title={t("edit") || "Edit Target"}
+                                    >
+                                      <Pencil className="h-3.5 w-3.5" />
+                                    </Button>
+                                    <Button
+                                      variant="ghost"
+                                      size="icon"
+                                      onClick={() => handleDeleteTarget(tg)}
+                                      title={t("delete") || "Delete Target"}
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                                    </Button>
+                                  </div>
+                                ) : (
+                                  <span className="text-xs text-muted-foreground">—</span>
+                                )}
                               </TableCell>
                             </TableRow>
                           );
@@ -1322,41 +1367,43 @@ export function SfaPage() {
                     Sequence and manage sales visit stops, re-order sequence, or sync dynamically with CRM customers.
                   </p>
                 </div>
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => setAreaModalOpen(true)}
-                    className="gap-1.5"
-                  >
-                    <MapPin className="h-3.5 w-3.5" />
-                    <span>Manage Areas</span>
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={syncRoutesWithCustomers}
-                    className="gap-1.5"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    <span>Sync with CRM</span>
-                  </Button>
-                  <Button
-                    size="sm"
-                    onClick={() => {
-                      setRouteForm({
-                        day_of_week: "Monday",
-                        notes: "",
-                        customer_id: customers[0]?.id || "",
-                      });
-                      setAddRouteOpen(true);
-                    }}
-                    className="gap-1.5"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    <span>Add Stop</span>
-                  </Button>
-                </div>
+                {isManagerOrAdmin && (
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setAreaModalOpen(true)}
+                      className="gap-1.5"
+                    >
+                      <MapPin className="h-3.5 w-3.5" />
+                      <span>Manage Areas</span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={syncRoutesWithCustomers}
+                      className="gap-1.5"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>Sync with CRM</span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      onClick={() => {
+                        setRouteForm({
+                          day_of_week: "Monday",
+                          notes: "",
+                          customer_id: customers[0]?.id || "",
+                        });
+                        setAddRouteOpen(true);
+                      }}
+                      className="gap-1.5"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>Add Stop</span>
+                    </Button>
+                  </div>
+                )}
               </div>
 
               {/* Filters */}
@@ -1453,27 +1500,29 @@ export function SfaPage() {
                               </div>
                             </div>
 
-                            {/* Move Up/Down Buttons */}
-                            <div className="flex items-center gap-1 shrink-0">
-                              <button
-                                type="button"
-                                disabled={originalIndex <= 0}
-                                onClick={() => moveRouteUp(originalIndex)}
-                                className="p-1 rounded text-muted-foreground hover:bg-muted disabled:opacity-20"
-                                title="Move Stop Up"
-                              >
-                                <ArrowUp className="h-4 w-4" />
-                              </button>
-                              <button
-                                type="button"
-                                disabled={originalIndex >= routes.length - 1}
-                                onClick={() => moveRouteDown(originalIndex)}
-                                className="p-1 rounded text-muted-foreground hover:bg-muted disabled:opacity-20"
-                                title="Move Stop Down"
-                              >
-                                <ArrowDown className="h-4 w-4" />
-                              </button>
-                            </div>
+                            {/* Move Up/Down Buttons (Managers/Admins only) */}
+                            {isManagerOrAdmin && (
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={originalIndex <= 0}
+                                  onClick={() => moveRouteUp(originalIndex)}
+                                  className="p-1 rounded text-muted-foreground hover:bg-muted disabled:opacity-20"
+                                  title="Move Stop Up"
+                                >
+                                  <ArrowUp className="h-4 w-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={originalIndex >= routes.length - 1}
+                                  onClick={() => moveRouteDown(originalIndex)}
+                                  className="p-1 rounded text-muted-foreground hover:bg-muted disabled:opacity-20"
+                                  title="Move Stop Down"
+                                >
+                                  <ArrowDown className="h-4 w-4" />
+                                </button>
+                              </div>
+                            )}
                           </div>
 
                           <div className="text-xs text-muted-foreground space-y-1">
@@ -1498,33 +1547,35 @@ export function SfaPage() {
                             )}
                           </div>
 
-                          <div className="flex items-center justify-end gap-1 pt-1 border-t border-border/40">
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              className="h-7 text-xs gap-1"
-                              onClick={() => {
-                                setEditingRoute(r);
-                                setRouteForm({
-                                  day_of_week: r.day_of_week || "Monday",
-                                  notes: r.notes || "",
-                                });
-                                setRouteModalOpen(true);
-                              }}
-                            >
-                              <Pencil className="h-3.5 w-3.5" />
-                              <span>Edit</span>
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              className="h-7 text-xs gap-1 text-destructive hover:bg-destructive/10"
-                              onClick={() => removeRoute(r.id)}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                              <span>Remove</span>
-                            </Button>
-                          </div>
+                          {isManagerOrAdmin && (
+                            <div className="flex items-center justify-end gap-1 pt-1 border-t border-border/40">
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className="h-7 text-xs gap-1"
+                                onClick={() => {
+                                  setEditingRoute(r);
+                                  setRouteForm({
+                                    day_of_week: r.day_of_week || "Monday",
+                                    notes: r.notes || "",
+                                  });
+                                  setRouteModalOpen(true);
+                                }}
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                                <span>Edit</span>
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className="h-7 text-xs gap-1 text-destructive hover:bg-destructive/10"
+                                onClick={() => removeRoute(r.id)}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                <span>Remove</span>
+                              </Button>
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -1556,26 +1607,30 @@ export function SfaPage() {
                                 </span>
                               </TableCell>
                               <TableCell className="text-center">
-                                <div className="flex items-center justify-center gap-0.5">
-                                  <button
-                                    type="button"
-                                    disabled={originalIndex <= 0}
-                                    onClick={() => moveRouteUp(originalIndex)}
-                                    className="p-1 text-muted-foreground hover:text-foreground disabled:opacity-20 disabled:hover:text-muted-foreground transition-opacity"
-                                    title="Move Stop Up"
-                                  >
-                                    <ArrowUp className="h-3.5 w-3.5" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={originalIndex >= routes.length - 1}
-                                    onClick={() => moveRouteDown(originalIndex)}
-                                    className="p-1 text-muted-foreground hover:text-foreground disabled:opacity-20 disabled:hover:text-muted-foreground transition-opacity"
-                                    title="Move Stop Down"
-                                  >
-                                    <ArrowDown className="h-3.5 w-3.5" />
-                                  </button>
-                                </div>
+                                {isManagerOrAdmin ? (
+                                  <div className="flex items-center justify-center gap-0.5">
+                                    <button
+                                      type="button"
+                                      disabled={originalIndex <= 0}
+                                      onClick={() => moveRouteUp(originalIndex)}
+                                      className="p-1 text-muted-foreground hover:text-foreground disabled:opacity-20 disabled:hover:text-muted-foreground transition-opacity"
+                                      title="Move Stop Up"
+                                    >
+                                      <ArrowUp className="h-3.5 w-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={originalIndex >= routes.length - 1}
+                                      onClick={() => moveRouteDown(originalIndex)}
+                                      className="p-1 text-muted-foreground hover:text-foreground disabled:opacity-20 disabled:hover:text-muted-foreground transition-opacity"
+                                      title="Move Stop Down"
+                                    >
+                                      <ArrowDown className="h-3.5 w-3.5" />
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <span className="text-xs text-muted-foreground">—</span>
+                                )}
                               </TableCell>
                               <TableCell>
                                 <div className="flex items-center gap-2">
@@ -1604,33 +1659,37 @@ export function SfaPage() {
                                 {r.notes || "—"}
                               </TableCell>
                               <TableCell className="text-right sticky right-0 z-10 bg-white/85 dark:bg-slate-900/90 backdrop-blur-md shadow-[-4px_0_8px_-2px_rgba(15,23,42,0.06)]">
-                                <div className="flex items-center justify-end gap-1">
-                                  <Button
-                                    variant="ghost"
-                                    size="icon"
-                                    onClick={() => {
-                                      setEditingRoute(r);
-                                      setRouteForm({
-                                        day_of_week: r.day_of_week || "Monday",
-                                        notes: r.notes || "",
-                                      });
-                                      setRouteModalOpen(true);
-                                    }}
-                                    title="Edit Stop Details"
-                                    className="h-8 w-8"
-                                  >
-                                    <Pencil className="h-3.5 w-3.5" />
-                                  </Button>
-                                  <Button
-                                    variant="ghost"
-                                    size="icon"
-                                    onClick={() => removeRoute(r.id)}
-                                    title="Remove Stop"
-                                    className="h-8 w-8 text-destructive hover:bg-destructive/10"
-                                  >
-                                    <Trash2 className="h-3.5 w-3.5" />
-                                  </Button>
-                                </div>
+                                {isManagerOrAdmin ? (
+                                  <div className="flex items-center justify-end gap-1">
+                                    <Button
+                                      variant="ghost"
+                                      size="icon"
+                                      onClick={() => {
+                                        setEditingRoute(r);
+                                        setRouteForm({
+                                          day_of_week: r.day_of_week || "Monday",
+                                          notes: r.notes || "",
+                                        });
+                                        setRouteModalOpen(true);
+                                      }}
+                                      title="Edit Stop Details"
+                                      className="h-8 w-8"
+                                    >
+                                      <Pencil className="h-3.5 w-3.5" />
+                                    </Button>
+                                    <Button
+                                      variant="ghost"
+                                      size="icon"
+                                      onClick={() => removeRoute(r.id)}
+                                      title="Remove Stop"
+                                      className="h-8 w-8 text-destructive hover:bg-destructive/10"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                    </Button>
+                                  </div>
+                                ) : (
+                                  <span className="text-xs text-muted-foreground">—</span>
+                                )}
                               </TableCell>
                             </TableRow>
                           );

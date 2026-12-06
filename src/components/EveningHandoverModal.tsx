@@ -1,4 +1,5 @@
 import { useState, useMemo, useEffect } from "react";
+import { createPortal } from "react-dom";
 import { Dialog } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -434,6 +435,7 @@ export function EveningHandoverModal({
   }
 
   return (
+    <>
     <Dialog open={open} onClose={onClose} title="Evening Handover & Cash Reconciliation" size="lg">
       <div className="space-y-4">
         {/* Role Toggle Switcher — Cashier tab strictly restricted to authorized Admins/Managers/Accountants */}
@@ -531,7 +533,7 @@ export function EveningHandoverModal({
 
             {/* Generated Slip Display (if completed) */}
             {generatedSlip ? (
-              <div id="print-handover-slip" className="rounded-xl border-2 border-primary/40 bg-card p-5 space-y-4 shadow-sm">
+              <div id="handover-slip-preview" className="rounded-xl border-2 border-primary/40 bg-card p-5 space-y-4 shadow-sm">
                 <div className="flex justify-between items-start border-b pb-3">
                   <div>
                     <div className="flex items-center gap-2">
@@ -640,6 +642,7 @@ export function EveningHandoverModal({
                       void printElementOrDocument({
                         elementId: "print-handover-slip",
                         filename: `Cash_Handover_${generatedSlip.handover_number}`,
+                        bodyPrintClass: "printing-handover",
                         orientation: "portrait",
                         title: `Cash Handover Slip ${generatedSlip.handover_number}`,
                       })
@@ -825,5 +828,81 @@ export function EveningHandoverModal({
         </div>
       </div>
     </Dialog>
+
+    {open && generatedSlip && typeof document !== "undefined" &&
+      createPortal(
+        <div id="print-handover-slip" className="hidden print:block bg-white text-black p-6 max-w-2xl mx-auto">
+          <div style={{ borderBottom: "2px solid #000", paddingBottom: "8px", marginBottom: "12px", display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+            <div>
+              <h2 style={{ fontSize: "18px", fontWeight: 700, margin: 0 }}>HAMKO COOKWARE — EVENING CASH HANDOVER SLIP</h2>
+              <p style={{ fontSize: "12px", margin: "4px 0 0 0", fontFamily: "monospace" }}>
+                Slip ID: {generatedSlip.handover_number} | Officer: {generatedSlip.officer_name}
+              </p>
+            </div>
+            <div style={{ fontSize: "11px", fontWeight: 700, border: "1.5px solid #000", padding: "4px 8px" }}>
+              {generatedSlip.status === "VERIFIED" ? "VERIFIED BY CASHIER" : "PENDING CASHIER RECEIPT"}
+            </div>
+          </div>
+
+          <table style={{ width: "100%", borderCollapse: "collapse", marginBottom: "14px", fontSize: "12px" }}>
+            <tbody>
+              <tr>
+                <td style={{ border: "1px solid #000", padding: "6px 8px", fontWeight: 700 }}>Session Date</td>
+                <td style={{ border: "1px solid #000", padding: "6px 8px", textAlign: "right" }}>
+                  {new Date(generatedSlip.session_date).toLocaleDateString()}
+                </td>
+              </tr>
+              <tr>
+                <td style={{ border: "1px solid #000", padding: "6px 8px", fontWeight: 700 }}>Vouchers / Receipts Included</td>
+                <td style={{ border: "1px solid #000", padding: "6px 8px", textAlign: "right" }}>
+                  {generatedSlip.collection_ids?.length || summary.count}
+                </td>
+              </tr>
+              <tr>
+                <td style={{ border: "1px solid #000", padding: "6px 8px", fontWeight: 700 }}>Physical Cash to Handover</td>
+                <td style={{ border: "1px solid #000", padding: "6px 8px", textAlign: "right", fontWeight: 700 }}>
+                  ৳{formatCurrency(generatedSlip.cash_amount)}
+                </td>
+              </tr>
+              <tr>
+                <td style={{ border: "1px solid #000", padding: "6px 8px", fontWeight: 700 }}>Digital (bKash / MFS)</td>
+                <td style={{ border: "1px solid #000", padding: "6px 8px", textAlign: "right" }}>
+                  ৳{formatCurrency(generatedSlip.bkash_amount)}
+                </td>
+              </tr>
+              <tr>
+                <td style={{ border: "1px solid #000", padding: "6px 8px", fontWeight: 700 }}>Cheques / Bank Slips</td>
+                <td style={{ border: "1px solid #000", padding: "6px 8px", textAlign: "right" }}>
+                  ৳{formatCurrency(generatedSlip.cheque_amount)}
+                </td>
+              </tr>
+              <tr style={{ backgroundColor: "#f2f2f2" }}>
+                <td style={{ border: "1.5px solid #000", padding: "8px", fontWeight: 700, fontSize: "13px" }}>TOTAL HANDOVER AMOUNT</td>
+                <td style={{ border: "1.5px solid #000", padding: "8px", textAlign: "right", fontWeight: 700, fontSize: "13px" }}>
+                  ৳{formatCurrency(generatedSlip.total_amount)}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+
+          <div style={{ border: "1.5px dashed #000", padding: "10px", textAlign: "center", marginBottom: "28px" }}>
+            <div style={{ fontSize: "11px", fontWeight: 700, letterSpacing: "0.08em" }}>CASHIER VERIFICATION PIN</div>
+            <div style={{ fontSize: "26px", fontWeight: 800, fontFamily: "monospace", letterSpacing: "0.2em", marginTop: "4px" }}>
+              {generatedSlip.verification_pin}
+            </div>
+          </div>
+
+          <div style={{ display: "flex", justifyContent: "space-between", marginTop: "36px", fontSize: "12px" }}>
+            <div style={{ borderTop: "1px solid #000", paddingTop: "4px", width: "40%", textAlign: "center" }}>
+              Sales Officer Signature
+            </div>
+            <div style={{ borderTop: "1px solid #000", paddingTop: "4px", width: "40%", textAlign: "center" }}>
+              Cashier / Accounts Verification
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+    </>
   );
 }

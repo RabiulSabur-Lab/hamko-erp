@@ -106,16 +106,25 @@ export function CustomersPage() {
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
 
+    let realtimeTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleReload = () => {
+      if (realtimeTimer) clearTimeout(realtimeTimer);
+      realtimeTimer = setTimeout(() => {
+        if (mountedRef.current) void loadData();
+      }, 400);
+    };
+
     const custChannel = supabase
       .channel("customers-page-realtime")
-      .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, () => loadData())
-      .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, () => loadData())
-      .on("postgres_changes", { event: "*", schema: "public", table: "collections" }, () => loadData())
+      .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, scheduleReload)
+      .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, scheduleReload)
+      .on("postgres_changes", { event: "*", schema: "public", table: "collections" }, scheduleReload)
       .subscribe();
 
     return () => {
       mountedRef.current = false;
       clearTimeout(watchdog);
+      if (realtimeTimer) clearTimeout(realtimeTimer);
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
       try {

@@ -698,12 +698,8 @@ export async function pushAllLocalDataToSupabase(
       }
 
       if (!targetCustId || !validCustIds.has(targetCustId)) {
-        // Fallback to first available customer so order is preserved
-        targetCustId = dbCustomers?.[0]?.id || null;
-      }
-
-      if (!targetCustId) {
-        summary.errors.push(`Order ${o.order_number} skipped: No valid customer linked.`);
+        // Never silently reassign an unlinked order to dbCustomers[0] (prevents ledger corruption)
+        summary.errors.push(`Order ${o.order_number} skipped: Customer "${o.customer?.name || o.customer_id || "unknown"}" not found in cloud database.`);
         continue;
       }
 
@@ -886,10 +882,10 @@ export async function pushAllLocalDataToSupabase(
       }
 
       if (!custId || !validCustIds.has(custId)) {
-        custId = dbCustomers?.[0]?.id || null;
+        // Never silently reassign an unlinked collection to dbCustomers[0] (prevents ledger corruption)
+        summary.errors.push(`Collection ${col.collection_number} skipped: Customer "${col.customer?.name || col.customer_id || "unknown"}" not found in cloud database.`);
+        continue;
       }
-
-      if (!custId) continue;
 
       const colAmount = Number(col.amount) || 0;
       if (colAmount <= 0) continue;
@@ -2329,12 +2325,18 @@ export async function pullFreshCloudStateToLocalStore(options?: {
 }
 
 /**
- * Downloads a complete full-fidelity JSON dump of all local ERP stores
+ * Downloads a complete full-fidelity JSON dump of ALL ERP stores (refreshing from cloud first when online).
  */
-export function exportAllLocalData(): void {
-  const exportData = {
-    version: "2.0.0",
-    exportedAt: new Date().toISOString(),
+export async function exportAllLocalData(options?: { pullCloudFirst?: boolean }): Promise<{ totalRecords: number }> {
+  if (options?.pullCloudFirst && (typeof navigator === "undefined" || navigator.onLine !== false)) {
+    try {
+      await pullFreshCloudStateToLocalStore({ force: true, silent: true });
+    } catch (err) {
+      console.warn("[Backup] Cloud pre-pull notice, exporting available local state:", err);
+    }
+  }
+
+  const tables = {
     categories: getLocalData(STORAGE_KEYS.CATEGORIES, []),
     products: getProducts(),
     customers: getCustomers(),
@@ -2342,15 +2344,40 @@ export function exportAllLocalData(): void {
     collections: getCollections(),
     expenses: getLocalData(STORAGE_KEYS.EXPENSES, []),
     inventory: getLocalData(STORAGE_KEYS.INVENTORY, []),
+    stock_transactions: getLocalData(STORAGE_KEYS.TRANSACTIONS, []),
     areas: getAreas(),
     users: getLocalData(STORAGE_KEYS.USERS, []),
     suppliers: getLocalData(STORAGE_KEYS.SUPPLIERS, []),
     purchase_invoices: getLocalData(STORAGE_KEYS.PURCHASE_INVOICES, []),
+    supplier_payments: getLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, []),
+    visits: getLocalData(STORAGE_KEYS.VISITS, []),
+    sales_targets: getLocalData(STORAGE_KEYS.TARGETS, []),
+    route_plan: getLocalData(STORAGE_KEYS.ROUTE_PLAN, []),
+    handovers: getLocalData(STORAGE_KEYS.HANDOVERS, []),
+    notifications: getLocalData(STORAGE_KEYS.NOTIFICATIONS, []),
+    procurement_audit_logs: getLocalData(STORAGE_KEYS.PROCUREMENT_AUDIT_LOGS, []),
+  };
+
+  const recordCounts: Record<string, number> = {};
+  let totalRecords = 0;
+  for (const [key, arr] of Object.entries(tables)) {
+    const len = Array.isArray(arr) ? arr.length : 0;
+    recordCounts[key] = len;
+    totalRecords += len;
+  }
+
+  const exportData = {
+    version: "3.0.0",
+    exportedAt: new Date().toISOString(),
+    source: options?.pullCloudFirst ? "supabase_cloud_and_local" : "local_snapshot",
+    recordCounts,
+    ...tables,
   };
 
   const jsonStr = JSON.stringify(exportData, null, 2);
   const dateStr = new Date().toISOString().slice(0, 10);
-  void exportJsonBackup(`hamko_erp_full_backup_${dateStr}.json`, jsonStr);
+  await exportJsonBackup(`hamko_erp_full_backup_${dateStr}.json`, jsonStr);
+  return { totalRecords };
 }
 
 /**

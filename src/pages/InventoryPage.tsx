@@ -462,6 +462,10 @@ export function InventoryPage() {
   }, [products]);
 
   function openTx(type: typeof txTypes[number], productId?: string) {
+    if (!isSuperAdmin) {
+      toast.error("Permission denied: Only administrators can record manual stock adjustments.");
+      return;
+    }
     setForm({
       transaction_type: type,
       product_id: productId || (products[0]?.id ?? ""),
@@ -473,14 +477,24 @@ export function InventoryPage() {
   }
 
   async function save() {
-    if (!form.product_id || !form.quantity) {
-      toast.error("Product and quantity required");
+    if (saving) return;
+    if (!isSuperAdmin) {
+      toast.error("Permission denied: Only administrators can record manual stock adjustments.");
       return;
     }
-    const qty = Math.max(1, Math.round(Number(form.quantity)));
+    const rawQty = Number(form.quantity);
+    if (!form.product_id || !Number.isFinite(rawQty)) {
+      toast.error("Product and valid quantity required");
+      return;
+    }
+    const txType = form.transaction_type || "Stock Out";
+    if (String(txType) === "Adjustment" ? rawQty < 0 : rawQty <= 0) {
+      toast.error(String(txType) === "Adjustment" ? "Adjusted stock cannot be negative" : "Quantity must be greater than 0");
+      return;
+    }
+    const qty = Math.round(rawQty);
     const targetProduct = products.find((p) => p.id === form.product_id);
     if (!targetProduct) return;
-    const txType = form.transaction_type || "Stock Out";
     setSaving(true);
     try {
       const delta = txType === "Stock In" ? qty : -qty;
@@ -492,8 +506,8 @@ export function InventoryPage() {
         return;
       }
 
-      // 1. Persist atomically in Supabase FIRST (RPC with FOR UPDATE lock + single fallback) - eliminates CALC-15 double-path race!
-      const { error: rpcErr } = await supabase.rpc("record_stock_transaction", {
+      // 1. Persist atomically in Supabase FIRST (RPC with FOR UPDATE lock + single fallback)
+      const { data: rpcData, error: rpcErr } = await supabase.rpc("record_stock_transaction", {
         p_tx: {
           id: txId,
           product_id: form.product_id,
@@ -507,6 +521,11 @@ export function InventoryPage() {
           transaction_date: nowIso,
         },
       });
+
+      let serverStockQuantity: number | null =
+        !rpcErr && rpcData && typeof rpcData.stock_quantity === "number"
+          ? Number(rpcData.stock_quantity)
+          : null;
 
       if (rpcErr) {
         // Surface strict business validation / RBAC errors directly without falling back
@@ -552,10 +571,12 @@ export function InventoryPage() {
         await supabase
           .from("inventory")
           .upsert({ product_id: form.product_id, warehouse: "Main", quantity: nextStock, updated_at: nowIso }, { onConflict: "product_id,warehouse" });
+        serverStockQuantity = nextStock;
       }
 
-      // 2. Confirmed in Supabase: mirror exact synced state into localStorage & React state (skipping duplicate remote write)
-      adjustProductStock(form.product_id, delta, "Main", { skipRemoteProductUpdate: true });
+      // 2. Confirmed in Supabase: mirror authoritative stock quantity into localStorage & React state (skipping duplicate remote write)
+      const effectiveDelta = serverStockQuantity !== null ? serverStockQuantity - curStockBefore : delta;
+      adjustProductStock(form.product_id, effectiveDelta, "Main", { skipRemoteProductUpdate: true });
       const sorted = attachPendingQuantities(
         filterActiveProducts(
           getProducts(),

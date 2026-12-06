@@ -59,8 +59,6 @@ export const LedgerPdfTemplate = ({ data }: { data: any }) => {
             padding: 0 !important;
           }
 
-          body.printing-ledger #root,
-          body.printing-ledger #__next,
           .ledger-pdf-container {
             visibility: visible !important;
             display: block !important;

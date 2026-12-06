@@ -21,6 +21,13 @@ import {
 
 // Run lightweight storage cleanup & WebView/PWA cache purge on boot
 if (typeof window !== "undefined") {
+  // Global safety net for unhandled async promise rejections
+  window.addEventListener("unhandledrejection", (event) => {
+    const reason = event.reason;
+    const msg = reason instanceof Error ? reason.message : String(reason || "Unknown async error");
+    console.error("[ERP] Unhandled promise rejection:", msg, reason);
+  });
+
   try {
     purgeStaleWebViewAndBrowserCaches();
     cleanupLocalStorage();

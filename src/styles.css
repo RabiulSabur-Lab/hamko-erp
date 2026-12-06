@@ -742,10 +742,12 @@ html {
     print-color-adjust: exact !important;
   }
 
-  /* When printing an invoice, collection receipt, or ledger, HIDE the main app (#root) and all dialogs/backdrops */
+  /* When printing an invoice, collection receipt, handover slip, or ledger, HIDE the main app (#root) and all dialogs/backdrops */
   body.printing-invoice #root,
   body.printing-collection #root,
   body.printing-ledger #root,
+  body.printing-handover #root,
+  body.printing-supplier-ledger #root,
   body:not(.printing-user-manual):has(#print-invoice) #root,
   body:not(.printing-user-manual):has(#print-collection-receipt) #root,
   body:not(.printing-user-manual):has(#print-ledger) #root {
@@ -760,6 +762,7 @@ html {
   body.printing-user-manual #print-invoice,
   body.printing-user-manual #print-collection-receipt,
   body.printing-user-manual #print-ledger,
+  body.printing-user-manual #print-handover-slip,
   body.printing-user-manual #print-supplier-ledger {
     display: none !important;
   }
@@ -772,14 +775,13 @@ html {
     display: none !important;
   }
 
-  /* Printable invoice and receipt containers */
+  /* Printable invoice, receipt, and handover containers (static flow so multi-page A4 documents never clip) */
   #print-invoice,
-  #print-collection-receipt {
+  #print-collection-receipt,
+  #print-handover-slip {
     display: block !important;
     visibility: visible !important;
-    position: absolute !important;
-    left: 0 !important;
-    top: 0 !important;
+    position: static !important;
     width: 100% !important;
     max-width: 100% !important;
     margin: 0 !important;
@@ -824,6 +826,7 @@ html {
 
   #print-invoice *,
   #print-collection-receipt *,
+  #print-handover-slip *,
   #print-ledger *,
   .ledger-pdf-container * {
     visibility: visible !important;
@@ -831,20 +834,51 @@ html {
 
   /* Target Print Isolation: ensure other print wrappers don't interfere */
   body.printing-invoice #print-collection-receipt,
+  body.printing-invoice #print-handover-slip,
   body.printing-invoice #print-ledger,
   body.printing-invoice .ledger-pdf-container {
     display: none !important;
   }
 
   body.printing-collection #print-invoice,
+  body.printing-collection #print-handover-slip,
   body.printing-collection #print-ledger,
   body.printing-collection .ledger-pdf-container {
     display: none !important;
   }
 
-  body.printing-ledger #print-invoice,
-  body.printing-ledger #print-collection-receipt {
+  body.printing-handover #print-invoice,
+  body.printing-handover #print-collection-receipt,
+  body.printing-handover #print-ledger,
+  body.printing-handover .ledger-pdf-container {
     display: none !important;
+  }
+
+  body.printing-ledger #print-invoice,
+  body.printing-ledger #print-collection-receipt,
+  body.printing-ledger #print-handover-slip {
+    display: none !important;
+  }
+
+  /* Thermal POS Receipt Support (80mm and 58mm roll printers) */
+  .thermal-receipt-80mm {
+    width: 72mm !important;
+    max-width: 80mm !important;
+    margin: 0 auto !important;
+    padding: 2mm !important;
+    font-family: "Courier New", Courier, monospace !important;
+    font-size: 11px !important;
+    line-height: 1.3 !important;
+  }
+
+  .thermal-receipt-58mm {
+    width: 50mm !important;
+    max-width: 58mm !important;
+    margin: 0 auto !important;
+    padding: 1.5mm !important;
+    font-family: "Courier New", Courier, monospace !important;
+    font-size: 10px !important;
+    line-height: 1.25 !important;
   }
 
   html, body, #root, #__next, .print-container {
@@ -1020,21 +1054,24 @@ html {
     print-color-adjust: exact !important;
   }
 
-  /* Prevent child elements from forcing page break in 1-page documents */
-  #print-invoice table,
+  /* Keep table rows, headers, summary blocks and signatures intact without blocking multi-page invoice tables */
   #print-invoice tr,
   #print-invoice td,
   #print-invoice th,
-  #print-invoice p,
-  #print-invoice div,
-  #print-collection-receipt table,
+  #print-invoice .pi-header,
+  #print-invoice .pi-meta-grid,
+  #print-invoice .pi-summary,
+  #print-invoice .pi-signatures,
   #print-collection-receipt tr,
   #print-collection-receipt td,
   #print-collection-receipt th,
-  #print-collection-receipt p,
-  #print-collection-receipt div {
+  #print-handover-slip {
     page-break-inside: avoid !important;
     break-inside: avoid !important;
+  }
+
+  #print-invoice thead {
+    display: table-header-group !important;
   }
 
   .print-invoice-root {
@@ -1043,8 +1080,8 @@ html {
     margin: 0 !important;
     padding: 0 !important;
     box-sizing: border-box !important;
-    page-break-after: avoid !important;
-    break-after: avoid !important;
+    page-break-inside: auto !important;
+    break-inside: auto !important;
   }
 
   .pi-items-table,

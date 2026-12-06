@@ -294,13 +294,13 @@ export function AppLayout({ children }: { children: ReactNode }) {
       {/* Main content */}
       <div className="relative z-10 lg:pl-56 xl:pl-60 min-w-0">
         {isMobileViewport ? (
-          /* Mobile Top Header (<768px): Synchronized Apple Liquid Glass matching Desktop Web Header */
-          <header className="md:hidden sticky top-0 z-20 flex h-14 items-center gap-2 border-b border-white/75 dark:border-white/12 bg-white/65 dark:bg-slate-950/65 text-foreground px-3 backdrop-blur-2xl backdrop-saturate-200 shadow-[0_4px_24px_0_rgba(31,38,135,0.05)] dark:shadow-[0_4px_24px_0_rgba(0,0,0,0.3)]">
+          /* Mobile Top Header (<768px): Synchronized Apple Liquid Glass matching Desktop Web Header with safe-area & 40px+ touch targets */
+          <header className="md:hidden sticky top-0 z-20 flex min-h-14 pt-[env(safe-area-inset-top)] items-center gap-1.5 border-b border-white/75 dark:border-white/12 bg-white/65 dark:bg-slate-950/65 text-foreground px-2.5 backdrop-blur-2xl backdrop-saturate-200 shadow-[0_4px_24px_0_rgba(31,38,135,0.05)] dark:shadow-[0_4px_24px_0_rgba(0,0,0,0.3)]">
             {activeRoute !== "dashboard" && (
               <Button
                 variant="ghost"
                 size="icon"
-                className="h-9 w-9 shrink-0"
+                className="h-10 w-10 shrink-0"
                 onClick={() => navigate("dashboard")}
                 title={lang === "bn" ? "ড্যাশবোর্ডে ফিরুন" : "Back to Dashboard"}
               >
@@ -310,7 +310,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
             <Button
               variant="ghost"
               size="icon"
-              className="h-9 w-9 shrink-0"
+              className="h-10 w-10 shrink-0"
               onClick={() => setSidebarOpen(true)}
             >
               <Menu className="h-5 w-5" />
@@ -329,7 +329,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
               variant="ghost"
               size="sm"
               onClick={() => setLang(lang === "en" ? "bn" : "en")}
-              className="gap-1 h-8 px-2"
+              className="gap-1 h-10 px-2"
             >
               <Globe className="h-4 w-4" />
               <span className="text-xs font-semibold">{lang === "en" ? "EN" : "বাং"}</span>
@@ -339,7 +339,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
               variant="ghost"
               size="icon"
               onClick={toggleTheme}
-              className="h-8 w-8"
+              className="h-10 w-10"
               aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
             >
               {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
@@ -349,11 +349,11 @@ export function AppLayout({ children }: { children: ReactNode }) {
               variant="ghost"
               size="icon"
               onClick={() => navigate("notifications")}
-              className="relative h-8 w-8"
+              className="relative h-10 w-10"
             >
               <Bell className="h-4 w-4" />
               {unreadCount > 0 && (
-                <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-destructive ring-2 ring-background" />
+                <span className="absolute right-2 top-2 h-2 w-2 rounded-full bg-destructive ring-2 ring-background" />
               )}
             </Button>
 
@@ -504,7 +504,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
         )}
 
         {/* Page content */}
-        <main className={isMobileViewport ? "p-3.5 pb-24" : "px-4 py-4 sm:px-6 lg:px-8 lg:py-5"}>
+        <main className={isMobileViewport ? "p-3.5 pb-[calc(6rem+env(safe-area-inset-bottom))]" : "px-4 py-4 sm:px-6 lg:px-8 lg:py-5"}>
           <div className={isMobileViewport ? "w-full min-w-0" : "mx-auto w-full max-w-[1520px] min-w-0"}>
             {children}
           </div>
@@ -515,7 +515,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
       {isMobileViewport && (
       <nav
         aria-label="Mobile quick navigation"
-        className="fixed bottom-0 inset-x-0 z-30 md:hidden border-t border-white/75 dark:border-white/12 bg-white/75 dark:bg-slate-950/75 backdrop-blur-2xl backdrop-saturate-200 shadow-[0_-4px_24px_rgba(31,38,135,0.06)] dark:shadow-[0_-4px_24px_rgba(0,0,0,0.35)] print:hidden"
+        className="fixed bottom-0 inset-x-0 z-30 md:hidden pb-[env(safe-area-inset-bottom)] border-t border-white/75 dark:border-white/12 bg-white/75 dark:bg-slate-950/75 backdrop-blur-2xl backdrop-saturate-200 shadow-[0_-4px_24px_rgba(31,38,135,0.06)] dark:shadow-[0_-4px_24px_rgba(0,0,0,0.35)] print:hidden"
       >
         <div className="grid grid-cols-5 items-center h-16 px-2 max-w-md mx-auto">
           {/* 1. Home / Dashboard */}

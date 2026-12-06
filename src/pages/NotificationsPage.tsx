@@ -105,11 +105,14 @@ export function NotificationsPage() {
     }
 
     try {
-      const { data, error } = await supabase
+      const safeUid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(profile.id || ""))
+        ? String(profile.id)
+        : "";
+      const query = supabase
         .from("notifications")
         .select("*")
-        .or(`user_id.eq.${profile.id},user_id.is.null`)
         .order("created_at", { ascending: false });
+      const { data, error } = await (safeUid ? query.or(`user_id.eq.${safeUid},user_id.is.null`) : query.is("user_id", null));
 
       if (error) throw error;
       if (Array.isArray(data)) {

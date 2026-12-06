@@ -951,7 +951,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             }
             const cachedProfile = normalizeDbUserProfile(strictLocalMatch, verifiedAuthUser);
             if (cachedProfile && cachedProfile.is_active !== false) {
-              updateProfileStable(cachedProfile);
+              // Security hardening: NEVER trust client-writable localStorage `role_name` for offline privilege escalation.
+              // Derive offline role strictly from cryptographically signed JWT `app_metadata.role`, else fail closed to least privilege.
+              const safeOfflineRole = serverResolvedRole || "Sales Officer";
+              updateProfileStable({
+                ...cachedProfile,
+                role_name: safeOfflineRole,
+              });
               return true;
             }
           }
@@ -1281,6 +1287,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (typeof window !== "undefined") {
         sessionStorage.removeItem("sales_erp_demo_session");
         localStorage.removeItem("sales_erp_demo_session");
+        // Purge cached business/financial ERP stores on sign-out to prevent cross-user leakage on shared devices
+        Object.values(STORAGE_KEYS).forEach((storageKey) => {
+          try {
+            localStorage.removeItem(storageKey);
+          } catch {
+            // ignore storage errors
+          }
+        });
       }
       await withQueryTimeout(supabase.auth.signOut(), 5000, "Sign out");
     } catch (err) {

@@ -1,10 +1,10 @@
 import { createClient } from "@supabase/supabase-js";
 
 
-const supabaseUrl = "https://rkjelornojeooqufcuwk.supabase.co";
-const supabaseKey = process.env.VITE_SUPABASE_SERVICE_ROLE_KEY;
-if (!supabaseKey) {
-  console.error("❌ VITE_SUPABASE_SERVICE_ROLE_KEY is missing in .env. Please add it to enable privileged deletions.");
+const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
+const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+if (!supabaseUrl || !supabaseKey) {
+  console.error("❌ SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set in your shell environment (never prefix service_role keys with VITE_).");
   process.exit(1);
 }
 

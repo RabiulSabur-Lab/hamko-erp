@@ -542,7 +542,7 @@ export function createSecondaryAuthClient() {
     });
   } catch (err) {
     console.error("Failed to create secondary Supabase client:", err);
-    return supabase;
+    throw new Error("Unable to initialize isolated authentication client. Please try again.");
   }
 }
 

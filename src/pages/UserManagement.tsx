@@ -26,12 +26,15 @@ import {
   Trash2,
   Phone,
   RefreshCw,
+  Download,
+  History,
 } from "lucide-react";
 import { toast } from "sonner";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth";
 import { useI18n } from "@/lib/i18n";
 import { useAutoSync } from "@/hooks/useAutoSync";
+import { exportAllLocalData } from "@/utils/cloudSync";
 import {
   type SystemRole,
   type ManagedUser,
@@ -88,6 +91,62 @@ export function UserManagement() {
   const [editingUser, setEditingUser] = useState<ManagedUser | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const [showEditPassword, setShowEditPassword] = useState(false);
+
+  // Full ERP Backup & Immutable Database Audit Log Viewer State
+  const [exportingBackup, setExportingBackup] = useState(false);
+  const [auditLogs, setAuditLogs] = useState<Array<{
+    id: string;
+    table_name: string;
+    record_id: string;
+    action: string;
+    actor_email: string | null;
+    actor_role: string | null;
+    changed_fields: string[] | null;
+    created_at: string;
+  }>>([]);
+  const [loadingAuditLogs, setLoadingAuditLogs] = useState(false);
+  const [auditTableFilter, setAuditTableFilter] = useState("all");
+
+  const loadAuditLogs = useCallback(async (tableFilter = auditTableFilter) => {
+    setLoadingAuditLogs(true);
+    try {
+      let query = supabase
+        .from("audit_logs")
+        .select("id, table_name, record_id, action, actor_email, actor_role, changed_fields, created_at")
+        .order("created_at", { ascending: false })
+        .limit(100);
+      if (tableFilter && tableFilter !== "all") {
+        query = query.eq("table_name", tableFilter);
+      }
+      const { data, error } = await query;
+      if (error) {
+        console.warn("[AuditLogs] Fetch notice:", error.message);
+      } else if (Array.isArray(data)) {
+        setAuditLogs(data as any);
+      }
+    } catch (err) {
+      console.warn("[AuditLogs] Fetch exception:", err);
+    } finally {
+      setLoadingAuditLogs(false);
+    }
+  }, [auditTableFilter]);
+
+  useEffect(() => {
+    void loadAuditLogs(auditTableFilter);
+  }, [auditTableFilter, loadAuditLogs]);
+
+  async function handleFullSystemBackup() {
+    if (exportingBackup) return;
+    setExportingBackup(true);
+    try {
+      const { totalRecords } = await exportAllLocalData({ pullCloudFirst: true });
+      toast.success(`Full ERP JSON backup exported (${totalRecords.toLocaleString()} records across 19 tables).`);
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to generate full ERP backup");
+    } finally {
+      setExportingBackup(false);
+    }
+  }
   const [editForm, setEditForm] = useState<{
     fullName: string;
     email: string;
@@ -526,7 +585,22 @@ export function UserManagement() {
             Super Admin portal to provision and manage system users (Super Admin & Sales Officer accounts).
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void handleFullSystemBackup()}
+            disabled={exportingBackup}
+            className="gap-1.5"
+            title="Pull fresh cloud data and download full ERP JSON recovery backup"
+          >
+            {exportingBackup ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+            Full ERP Backup
+          </Button>
           <Button
             variant="outline"
             size="sm"
@@ -892,6 +966,114 @@ export function UserManagement() {
                   </TableBody>
                 </Table>
               </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Immutable Database Audit Trail (Auto-populated by Postgres Triggers) */}
+      <Card className="overflow-hidden">
+        <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between p-4 border-b border-border/60">
+          <div>
+            <h3 className="text-sm font-bold text-foreground flex items-center gap-2">
+              <History className="h-4 w-4 text-primary" />
+              Immutable System Audit Trail
+            </h3>
+            <p className="text-xs text-muted-foreground mt-0.5">
+              Server-enforced append-only log of orders, collections, inventory, procurement, and user/role changes.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <Select
+              value={auditTableFilter}
+              onChange={(e) => setAuditTableFilter(e.target.value)}
+              className="h-8 text-xs w-44"
+            >
+              <option value="all">All Modules</option>
+              <option value="orders">Orders & Invoices</option>
+              <option value="collections">Collections</option>
+              <option value="stock_transactions">Inventory / Stock</option>
+              <option value="users">Users & Roles</option>
+              <option value="purchase_invoices">Purchase Invoices</option>
+              <option value="supplier_payments">Supplier Payments</option>
+              <option value="expenses">Expenses</option>
+              <option value="products">Products</option>
+              <option value="customers">Customers</option>
+              <option value="handovers">Handovers</option>
+            </Select>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void loadAuditLogs(auditTableFilter)}
+              disabled={loadingAuditLogs}
+              className="h-8 gap-1.5 text-xs"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingAuditLogs ? "animate-spin" : ""}`} />
+              Refresh
+            </Button>
+          </div>
+        </div>
+        <CardContent className="p-0">
+          {loadingAuditLogs && auditLogs.length === 0 ? (
+            <div className="flex h-36 items-center justify-center">
+              <Loader2 className="h-5 w-5 animate-spin text-primary" />
+            </div>
+          ) : auditLogs.length === 0 ? (
+            <div className="p-6 text-center text-xs text-muted-foreground">
+              No audit trail entries recorded for this filter yet. New database mutations will appear here automatically.
+            </div>
+          ) : (
+            <div className="overflow-x-auto max-h-80">
+              <Table>
+                <TableHeader>
+                  <TableRow className="hover:bg-transparent">
+                    <TableHead className="text-xs">Timestamp</TableHead>
+                    <TableHead className="text-xs">Actor</TableHead>
+                    <TableHead className="text-xs">Module</TableHead>
+                    <TableHead className="text-xs">Action</TableHead>
+                    <TableHead className="text-xs">Changed Fields</TableHead>
+                    <TableHead className="text-xs">Record ID</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {auditLogs.map((log) => (
+                    <TableRow key={log.id}>
+                      <TableCell className="text-xs whitespace-nowrap text-muted-foreground font-mono">
+                        {new Date(log.created_at).toLocaleString()}
+                      </TableCell>
+                      <TableCell className="text-xs whitespace-nowrap">
+                        <div className="font-medium text-foreground">{log.actor_email || "System / Trigger"}</div>
+                        {log.actor_role && (
+                          <div className="text-[10px] text-muted-foreground">{log.actor_role}</div>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-xs font-mono whitespace-nowrap">{log.table_name}</TableCell>
+                      <TableCell className="text-xs whitespace-nowrap">
+                        <Badge
+                          variant={
+                            log.action === "DELETE"
+                              ? "destructive"
+                              : log.action === "INSERT"
+                                ? "default"
+                                : "secondary"
+                          }
+                          className="text-[10px]"
+                        >
+                          {log.action}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="text-xs text-muted-foreground max-w-xs truncate">
+                        {Array.isArray(log.changed_fields) && log.changed_fields.length > 0
+                          ? log.changed_fields.join(", ")
+                          : "—"}
+                      </TableCell>
+                      <TableCell className="text-[11px] font-mono text-muted-foreground whitespace-nowrap">
+                        {String(log.record_id || "").slice(0, 12)}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
             </div>
           )}
         </CardContent>

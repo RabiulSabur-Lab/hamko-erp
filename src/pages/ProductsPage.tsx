@@ -982,6 +982,10 @@ export function ProductsPage() {
   }
 
   async function handleCreateCategory() {
+    if (!canManageProducts) {
+      toast.error("Access Denied: Only Administrators or Sales Managers can manage categories.");
+      return;
+    }
     if (savingCat) return;
     const catName = canonicalizeCategoryName(newCatName);
     if (!catName) {
@@ -1049,6 +1053,10 @@ export function ProductsPage() {
   }
 
   async function handleUpdateCategory() {
+    if (!canManageProducts) {
+      toast.error("Access Denied: Only Administrators or Sales Managers can manage categories.");
+      return;
+    }
     if (!editingCat || savingCat) return;
     const catName = canonicalizeCategoryName(newCatName);
     if (!catName) {
@@ -1122,6 +1130,10 @@ export function ProductsPage() {
   }
 
   async function handleDeleteCategory(catId: string, catName: string) {
+    if (!canManageProducts) {
+      toast.error("Access Denied: Only Administrators or Sales Managers can manage categories.");
+      return;
+    }
     if (deletingCatId) return;
 
     const localLinkedCount = products.filter(

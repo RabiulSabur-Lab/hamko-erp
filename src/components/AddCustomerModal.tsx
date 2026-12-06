@@ -9,7 +9,7 @@ import { Loader2, RefreshCw, Store, Sparkles, Plus, ShieldCheck, ChevronDown, Ch
 import { BANGLADESH_BANKS } from "./CashCollectionModal";
 import { toast } from "sonner";
 import { useI18n } from "@/lib/i18n";
-import { useAuth } from "@/lib/auth";
+import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import { supabase, type Customer } from "@/lib/supabase";
 import {
   STORAGE_KEYS,
@@ -255,6 +255,7 @@ export function AddCustomerModal({
 }: AddCustomerModalProps) {
   const { t } = useI18n();
   const { profile, user } = useAuth();
+  const { isManagerOrAdmin } = resolveVerifiedRole(profile, user);
   const isEditing = Boolean(customer && customer.id);
 
   const [saving, setSaving] = useState(false);
@@ -550,15 +551,37 @@ export function AddCustomerModal({
 
     setSaving(true);
     try {
-      const secCheque = form.securityChequeNo?.trim() || null;
-      const secBank = form.securityBankName?.trim() || null;
-      const secBranch = form.securityBranchName?.trim() || null;
-      const secChequeDate = form.securityChequeDate?.trim() || null;
-      const secNotes = form.securityNotes?.trim() || null;
+      // RBAC Hardening: non-managers cannot mutate protected financial/status/security-cheque fields
+      const existingParsed = isEditing && customer ? parseCustomerNotes(customer.notes) : null;
+      const secCheque = isManagerOrAdmin
+        ? (form.securityChequeNo?.trim() || null)
+        : (customer?.securityChequeNo || (customer as any)?.security_cheque_no || existingParsed?.securityChequeNo || null);
+      const secBank = isManagerOrAdmin
+        ? (form.securityBankName?.trim() || null)
+        : (customer?.securityBankName || (customer as any)?.security_bank_name || existingParsed?.securityBankName || null);
+      const secBranch = isManagerOrAdmin
+        ? (form.securityBranchName?.trim() || null)
+        : (customer?.securityBranchName || (customer as any)?.security_branch_name || existingParsed?.securityBranchName || null);
+      const secChequeDate = isManagerOrAdmin
+        ? (form.securityChequeDate?.trim() || null)
+        : (customer?.securityChequeDate || (customer as any)?.security_cheque_date || existingParsed?.securityChequeDate || null);
+      const secNotes = isManagerOrAdmin
+        ? (form.securityNotes?.trim() || null)
+        : (customer?.securityNotes || (customer as any)?.security_notes || existingParsed?.securityNotes || null);
 
-      const finalStatus: "Active" | "Inactive" =
-        form.status === "Inactive" || form.is_active === false ? "Inactive" : "Active";
+      const finalStatus: "Active" | "Inactive" = isManagerOrAdmin
+        ? (form.status === "Inactive" || form.is_active === false ? "Inactive" : "Active")
+        : (isEditing && customer ? (customer.status === "Inactive" || customer.is_active === false ? "Inactive" : "Active") : "Active");
       const finalIsActive = finalStatus === "Active";
+      const safeOpeningBalance = isManagerOrAdmin
+        ? r2(Number(form.opening_balance) || 0)
+        : (isEditing && customer ? r2(Number(customer.opening_balance) || 0) : 0);
+      const safeCurrentDue = isManagerOrAdmin
+        ? r2(Number(form.current_due) || 0)
+        : (isEditing && customer ? r2(Number(customer.current_due) || 0) : 0);
+      const safeDueStatus = isManagerOrAdmin
+        ? (form.due_status ?? "Clear")
+        : (isEditing && customer ? (customer.due_status ?? "Clear") : "Clear");
 
       const rawLat = form.latitude !== null && form.latitude !== undefined && String(form.latitude).trim() !== "" ? Number(form.latitude) : null;
       const rawLng = form.longitude !== null && form.longitude !== undefined && String(form.longitude).trim() !== "" ? Number(form.longitude) : null;
@@ -585,9 +608,9 @@ export function AddCustomerModal({
         latitude: rawLat,
         longitude: rawLng,
         trade_license_number: form.trade_license_number?.trim() || null,
-        opening_balance: r2(Number(form.opening_balance) || 0),
-        current_due: r2(Number(form.current_due) || 0),
-        due_status: form.due_status ?? "Clear",
+        opening_balance: safeOpeningBalance,
+        current_due: safeCurrentDue,
+        due_status: safeDueStatus,
         notes: form.notes?.trim() || null,
         status: finalStatus,
         is_active: finalIsActive,
@@ -925,21 +948,23 @@ export function AddCustomerModal({
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <Label className="text-sm font-semibold">Area / Market *</Label>
-              <button
-                type="button"
-                onClick={() => setAreaModalOpen(true)}
-                className="text-[11px] text-primary flex items-center gap-1 hover:underline cursor-pointer"
-                title="Add new area or manage existing areas"
-              >
-                <Plus className="h-2.5 w-2.5" />
-                <span>+ Add / Manage Areas</span>
-              </button>
+              {isManagerOrAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setAreaModalOpen(true)}
+                  className="text-[11px] text-primary flex items-center gap-1 hover:underline cursor-pointer"
+                  title="Add new area or manage existing areas"
+                >
+                  <Plus className="h-2.5 w-2.5" />
+                  <span>+ Add / Manage Areas</span>
+                </button>
+              )}
             </div>
             <Select
               value={isCustomArea ? "__CUSTOM__" : form.area || (availableAreas[0]?.name || "Mathbaria")}
               onChange={(e) => {
                 if (e.target.value === "__NEW_AREA__") {
-                  setAreaModalOpen(true);
+                  if (isManagerOrAdmin) setAreaModalOpen(true);
                 } else {
                   handleAreaChange(e.target.value);
                 }
@@ -950,7 +975,7 @@ export function AddCustomerModal({
                   {ar.name} ({ar.code_prefix})
                 </option>
               ))}
-              <option value="__NEW_AREA__">+ Add New Area...</option>
+              {isManagerOrAdmin && <option value="__NEW_AREA__">+ Add New Area...</option>}
               <option value="__CUSTOM__">+ Other / Custom Area</option>
             </Select>
             {isCustomArea && (
@@ -1092,13 +1117,15 @@ export function AddCustomerModal({
             />
           </div>
 
-          {/* Opening Balance */}
+          {/* Opening Balance (Manager/Admin only) */}
           <div className="space-y-1.5">
             <Label>Opening Balance (BDT)</Label>
             <Input
               type="number"
+              disabled={!isManagerOrAdmin}
               value={form.opening_balance ?? 0}
               onChange={(e) => {
+                if (!isManagerOrAdmin) return;
                 const ob = Number(e.target.value);
                 updateForm((prev) => {
                   const shouldSyncDue =
@@ -1119,13 +1146,15 @@ export function AddCustomerModal({
             />
           </div>
 
-          {/* Current Due & Due Status */}
+          {/* Current Due & Due Status (Manager/Admin only) */}
           <div className="space-y-1.5">
             <Label>Current Due (BDT)</Label>
             <Input
               type="number"
+              disabled={!isManagerOrAdmin}
               value={form.current_due ?? 0}
               onChange={(e) => {
+                if (!isManagerOrAdmin) return;
                 const cd = Number(e.target.value);
                 updateForm((prev) => ({
                   ...prev,
@@ -1139,8 +1168,12 @@ export function AddCustomerModal({
           <div className="space-y-1.5">
             <Label>{t("dueStatus")}</Label>
             <Select
+              disabled={!isManagerOrAdmin}
               value={form.due_status ?? "Clear"}
-              onChange={(e) => updateForm({ due_status: e.target.value as any })}
+              onChange={(e) => {
+                if (!isManagerOrAdmin) return;
+                updateForm({ due_status: e.target.value as any });
+              }}
             >
               {dueStatuses.map((d) => (
                 <option key={d} value={d}>
@@ -1150,7 +1183,7 @@ export function AddCustomerModal({
             </Select>
           </div>
 
-          {/* Status (Active / Inactive) */}
+          {/* Status (Active / Inactive — Manager/Admin only) */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <Label className="text-sm font-semibold">Status</Label>
@@ -1165,8 +1198,10 @@ export function AddCustomerModal({
               </span>
             </div>
             <Select
+              disabled={!isManagerOrAdmin}
               value={form.status || (form.is_active === false ? "Inactive" : "Active")}
               onChange={(e) => {
+                if (!isManagerOrAdmin) return;
                 const val = e.target.value as "Active" | "Inactive";
                 updateForm({ status: val, is_active: val === "Active" });
               }}
@@ -1263,7 +1298,8 @@ export function AddCustomerModal({
             )}
           </div>
 
-          {/* Security Guarantee / Security Cheque Collapsible Section */}
+          {/* Security Guarantee / Security Cheque Collapsible Section (Manager/Admin only) */}
+          {isManagerOrAdmin && (
           <div className="rounded-lg border border-amber-200/80 dark:border-amber-900/50 bg-amber-50/30 dark:bg-amber-950/10 overflow-hidden sm:col-span-2">
             <button
               type="button"
@@ -1366,6 +1402,7 @@ export function AddCustomerModal({
               </div>
             )}
           </div>
+          )}
 
           {/* Notes */}
           <div className="space-y-1.5 sm:col-span-2">

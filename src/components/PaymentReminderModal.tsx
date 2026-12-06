@@ -158,7 +158,7 @@ export function PaymentReminderModal({
     // WhatsApp uses single asterisk *text* for bold rendering
     const waFormatted = reminderText.replace(/\*\*(.*?)\*\*/g, "*$1*");
     const url = `https://wa.me/${waPhone}?text=${encodeURIComponent(waFormatted)}`;
-    window.open(url, "_blank");
+    window.open(url, "_blank", "noopener,noreferrer");
   };
 
   const handleSendSMS = () => {
@@ -170,7 +170,7 @@ export function PaymentReminderModal({
     // Clean plaintext for standard SMS gateways
     const smsClean = reminderText.replace(/\*\*(.*?)\*\*/g, "$1");
     const url = `sms:${cleanPhone}?body=${encodeURIComponent(smsClean)}`;
-    window.open(url, "_blank");
+    window.open(url, "_blank", "noopener,noreferrer");
   };
 
   if (!customer) return null;

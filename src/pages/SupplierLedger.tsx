@@ -240,18 +240,27 @@ export function SupplierLedger() {
 
     void fetchRemoteData(false);
 
+    let realtimeTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRemoteFetch = () => {
+      if (realtimeTimer) clearTimeout(realtimeTimer);
+      realtimeTimer = setTimeout(() => {
+        if (mountedRef.current) void fetchRemoteData(false);
+      }, 400);
+    };
+
     const chan = supabase
       .channel("supplier-ledger-page-realtime")
-      .on("postgres_changes", { event: "*", schema: "public", table: "suppliers" }, () => void fetchRemoteData(false))
-      .on("postgres_changes", { event: "*", schema: "public", table: "purchase_invoices" }, () => void fetchRemoteData(false))
-      .on("postgres_changes", { event: "*", schema: "public", table: "supplier_payments" }, () => void fetchRemoteData(false))
-      .on("postgres_changes", { event: "*", schema: "public", table: "stock_transactions" }, () => void fetchRemoteData(false))
-      .on("postgres_changes", { event: "*", schema: "public", table: "expenses" }, () => void fetchRemoteData(false))
+      .on("postgres_changes", { event: "*", schema: "public", table: "suppliers" }, scheduleRemoteFetch)
+      .on("postgres_changes", { event: "*", schema: "public", table: "purchase_invoices" }, scheduleRemoteFetch)
+      .on("postgres_changes", { event: "*", schema: "public", table: "supplier_payments" }, scheduleRemoteFetch)
+      .on("postgres_changes", { event: "*", schema: "public", table: "stock_transactions" }, scheduleRemoteFetch)
+      .on("postgres_changes", { event: "*", schema: "public", table: "expenses" }, scheduleRemoteFetch)
       .subscribe();
 
     return () => {
       mountedRef.current = false;
       clearTimeout(watchdog);
+      if (realtimeTimer) clearTimeout(realtimeTimer);
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
       window.removeEventListener("sales_erp_storage_update", handleStorageUpdate);

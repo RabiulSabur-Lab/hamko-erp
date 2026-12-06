@@ -72,6 +72,7 @@ import {
   generateCollectionNumber,
   isSupplierPaymentExpense,
   isSettlementDiscountExpense,
+  getEffectiveSettlementDiscount,
   isPendingOfflineRecord,
 } from "@/utils/localStore";
 import { normalizePaymentMethod, triggerGlobalLiveSync, clearCloudPullThrottle } from "@/utils/cloudSync";
@@ -358,10 +359,12 @@ export function AccountsPage() {
               supabase.from("collections").select(SUPABASE_TABLE_SELECTS.collections).order("collection_date", { ascending: false }).range(from, to),
             { label: "Accounts collections" },
           ),
-          fetchAllPaginated<any>(
-            (from, to) => supabase.from("expenses").select("*").order("expense_date", { ascending: false }).range(from, to),
-            { label: "Accounts expenses" },
-          ),
+          isManagerOrAdmin
+            ? fetchAllPaginated<any>(
+                (from, to) => supabase.from("expenses").select("*").order("expense_date", { ascending: false }).range(from, to),
+                { label: "Accounts expenses" },
+              )
+            : Promise.resolve({ data: [] as any[], error: null }),
           fetchAllPaginated<any>(
             (from, to) => supabase.from("customers").select("*").order("name").range(from, to),
             { label: "Accounts customers" },
@@ -524,25 +527,26 @@ export function AccountsPage() {
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
 
+    let realtimeTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleAccountsReload = () => {
+      if (realtimeTimer) clearTimeout(realtimeTimer);
+      realtimeTimer = setTimeout(() => {
+        if (mountedRef.current) void loadAccountsData();
+      }, 400);
+    };
+
     const accChannel = supabase
       .channel("accounts-page-realtime")
-      .on("postgres_changes", { event: "*", schema: "public", table: "collections" }, () => {
-        if (mountedRef.current) void loadAccountsData();
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "expenses" }, () => {
-        if (mountedRef.current) void loadAccountsData();
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, () => {
-        if (mountedRef.current) void loadAccountsData();
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, () => {
-        if (mountedRef.current) void loadAccountsData();
-      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "collections" }, scheduleAccountsReload)
+      .on("postgres_changes", { event: "*", schema: "public", table: "expenses" }, scheduleAccountsReload)
+      .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, scheduleAccountsReload)
+      .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, scheduleAccountsReload)
       .subscribe();
 
     return () => {
       mountedRef.current = false;
       clearTimeout(watchdog);
+      if (realtimeTimer) clearTimeout(realtimeTimer);
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
       supabase.removeChannel(accChannel);
@@ -751,16 +755,21 @@ export function AccountsPage() {
   }
 
   function openExpense() {
+    if (!isManagerOrAdmin) {
+      toast.error("Permission denied: Only Managers, Accountants, or Super Admins can record expenses.");
+      return;
+    }
     setDialogType("expense");
     setForm({ category: "Miscellaneous", description: "", amount: 0, expense_date: getDhakaTodayDateKey(), notes: "" });
     setDialogOpen(true);
   }
 
   async function save() {
+    if (saving) return;
     if (dialogType === "collection") {
       if (!form.customer_id || !form.amount) { toast.error("Customer and amount required"); return; }
       const amt = r2(Number(form.amount));
-      if (amt <= 0) { toast.error("Amount must be greater than 0"); return; }
+      if (!Number.isFinite(amt) || amt <= 0) { toast.error("Amount must be greater than 0"); return; }
 
       const isCheque = form.payment_method === "Cheque / Check" || form.payment_method === "Cheque";
       const bankName = isCheque ? (form.bank_name?.trim() || null) : null;
@@ -768,6 +777,10 @@ export function AccountsPage() {
       const chequeNumber = isCheque ? (form.cheque_number?.trim() || null) : null;
       const chequeDate = isCheque ? (form.cheque_date || null) : null;
 
+      if (isCheque && !bankName) {
+        toast.error("Bank Name is required for Cheque collections");
+        return;
+      }
       if (isCheque && !chequeNumber) {
         toast.error("Cheque Number is required for Cheque collections");
         return;
@@ -802,8 +815,9 @@ export function AccountsPage() {
           notes: finalNotes || null,
         };
 
-        // 1. Persist collection to Supabase FIRST before mutating local state or pushing customer/order balances (CALC-08)
+        // 1. Persist collection to Supabase FIRST via atomic `record_collection` RPC
         let savedId: string | null = null;
+        let rpcHandledBalances = false;
         let lastDbError: string | null = null;
 
         try {
@@ -813,14 +827,21 @@ export function AccountsPage() {
             p_order_id: form.order_id || null,
             p_amount: amt,
             p_payment_method: normalizedMethod,
-            p_collection_date: normalizedColIso,
+            p_collection_date: normalizedColIso.slice(0, 10),
             p_collected_by: profile?.id || user?.id || null,
             p_notes: finalNotes || form.notes?.trim() || "",
           });
-          if (!rpcError && rpcData?.id) {
-            savedId = rpcData.id;
+          const resolvedRpcId = rpcData?.collection?.id || rpcData?.id;
+          if (!rpcError && resolvedRpcId) {
+            savedId = String(resolvedRpcId);
+            rpcHandledBalances = true;
           } else if (rpcError) {
             lastDbError = rpcError.message;
+            const code = String(rpcError.code || "");
+            if (code === "42501" || code === "22023" || code === "P0002") {
+              toast.error(`Collection rejected: ${rpcError.message}`);
+              return;
+            }
             console.warn("RPC record_collection notice, falling back to direct table insert:", rpcError.message);
           }
         } catch (rpcEx: any) {
@@ -903,7 +924,7 @@ export function AccountsPage() {
                 : c
             )
           );
-          if (customer) {
+          if (customer && !rpcHandledBalances) {
             const cleanCust = sanitizeCustomerPayload({
               current_due: updatedCustDue,
               due_status: updatedCustStatus,
@@ -912,7 +933,7 @@ export function AccountsPage() {
           }
         }
 
-        // 4. If order linked, update order paid/due/status clamped to total_amount & sync to Supabase
+        // 4. If order linked, update local order state (and Supabase only when RPC did not already update atomically)
         if (order) {
           const totalAmt = Number(order.total_amount || 0);
           const newPaid = Math.min(totalAmt > 0 ? totalAmt : Number.MAX_SAFE_INTEGER, r2((order.paid_amount || 0) + amt));
@@ -927,12 +948,14 @@ export function AccountsPage() {
               o.id === order.id ? { ...o, paid_amount: newPaid, due_amount: newDue, payment_status: newStatus as any } : o
             )
           );
-          const cleanOrd = sanitizeOrderPayload({
-            paid_amount: newPaid,
-            due_amount: newDue,
-            payment_status: newStatus,
-          });
-          await supabase.from("orders").update(cleanOrd).eq("id", order.id);
+          if (!rpcHandledBalances) {
+            const cleanOrd = sanitizeOrderPayload({
+              paid_amount: newPaid,
+              due_amount: newDue,
+              payment_status: newStatus,
+            });
+            await supabase.from("orders").update(cleanOrd).eq("id", order.id);
+          }
         }
 
         toast.success(t("created"));
@@ -941,62 +964,51 @@ export function AccountsPage() {
         dispatchGlobalStateUpdate({ customerId: form.customer_id, type: "collection_created" });
       } catch (e: any) { toast.error(e.message); } finally { setSaving(false); }
     } else {
+      if (!isManagerOrAdmin) {
+        toast.error("Permission denied: Only Managers, Accountants, or Super Admins can record expenses.");
+        return;
+      }
       if (!form.category || !form.amount) { toast.error("Category and amount required"); return; }
       const amt = r2(Number(form.amount));
-      if (amt <= 0) { toast.error("Amount must be greater than 0"); return; }
+      if (!Number.isFinite(amt) || amt <= 0) { toast.error("Amount must be greater than 0"); return; }
+      if (!String(form.description || "").trim()) {
+        toast.error("Expense description is required");
+        return;
+      }
       setSaving(true);
       try {
-        const tempId = crypto.randomUUID ? crypto.randomUUID() : "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
-          const r = (Math.random() * 16) | 0;
-          return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
-        });
-        const newExpense: Expense = {
-          id: tempId,
-          category: form.category,
-          description: form.description?.trim() || null,
-          amount: amt,
-          expense_date: form.expense_date || getDhakaTodayDateKey(),
-          recorded_by: profile?.id ?? null,
-          recorded_by_name: getUserName(profile?.id) || null,
-          notes: form.notes?.trim() || null,
-          created_at: new Date().toISOString(),
-          _unsynced: true,
-          _modifiedAt: Date.now(),
-          is_offline: true,
-        };
-
-        // 1. Instant local mutation
-        setExpenses((prev) => optimisticAdd(prev, newExpense, STORAGE_KEYS.EXPENSES));
-        toast.success(t("created"));
-        setDialogOpen(false);
-        window.dispatchEvent(new Event("sales_erp_storage_update"));
-        dispatchGlobalStateUpdate({ type: "expense_created" });
-
-        // 2. Remote persistence
+        // 1. Await authoritative Supabase insert FIRST before mutating local state or confirming success
         const cleanExpense = sanitizeExpensePayload({
           category: form.category,
-          description: form.description,
+          description: form.description.trim(),
           amount: amt,
-          expense_date: form.expense_date,
+          expense_date: form.expense_date || getDhakaTodayDateKey(),
           recorded_by: profile?.id,
-          notes: form.notes,
+          notes: form.notes?.trim() || null,
         }, true);
 
         const { data, error } = await executeWithSchemaResilience("expenses", cleanExpense, (p) =>
           supabase.from("expenses").insert(p).select().single(),
         );
 
-        if (!error && data) {
-          setExpenses((prev) => {
-            const reconciled = prev.map((item) =>
-              item.id === tempId ? ({ ...(data as Expense), is_offline: false, _unsynced: false, _modifiedAt: Date.now() }) : item
-            );
-            saveExpenses(reconciled);
-            return reconciled;
-          });
-        } else if (error) {
-          console.warn("Notice: expense saved locally with unsynced protection, Supabase error:", error.message);
+        if (error || !data) {
+          toast.error(`Failed to record expense: ${error?.message || "Database confirmation failed"}`);
+          return;
         }
+
+        const confirmedExpense: Expense = {
+          ...(data as Expense),
+          recorded_by_name: getUserName(profile?.id) || null,
+          is_offline: false,
+          _unsynced: false,
+          _modifiedAt: Date.now(),
+        };
+
+        setExpenses((prev) => optimisticAdd(prev, confirmedExpense, STORAGE_KEYS.EXPENSES));
+        toast.success(t("created"));
+        setDialogOpen(false);
+        window.dispatchEvent(new Event("sales_erp_storage_update"));
+        dispatchGlobalStateUpdate({ type: "expense_created" });
       } catch (e: any) { toast.error(e.message); } finally { setSaving(false); }
     }
   }
@@ -1060,8 +1072,8 @@ export function AccountsPage() {
       if (baseOrder) {
         const orderTotal = Number(baseOrder.total_amount || 0);
         const currentPaid = Number(baseOrder.paid_amount || 0);
-        const targetAmt = Number(target.amount || 0);
-        const nextOrderPaid = Math.max(0, r2(currentPaid - targetAmt));
+        const targetCredit = r2(Number(target.amount || 0) + getEffectiveSettlementDiscount(target));
+        const nextOrderPaid = Math.max(0, r2(currentPaid - targetCredit));
         const nextOrderDue = Math.max(0, r2(orderTotal - nextOrderPaid));
         const nextOrderStatus: "Unpaid" | "Partial" | "Paid" =
           nextOrderPaid <= 0 ? "Unpaid" : nextOrderDue <= 0 ? "Paid" : "Partial";

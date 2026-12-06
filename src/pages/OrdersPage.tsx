@@ -591,29 +591,28 @@ export function OrdersPage() {
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
 
+    let realtimeReloadTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleOrdersReload = () => {
+      if (realtimeReloadTimer) clearTimeout(realtimeReloadTimer);
+      realtimeReloadTimer = setTimeout(() => {
+        if (isMounted) void load();
+      }, 400);
+    };
+
     const ordChannel = supabase
       .channel("orders-page-realtime")
-      .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, () => {
-        if (isMounted) void load();
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "order_items" }, () => {
-        if (isMounted) void load();
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, () => {
-        if (isMounted) void load();
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "products" }, () => {
-        if (isMounted) void load();
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "collections" }, () => {
-        if (isMounted) void load();
-      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, scheduleOrdersReload)
+      .on("postgres_changes", { event: "*", schema: "public", table: "order_items" }, scheduleOrdersReload)
+      .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, scheduleOrdersReload)
+      .on("postgres_changes", { event: "*", schema: "public", table: "products" }, scheduleOrdersReload)
+      .on("postgres_changes", { event: "*", schema: "public", table: "collections" }, scheduleOrdersReload)
       .subscribe();
 
     return () => {
       isMounted = false;
       isMountedRef.current = false;
       clearTimeout(watchdog);
+      if (realtimeReloadTimer) clearTimeout(realtimeReloadTimer);
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
       try {
@@ -768,13 +767,26 @@ export function OrdersPage() {
       }
 
       if (editingOrder) {
-        // --- EDIT EXISTING ORDER ---
+        // --- EDIT EXISTING ORDER (Defense-in-depth RBAC + Atomic RPC + Cancelled Collection Voiding) ---
+        if (!canModifyOrder(editingOrder)) {
+          toast.error("Permission denied: You do not have access to modify this order.");
+          return;
+        }
+        const isTransitioningToCancelled =
+          editingOrder.status !== "Cancelled" && effectiveSubmittedStatus === "Cancelled";
         const newTotal = r2(Number(orderFormData.total) || 0);
-        const editPaid = Math.max(0, r2(Number(orderFormData.paidAmount ?? orderFormData.paid_amount ?? (editingOrder.paid_amount || 0))));
-        const editDue = Math.max(0, r2(Number(orderFormData.dueAmount ?? orderFormData.due_amount ?? (newTotal - editPaid))));
-        const editPayStatus = orderFormData.paymentStatus || (editDue <= 0 && newTotal > 0 ? "Full Paid" : editPaid > 0 ? "Partial Payment" : "Full Due");
-        const editDbPayStatus: "Paid" | "Partial" | "Unpaid" =
-          editPayStatus === "Full Paid" || (editDue <= 0 && newTotal > 0)
+        const editPaid = isTransitioningToCancelled
+          ? 0
+          : Math.max(0, r2(Number(orderFormData.paidAmount ?? orderFormData.paid_amount ?? (editingOrder.paid_amount || 0))));
+        const editDue = isTransitioningToCancelled
+          ? 0
+          : Math.max(0, r2(Number(orderFormData.dueAmount ?? orderFormData.due_amount ?? (newTotal - editPaid))));
+        const editPayStatus = isTransitioningToCancelled
+          ? "Full Due"
+          : (orderFormData.paymentStatus || (editDue <= 0 && newTotal > 0 ? "Full Paid" : editPaid > 0 ? "Partial Payment" : "Full Due"));
+        const editDbPayStatus: "Paid" | "Partial" | "Unpaid" = isTransitioningToCancelled
+          ? "Unpaid"
+          : editPayStatus === "Full Paid" || (editDue <= 0 && newTotal > 0)
             ? "Paid"
             : editPaid > 0
               ? "Partial"
@@ -783,8 +795,9 @@ export function OrdersPage() {
         const oldDue = Number(editingOrder.due_amount ?? (Number(editingOrder.total_amount) - Number(editingOrder.paid_amount))) || 0;
         const dueDiff = r2(editDue - oldDue);
         const oldPaid = Number(editingOrder.paid_amount) || 0;
-        const newCashPortion =
-          (orderFormData as any).additional_paid !== undefined
+        const newCashPortion = isTransitioningToCancelled
+          ? 0
+          : (orderFormData as any).additional_paid !== undefined
             ? Math.max(0, r2(Number((orderFormData as any).additional_paid)))
             : Math.max(0, r2(editPaid - Number((orderFormData as any).advance_applied || 0)));
         const existingLinkedOrderCols = getCollections().filter(
@@ -795,44 +808,7 @@ export function OrdersPage() {
             ? r2(existingLinkedOrderCols.reduce((s: number, c: any) => s + Number(c.amount || 0), 0))
             : Math.max(0, r2(oldPaid - Number((editingOrder as any).advance_applied || 0)));
         // Only record a new collection for genuine additional cash received (never double-count applied advance)
-        const paidDiff = r2(newCashPortion - existingCashForOrder);
-
-        // 1. Await direct Supabase update before modifying local state or notifying
-        const cleanOrderUpdate = sanitizeOrderPayload({
-          customer_id: orderFormData.customer_id,
-          status: effectiveSubmittedStatus,
-          order_date: orderFormData.order_date || editingOrder.order_date || new Date().toISOString(),
-          delivery_date: formattedDeliveryDate,
-          notes: orderFormData.notes?.trim() || null,
-          discount: r2(Number(orderFormData.discount || 0)),
-          subtotal: r2(Number(orderFormData.subtotal || 0)),
-          total_amount: newTotal,
-          due_amount: editDue,
-          paid_amount: editPaid,
-          payment_status: editDbPayStatus,
-          updated_at: new Date().toISOString(),
-        });
-
-        const { error: orderUpdateErr } = await supabase
-          .from("orders")
-          .update(cleanOrderUpdate)
-          .eq("id", editingOrder.id);
-
-        if (orderUpdateErr) {
-          toast.error(`Order update failed: ${orderUpdateErr.message}`);
-          return;
-        }
-
-        // 2. Clear old items and insert updated items array
-        const { error: delErr } = await supabase
-          .from("order_items")
-          .delete()
-          .eq("order_id", editingOrder.id);
-
-        if (delErr) {
-          toast.error(`Order items deletion failed: ${delErr.message}`);
-          return;
-        }
+        const paidDiff = isTransitioningToCancelled ? 0 : r2(newCashPortion - existingCashForOrder);
 
         const newItemsList = Array.from(orderFormData.items).map((it: any) => {
           const prodInfo = resolveOrderProduct(it.product, it.product_id, Array.isArray(products) ? products : [], {
@@ -863,45 +839,124 @@ export function OrdersPage() {
           };
         });
 
-        if (newItemsList.length > 0) {
-          const dbItemsPayload = newItemsList.map((it) =>
-            sanitizeOrderItemPayload({
-              id: it.id,
-              order_id: editingOrder.id,
-              product_id: it.product_id,
-              product_name: it.product_name || it.product?.name || null,
-              sku_code: it.sku_code || it.product?.sku_code || null,
-              purchase_cost: it.purchase_cost ?? null,
-              quantity: it.quantity,
-              unit_price: it.unit_price,
-              discount: it.discount,
-              subtotal: it.subtotal,
-              price_tier: it.price_tier || "DP",
-            }, true)
-          );
-          let { error: itemsErr } = await supabase.from("order_items").insert(dbItemsPayload);
-          if (
-            itemsErr &&
-            (itemsErr.code === "PGRST204" ||
-              String(itemsErr.message || "").includes("product_name") ||
-              String(itemsErr.message || "").includes("sku_code") ||
-              String(itemsErr.message || "").includes("purchase_cost"))
-          ) {
-            const legacyItemsPayload = dbItemsPayload.map(
-              ({ product_name: _pn, sku_code: _sk, purchase_cost: _pc, ...rest }) => rest
-            );
-            const retryRes = await supabase.from("order_items").insert(legacyItemsPayload);
-            itemsErr = retryRes.error;
+        const cleanOrderUpdate = sanitizeOrderPayload({
+          customer_id: orderFormData.customer_id,
+          status: effectiveSubmittedStatus,
+          order_date: orderFormData.order_date || editingOrder.order_date || new Date().toISOString(),
+          delivery_date: formattedDeliveryDate,
+          notes: orderFormData.notes?.trim() || null,
+          discount: r2(Number(orderFormData.discount || 0)),
+          subtotal: r2(Number(orderFormData.subtotal || 0)),
+          total_amount: newTotal,
+          due_amount: editDue,
+          paid_amount: editPaid,
+          payment_status: editDbPayStatus,
+          updated_at: new Date().toISOString(),
+        });
+
+        const dbItemsPayload = newItemsList.map((it) =>
+          sanitizeOrderItemPayload({
+            id: it.id,
+            order_id: editingOrder.id,
+            product_id: it.product_id,
+            product_name: it.product_name || it.product?.name || null,
+            sku_code: it.sku_code || it.product?.sku_code || null,
+            purchase_cost: it.purchase_cost ?? null,
+            quantity: it.quantity,
+            unit_price: it.unit_price,
+            discount: it.discount,
+            subtotal: it.subtotal,
+            price_tier: it.price_tier || "DP",
+          }, true)
+        );
+
+        // 1. Atomic Postgres Transaction via `update_order_with_items` RPC (prevents line-item loss on mid-flight error!)
+        let atomicEditRpcSucceeded = false;
+        try {
+          const { data: rpcEditData, error: rpcEditErr } = await supabase.rpc("update_order_with_items", {
+            p_order_id: editingOrder.id,
+            p_order: {
+              ...cleanOrderUpdate,
+              order_date: String(cleanOrderUpdate.order_date || "").slice(0, 10) || undefined,
+            },
+            p_items: dbItemsPayload,
+          });
+          if (!rpcEditErr && rpcEditData?.order?.id) {
+            atomicEditRpcSucceeded = true;
+          } else if (rpcEditErr) {
+            const code = String(rpcEditErr.code || "");
+            const msg = String(rpcEditErr.message || "");
+            const isMissingRpc =
+              code === "PGRST202" ||
+              code === "42883" ||
+              msg.toLowerCase().includes("could not find the function") ||
+              msg.toLowerCase().includes("does not exist");
+            if (!isMissingRpc) {
+              toast.error(`Order update failed: ${msg}`);
+              return;
+            }
           }
-          if (itemsErr) {
-            toast.error(`Order items insert failed: ${itemsErr.message}`);
+        } catch (rpcEx: any) {
+          console.warn("update_order_with_items RPC notice, attempting fallback:", rpcEx?.message || rpcEx);
+        }
+
+        if (!atomicEditRpcSucceeded) {
+          const { error: orderUpdateErr } = await supabase
+            .from("orders")
+            .update(cleanOrderUpdate)
+            .eq("id", editingOrder.id);
+
+          if (orderUpdateErr) {
+            toast.error(`Order update failed: ${orderUpdateErr.message}`);
             return;
+          }
+
+          const { error: delErr } = await supabase
+            .from("order_items")
+            .delete()
+            .eq("order_id", editingOrder.id);
+
+          if (delErr) {
+            toast.error(`Order items deletion failed: ${delErr.message}`);
+            return;
+          }
+
+          if (dbItemsPayload.length > 0) {
+            let { error: itemsErr } = await supabase.from("order_items").insert(dbItemsPayload);
+            if (
+              itemsErr &&
+              (itemsErr.code === "PGRST204" ||
+                String(itemsErr.message || "").includes("product_name") ||
+                String(itemsErr.message || "").includes("sku_code") ||
+                String(itemsErr.message || "").includes("purchase_cost"))
+            ) {
+              const legacyItemsPayload = dbItemsPayload.map(
+                ({ product_name: _pn, sku_code: _sk, purchase_cost: _pc, ...rest }) => rest
+              );
+              const retryRes = await supabase.from("order_items").insert(legacyItemsPayload);
+              itemsErr = retryRes.error;
+            }
+            if (itemsErr) {
+              toast.error(`Order items insert failed: ${itemsErr.message}`);
+              return;
+            }
           }
         }
 
-        // 3. Handle linked collection adjustments (both positive additional cash AND reductions, plus customer reassignment - CALC-08)
+        // 3. Handle linked collection adjustments (voiding on Cancel, plus positive/negative cash & customer reassignment)
         let createdEditCollection: Collection | null = null;
         let updatedColsAfterEdit: Collection[] = getCollections();
+
+        if (isTransitioningToCancelled) {
+          if (!atomicEditRpcSucceeded && existingLinkedOrderCols.length > 0) {
+            await voidOrderCollectionsVerified(editingOrder.id);
+          }
+          const voidedIds = new Set(existingLinkedOrderCols.map((c: any) => String(c.id)));
+          updatedColsAfterEdit = updatedColsAfterEdit.filter(
+            (c: any) => String(c.order_id || "").trim() !== String(editingOrder.id).trim() && !voidedIds.has(String(c.id))
+          );
+          saveCollections(updatedColsAfterEdit);
+        }
 
         // If customer_id changed on edit, reassign linked collections to the new customer in Supabase & local cache
         const customerChangedOnEdit = Boolean(
@@ -1018,7 +1073,7 @@ export function OrdersPage() {
             const nextDeducted = isDelivered ? (newItemQtyMap.get(prodId) || 0) : 0;
             const diff = nextDeducted - prevDeducted;
             if (diff !== 0) {
-              adjustProductStock(prodId, -diff, "Main Warehouse");
+              adjustProductStock(prodId, -diff, "Main Warehouse", { skipRemoteProductUpdate: atomicEditRpcSucceeded });
               const prodObj = products.find((p) => p.id === prodId);
               editTxs.push({
                 id: generateUuid(),
@@ -1434,12 +1489,19 @@ export function OrdersPage() {
         });
       }
 
+      const reservedMap = getProductReservedStockMap(currentOrders, o.id);
       for (const [pid, req] of requiredByProduct.entries()) {
         const prod = freshProds.find((p: Product) => String(p.id) === pid);
         const prodName = prod?.name || req.fallbackName;
         const curStock = Math.max(0, Number(prod?.stock_quantity ?? (prod as any)?.stock ?? 0));
-        if (curStock <= 0 || req.qty > curStock) {
-          toast.error(`Insufficient stock available for ${prodName} (need ${req.qty}, available ${curStock})`);
+        const otherReserved = reservedMap.get(pid) || 0;
+        const availStock = Math.max(0, curStock - otherReserved);
+        if (availStock <= 0 || req.qty > availStock) {
+          toast.error(
+            `Insufficient available stock for ${prodName} (need ${req.qty}, available ${availStock}${
+              otherReserved > 0 ? `, ${otherReserved} reserved by other orders` : ""
+            })`
+          );
           return;
         }
       }

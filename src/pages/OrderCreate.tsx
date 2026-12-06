@@ -136,7 +136,7 @@ export function getProductPriceTiers(product?: any | null): { name: string; pric
           const t1 = Math.min(100, Math.max(0, Number(t?.tier1) || 0));
           const t2 = Math.min(100, Math.max(0, Number(t?.tier2) || 0));
           const t3 = Math.min(100, Math.max(0, Number(t?.tier3) || 0));
-          price = Math.round(dpVal * (1 - t1 / 100) * (1 - t2 / 100) * (1 - t3 / 100) * 100) / 100;
+          price = r2(dpVal * (1 - t1 / 100) * (1 - t2 / 100) * (1 - t3 / 100));
         }
         return {
           name: formatTierLabel(String(t?.name ?? t?.tier_name ?? "")).trim(),
@@ -218,7 +218,6 @@ export function priceForTier(baseDistributorPrice: number, tier: string): number
     case "D10":
       return r2(dp * 0.9);
     case "B12":
-      return r2(dp * 0.92 * 0.96);
     case "D1B12":
       return r2(dp * 0.9 * 0.98);
     case "D12":
@@ -254,7 +253,7 @@ export function OrderCreate() {
   const { profile, user } = useAuth();
   const { getUserName } = useUsers();
 
-  const { isSuperAdmin: isAdmin } = resolveVerifiedRole(profile, user);
+  const { isSuperAdmin: isAdmin, isManagerOrAdmin } = resolveVerifiedRole(profile, user);
 
   const [customers, setCustomers] = useState<Customer[]>(() => getCustomers());
   const [products, setProducts] = useState<Product[]>(() =>
@@ -1066,7 +1065,13 @@ export function OrderCreate() {
         additional_paid: finalAdditionalCash,
       };
 
-      // 1. Direct Supabase Central Database Insert: Order FIRST (using exact sanitized header totals)
+      // 1. Atomic Postgres Transaction via `create_order_with_items` RPC (order + items + stock + upfront collection + customer ledger)
+      let persistedOrderId = orderId;
+      let persistedColId = generateUuid();
+      const colNumber = generateCollectionNumber(getCollections());
+      const colCreatedIso = new Date(Date.now() + 1000).toISOString();
+      let atomicRpcSucceeded = false;
+
       const cleanOrderPayload = sanitizeOrderPayload({
         id: orderId,
         order_number: orderNumber,
@@ -1085,14 +1090,6 @@ export function OrderCreate() {
         created_at: nowIso,
       }, true);
 
-      const { error: ordErr } = await supabase.from("orders").insert(cleanOrderPayload);
-
-      if (ordErr) {
-        toast.error(`Server order creation failed: ${ordErr.message}`);
-        return;
-      }
-
-      // 2. Insert line items (preserving product_name, sku_code, purchase_cost snapshot with pre-migration fallback)
       const cleanItemsPayload = sanitizedItems.map((it) =>
         sanitizeOrderItemPayload({
           id: it.id,
@@ -1109,53 +1106,107 @@ export function OrderCreate() {
         }, true),
       );
 
-      let { error: itemsErr } = await supabase.from("order_items").insert(cleanItemsPayload);
-      if (
-        itemsErr &&
-        (itemsErr.code === "PGRST204" ||
-          String(itemsErr.message || "").includes("product_name") ||
-          String(itemsErr.message || "").includes("sku_code") ||
-          String(itemsErr.message || "").includes("purchase_cost"))
-      ) {
-        const legacyItemsPayload = cleanItemsPayload.map(
-          ({ product_name: _pn, sku_code: _sk, purchase_cost: _pc, ...rest }) => rest
-        );
-        const retryRes = await supabase.from("order_items").insert(legacyItemsPayload);
-        itemsErr = retryRes.error;
+      const rpcCollectionArg = finalAdditionalCash > 0
+        ? {
+            collection_number: colNumber,
+            amount: finalAdditionalCash,
+            payment_method: normalizePaymentMethod(paymentMethod || "Cash"),
+            collection_date: normalizedOrderIso.slice(0, 10),
+            notes: `Payment for order ${orderNumber} (${paymentStatusType})`,
+          }
+        : null;
+
+      try {
+        const { data: rpcOrderData, error: rpcOrderErr } = await supabase.rpc("create_order_with_items", {
+          p_order: {
+            ...cleanOrderPayload,
+            order_date: normalizedOrderIso.slice(0, 10),
+          },
+          p_items: cleanItemsPayload,
+          p_collection: rpcCollectionArg,
+        });
+
+        if (!rpcOrderErr && rpcOrderData?.order?.id) {
+          atomicRpcSucceeded = true;
+          persistedOrderId = String(rpcOrderData.order.id);
+          newOrderRecord.id = persistedOrderId;
+          newOrderRecord.order_items = sanitizedItems.map((it) => ({ ...it, order_id: persistedOrderId }));
+          newOrderRecord.items = Array.from(newOrderRecord.order_items);
+          if (rpcOrderData?.collection?.id) {
+            persistedColId = String(rpcOrderData.collection.id);
+          }
+        } else if (rpcOrderErr) {
+          const code = String(rpcOrderErr.code || "");
+          const msg = String(rpcOrderErr.message || "");
+          const isMissingRpc =
+            code === "PGRST202" ||
+            code === "42883" ||
+            msg.toLowerCase().includes("could not find the function") ||
+            msg.toLowerCase().includes("does not exist");
+          if (!isMissingRpc) {
+            toast.error(`Server order creation failed: ${msg}`);
+            return;
+          }
+        }
+      } catch (rpcEx: any) {
+        console.warn("create_order_with_items RPC notice, attempting fallback:", rpcEx?.message || rpcEx);
       }
-      if (itemsErr) {
-        toast.error(`Order items insert failed: ${itemsErr.message}`);
-        return;
-      }
 
-      // 3. Insert collection if additional cash was received
-      const colId = generateUuid();
-      const colNumber = generateCollectionNumber(getCollections());
-      const colCreatedIso = new Date(Date.now() + 1000).toISOString();
+      if (!atomicRpcSucceeded) {
+        const { error: ordErr } = await supabase.from("orders").insert(cleanOrderPayload);
 
-      if (finalAdditionalCash > 0) {
-        const cleanColPayload = sanitizeCollectionPayload({
-          id: colId,
-          collection_number: colNumber,
-          customer_id: customerId,
-          order_id: orderId,
-          amount: finalAdditionalCash,
-          payment_method: paymentMethod,
-          collection_date: normalizedOrderIso,
-          collected_by: currentUserId,
-          notes: `Payment for order ${orderNumber} (${paymentStatusType})`,
-          created_at: colCreatedIso,
-        }, true);
+        if (ordErr) {
+          toast.error(`Server order creation failed: ${ordErr.message}`);
+          return;
+        }
 
-        const { error: colErr } = await supabase.from("collections").insert(cleanColPayload);
-        if (colErr) {
-          console.warn("Supabase collection insert notice:", colErr.message);
+        let { error: itemsErr } = await supabase.from("order_items").insert(cleanItemsPayload);
+        if (
+          itemsErr &&
+          (itemsErr.code === "PGRST204" ||
+            String(itemsErr.message || "").includes("product_name") ||
+            String(itemsErr.message || "").includes("sku_code") ||
+            String(itemsErr.message || "").includes("purchase_cost"))
+        ) {
+          const legacyItemsPayload = cleanItemsPayload.map(
+            ({ product_name: _pn, sku_code: _sk, purchase_cost: _pc, ...rest }) => rest
+          );
+          const retryRes = await supabase.from("order_items").insert(legacyItemsPayload);
+          itemsErr = retryRes.error;
+        }
+        if (itemsErr) {
+          // Roll back orphaned header best-effort if items insert fails in fallback path
+          await supabase.from("orders").delete().eq("id", orderId);
+          toast.error(`Order items insert failed: ${itemsErr.message}`);
+          return;
+        }
+
+        if (finalAdditionalCash > 0) {
+          const cleanColPayload = sanitizeCollectionPayload({
+            id: persistedColId,
+            collection_number: colNumber,
+            customer_id: customerId,
+            order_id: persistedOrderId,
+            amount: finalAdditionalCash,
+            payment_method: paymentMethod,
+            collection_date: normalizedOrderIso,
+            collected_by: currentUserId,
+            notes: `Payment for order ${orderNumber} (${paymentStatusType})`,
+            created_at: colCreatedIso,
+          }, true);
+
+          const { error: colErr } = await supabase.from("collections").insert(cleanColPayload);
+          if (colErr) {
+            toast.error(`Order saved, but collection recording failed: ${colErr.message}`);
+          }
         }
       }
 
+      const colId = persistedColId;
+
       // 4. Update local storage caches FIRST so master ledger recalculation includes the new order & collection
       const existingOrders = getOrders();
-      const updatedOrdersList = [newOrderRecord, ...existingOrders.filter((o) => o.id !== orderId)];
+      const updatedOrdersList = [newOrderRecord, ...existingOrders.filter((o) => o.id !== persistedOrderId && o.id !== orderId)];
       saveOrders(updatedOrdersList);
 
       let updatedCollectionsList = getCollections();
@@ -1164,7 +1215,7 @@ export function OrderCreate() {
           id: colId,
           collection_number: colNumber,
           customer_id: customerId,
-          order_id: orderId,
+          order_id: persistedOrderId,
           amount: finalAdditionalCash,
           payment_method: paymentMethod as any,
           collection_date: normalizedOrderIso,
@@ -1184,35 +1235,37 @@ export function OrderCreate() {
         saveCollections(updatedCollectionsList);
       }
 
-      // 5. Recalculate customer dues using the updated order & collection arrays and sync locally + Supabase
+      // 5. Recalculate customer dues locally (and push to Supabase only when fallback path was used; RPC already updated atomically)
       const latestCustDetails = recalculateCustomerLedger(
         customerId,
         updatedOrdersList,
         updatedCollectionsList,
         { persist: true }
       );
-      const nextDue = r2(latestCustDetails.currentDue);
-      const nextDueStatus = latestCustDetails.dueStatus;
-      const cleanCustUpdate = sanitizeCustomerPayload({
-        current_due: nextDue,
-        due_status: nextDueStatus,
-      });
-      await supabase
-        .from("customers")
-        .update({
-          ...cleanCustUpdate,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", customerId);
+      if (!atomicRpcSucceeded) {
+        const nextDue = r2(latestCustDetails.currentDue);
+        const nextDueStatus = latestCustDetails.dueStatus;
+        const cleanCustUpdate = sanitizeCustomerPayload({
+          current_due: nextDue,
+          due_status: nextDueStatus,
+        });
+        await supabase
+          .from("customers")
+          .update({
+            ...cleanCustUpdate,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", customerId);
+      }
 
-      // 6. Stock reduction + audit stock_transactions log if created directly as Delivered (CALC-15)
+      // 6. Stock reduction + audit stock_transactions log if created directly as Delivered (skip duplicate remote writes when RPC succeeded)
       if (finalOrderStatus === "Delivered") {
         const perProductQty = new Map<string, number>();
         for (const it of sanitizedItems) {
           perProductQty.set(it.product_id, (perProductQty.get(it.product_id) || 0) + it.quantity);
         }
         perProductQty.forEach((qty, pid) => {
-          if (qty > 0) adjustProductStock(pid, -qty, "Main Warehouse");
+          if (qty > 0) adjustProductStock(pid, -qty, "Main Warehouse", { skipRemoteProductUpdate: atomicRpcSucceeded });
         });
         const newTxs = sanitizedItems.map((it) => ({
           id: generateUuid(),
@@ -1229,10 +1282,12 @@ export function OrderCreate() {
         }));
         const existingTx = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
         setLocalData(STORAGE_KEYS.TRANSACTIONS, [...newTxs, ...(Array.isArray(existingTx) ? existingTx : [])]);
-        const dbTxRows = newTxs.map(({ product: _p, ...tx }) => tx);
-        await supabase.from("stock_transactions").insert(dbTxRows).then(undefined, (err) => {
-          console.warn("Supabase delivered order stock_transactions insert notice:", err);
-        });
+        if (!atomicRpcSucceeded) {
+          const dbTxRows = newTxs.map(({ product: _p, ...tx }) => tx);
+          await supabase.from("stock_transactions").insert(dbTxRows).then(undefined, (err) => {
+            console.warn("Supabase delivered order stock_transactions insert notice:", err);
+          });
+        }
       }
 
       dispatchGlobalStateUpdate({ customerId, type: "order_created" });
@@ -1321,8 +1376,8 @@ export function OrderCreate() {
               <Select value={status} onChange={(e) => setStatus(e.target.value as any)}>
                 <option value="Draft">Draft</option>
                 <option value="Pending">Pending</option>
-                <option value="Approved">Approved</option>
-                <option value="Delivered">Delivered</option>
+                {isManagerOrAdmin && <option value="Approved">Approved</option>}
+                {isManagerOrAdmin && <option value="Delivered">Delivered</option>}
               </Select>
             </div>
 

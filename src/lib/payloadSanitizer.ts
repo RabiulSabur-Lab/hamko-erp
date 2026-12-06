@@ -219,6 +219,8 @@ export const ALLOWED_TABLE_COLUMNS = {
     "supplier_name",
     "chalan_number",
     "invoice_date",
+    "warehouse",
+    "status",
     "total_amount",
     "paid_amount",
     "due_amount",
@@ -237,6 +239,15 @@ export const ALLOWED_TABLE_COLUMNS = {
     "payment_date",
     "amount",
     "payment_method",
+    "payment_type",
+    "payment_mode",
+    "invoice_id",
+    "chalan_id",
+    "bank_name",
+    "cheque_no",
+    "cheque_date",
+    "transaction_id",
+    "reason",
     "reference_no",
     "notes",
     "created_at",
@@ -610,11 +621,15 @@ export function sanitizePurchaseInvoicePayload<T extends Record<string, any>>(ra
 
 export function sanitizeSupplierPaymentPayload<T extends Record<string, any>>(raw: T, isInsert = false): Record<string, any> {
   const sanitized = sanitizePayload("supplier_payments", raw, { generateIdIfMissing: isInsert });
+  const rawType = String(raw?.payment_type ?? "").trim().toLowerCase();
   const rawMethod = String(raw?.payment_method ?? raw?.payment_mode ?? "cash").trim().toLowerCase();
-  if (rawMethod.includes("bank")) {
-    sanitized.payment_method = "bank";
+  if (rawType === "debit_note" || rawMethod.includes("debit")) {
+    sanitized.payment_method = "debit_note";
+    sanitized.payment_type = "debit_note";
   } else if (rawMethod.includes("cheque") || rawMethod.includes("check")) {
     sanitized.payment_method = "cheque";
+  } else if (rawMethod.includes("bank")) {
+    sanitized.payment_method = "bank";
   } else if (rawMethod.includes("mfs") || rawMethod.includes("bkash") || rawMethod.includes("nagad") || rawMethod.includes("mobile")) {
     sanitized.payment_method = "mfs";
   } else {
@@ -640,12 +655,12 @@ export function sanitizeRoutePlanPayload<T extends Record<string, any>>(raw: T, 
 
 export function sanitizeCollectionPayload<T extends Record<string, any>>(raw: T, isInsert = false): Record<string, any> {
   const sanitized = sanitizePayload("collections", raw, { generateIdIfMissing: isInsert });
-  // Normalize payment method to accepted DB enum check
+  // Normalize payment method to accepted DB enum check (check cheque BEFORE bank so "Bank Cheque" maps to "Cheque")
   if (sanitized.payment_method) {
     const pm = String(sanitized.payment_method).toLowerCase();
-    if (pm.includes("bank")) sanitized.payment_method = "Bank Transfer";
+    if (pm.includes("cheque") || pm.includes("check")) sanitized.payment_method = "Cheque";
+    else if (pm.includes("bank")) sanitized.payment_method = "Bank Transfer";
     else if (pm.includes("mobile") || pm.includes("bkash") || pm.includes("nagad")) sanitized.payment_method = "Mobile Banking";
-    else if (pm.includes("cheque") || pm.includes("check")) sanitized.payment_method = "Cheque";
     else sanitized.payment_method = "Cash";
   }
   return sanitized;

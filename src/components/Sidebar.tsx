@@ -41,12 +41,12 @@ export const Sidebar: FC<SidebarProps> = ({ open, onClose, unreadCount = 0 }) =>
   const { t } = useI18n();
   const { path, navigate } = useRouter();
 
-  const { normalizedRole, isSuperAdmin, isSalesOfficer } = resolveVerifiedRole(profile, user);
+  const { normalizedRole, isSuperAdmin, isFinancialAuditor, isSalesOfficer } = resolveVerifiedRole(profile, user);
 
   const visibleNavItems = navItems.filter((item) => {
     const itemPath = String(item.path).toLowerCase();
     const itemKey = String(item.key).toLowerCase();
-    if (isSalesOfficer && (itemPath === "procurement" || itemKey === "procurement")) {
+    if (!isFinancialAuditor && (itemPath === "procurement" || itemKey === "procurement")) {
       return false;
     }
     // Accounts & Finance / Cash Collections is accessible to Super Admin, Sales Officers, Accountants, and Managers
