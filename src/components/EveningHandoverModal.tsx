@@ -136,10 +136,10 @@ export function EveningHandoverModal({
     });
   }, [open, targetOfficerId, targetOfficerEmail, targetOfficerName, generatedSlip, dbPendingHandovers]);
 
-  // CALC-19: Breakdown by payment method separating Cash, Mobile Banking (bKash/MFS), Cheque, AND Bank Transfer
+  // CALC-19: Breakdown by payment method separating Cash, MFS, Cheque, AND Bank Transfer
   const summary = useMemo(() => {
     let cash = 0;
-    let bkash = 0;
+    let mfs = 0;
     let cheque = 0;
     let bankTransfer = 0;
 
@@ -148,8 +148,8 @@ export function EveningHandoverModal({
       const method = (c.payment_method || "").toLowerCase();
       if (method.includes("cash")) {
         cash += amt;
-      } else if (method.includes("mobile") || method.includes("bkash") || method.includes("nagad") || method.includes("rocket") || method.includes("mfs")) {
-        bkash += amt;
+      } else if (method.includes("mobile") || method.includes("mfs") || method.includes("nagad") || method.includes("rocket") || method.includes("upay")) {
+        mfs += amt;
       } else if (method.includes("cheque") || method.includes("check")) {
         cheque += amt;
       } else {
@@ -157,10 +157,10 @@ export function EveningHandoverModal({
       }
     });
 
-    const total = cash + bkash + cheque + bankTransfer;
+    const total = cash + mfs + cheque + bankTransfer;
     return {
       cash,
-      bkash,
+      mfs,
       cheque,
       bankTransfer,
       chequeAndBank: cheque + bankTransfer,
@@ -178,7 +178,7 @@ export function EveningHandoverModal({
     let isMounted = true;
     const baseQuery = supabase
       .from("handovers")
-      .select("id, handover_number, officer_id, officer_name, session_date, total_amount, cash_amount, bkash_amount, cheque_amount, status, collection_ids, created_at, verified_at, verified_by");
+      .select("id, handover_number, officer_id, sales_rep_id, officer_name, session_date, total_amount, cash_amount, mfs_amount, cheque_amount, status, collection_ids, created_at, verified_at, verified_by");
 
     const scopedQuery = canVerifyHandover
       ? baseQuery.in("status", ["PENDING_VERIFICATION", "VERIFIED"]).order("created_at", { ascending: false }).limit(200)
@@ -243,15 +243,21 @@ export function EveningHandoverModal({
           : (profile?.full_name || "Sales Officer");
 
       const handoverId = generateUuid();
+      const todayDateKey = getDhakaTodayDateKey();
+      const validOfficerId = isValidUuid(targetOfficerId) ? targetOfficerId : null;
       const newHandover: HandoverRecord = {
         id: handoverId,
         handover_number: handoverNum,
-        officer_id: isValidUuid(targetOfficerId) ? targetOfficerId : null,
+        officer_id: validOfficerId,
+        sales_rep_id: validOfficerId,
         officer_name: officerDisplayName,
+        handover_date: todayDateKey,
         session_date: new Date().toISOString(),
         total_amount: summary.total,
+        total_collected: summary.total,
         cash_amount: summary.cash,
-        bkash_amount: summary.bkash,
+        cash_handed_over: summary.cash,
+        mfs_amount: summary.mfs,
         cheque_amount: summary.chequeAndBank,
         verification_pin: pin,
         status: "PENDING_VERIFICATION",
@@ -264,11 +270,15 @@ export function EveningHandoverModal({
         id: newHandover.id,
         handover_number: newHandover.handover_number,
         officer_id: newHandover.officer_id,
+        sales_rep_id: newHandover.sales_rep_id,
         officer_name: newHandover.officer_name,
+        handover_date: todayDateKey,
         session_date: newHandover.session_date,
         total_amount: newHandover.total_amount,
+        total_collected: newHandover.total_amount,
         cash_amount: newHandover.cash_amount,
-        bkash_amount: newHandover.bkash_amount,
+        cash_handed_over: newHandover.cash_amount,
+        mfs_amount: newHandover.mfs_amount,
         cheque_amount: newHandover.cheque_amount,
         verification_pin: newHandover.verification_pin,
         status: newHandover.status,
@@ -499,10 +509,10 @@ export function EveningHandoverModal({
                 <CardContent className="p-3">
                   <div className="flex items-center gap-1.5 text-pink-700 dark:text-pink-400">
                     <Smartphone className="h-4 w-4" />
-                    <span className="text-xs font-semibold">bKash / MFS</span>
+                    <span className="text-xs font-semibold">MFS</span>
                   </div>
                   <p className="text-lg font-bold mt-1 text-pink-800 dark:text-pink-300">
-                    ৳{formatCurrency(summary.bkash)}
+                    ৳{formatCurrency(summary.mfs)}
                   </p>
                 </CardContent>
               </Card>
@@ -583,8 +593,8 @@ export function EveningHandoverModal({
                       <span className="font-bold text-emerald-600">৳{formatCurrency(generatedSlip.cash_amount)}</span>
                     </div>
                     <div className="flex justify-between py-1 border-b">
-                      <span className="text-muted-foreground">Digital (bKash/MFS):</span>
-                      <span className="font-medium">৳{formatCurrency(generatedSlip.bkash_amount)}</span>
+                      <span className="text-muted-foreground">MFS:</span>
+                      <span className="font-medium">৳{formatCurrency(generatedSlip.mfs_amount)}</span>
                     </div>
                     <div className="flex justify-between py-1 border-b">
                       <span className="text-muted-foreground">Cheques / Bank Slips:</span>
@@ -871,9 +881,9 @@ export function EveningHandoverModal({
                 </td>
               </tr>
               <tr>
-                <td style={{ border: "1px solid #000", padding: "6px 8px", fontWeight: 700 }}>Digital (bKash / MFS)</td>
+                <td style={{ border: "1px solid #000", padding: "6px 8px", fontWeight: 700 }}>MFS</td>
                 <td style={{ border: "1px solid #000", padding: "6px 8px", textAlign: "right" }}>
-                  ৳{formatCurrency(generatedSlip.bkash_amount)}
+                  ৳{formatCurrency(generatedSlip.mfs_amount)}
                 </td>
               </tr>
               <tr>

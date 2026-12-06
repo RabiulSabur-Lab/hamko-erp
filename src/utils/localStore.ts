@@ -3260,8 +3260,8 @@ export function reconcileSupplierPaymentsWithRemote(
           ? "Cheque"
           : rawMethod.includes("bank")
           ? "Bank Transfer"
-          : rawMethod.includes("mfs") || rawMethod.includes("bkash") || rawMethod.includes("mobile")
-          ? "MFS/Bkash"
+          : rawMethod.includes("mfs") || rawMethod.includes("mobile") || rawMethod.includes("nagad")
+          ? "MFS"
           : "Cash";
 
       return {
@@ -6989,7 +6989,7 @@ export function reconstructProcurementFromCloudData(
         const mStr = modeMatch[1].trim().toLowerCase();
         if (mStr.includes("bank")) paymentMode = "Bank Transfer";
         else if (mStr.includes("cheque") || mStr.includes("check")) paymentMode = "Cheque";
-        else if (mStr.includes("mfs") || mStr.includes("bkash") || mStr.includes("nagad")) paymentMode = "MFS/Bkash";
+        else if (mStr.includes("mfs") || mStr.includes("mobile") || mStr.includes("nagad")) paymentMode = "MFS";
         else paymentMode = "Cash";
       }
 

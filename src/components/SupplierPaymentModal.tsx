@@ -42,7 +42,7 @@ export interface SupplierPaymentModalProps {
   onSuccess?: () => void;
 }
 
-export type PaymentMode = "Bank Transfer" | "Cash" | "Cheque" | "MFS/Bkash";
+export type PaymentMode = "Bank Transfer" | "Cash" | "Cheque" | "MFS";
 
 export function SupplierPaymentModal({
   open,
@@ -65,7 +65,7 @@ export function SupplierPaymentModal({
   const [chequeNo, setChequeNo] = useState<string>("");
   const [chequeDate, setChequeDate] = useState<string>("");
   const [transactionId, setTransactionId] = useState<string>("");
-  const [mfsProvider, setMfsProvider] = useState<string>("bKash");
+  const [mfsProvider, setMfsProvider] = useState<string>("MFS");
 
   const [paymentDate, setPaymentDate] = useState<string>(() =>
     new Date().toISOString().slice(0, 10)
@@ -123,7 +123,7 @@ export function SupplierPaymentModal({
       setChequeNo("");
       setChequeDate("");
       setTransactionId("");
-      setMfsProvider("bKash");
+      setMfsProvider("MFS");
       setNotes("");
       setPaymentMode("Bank Transfer");
       setPaymentDate(new Date().toISOString().slice(0, 10));
@@ -198,7 +198,7 @@ export function SupplierPaymentModal({
           ? "cheque"
           : modeLower.includes("bank")
             ? "bank"
-            : modeLower.includes("bkash") || modeLower.includes("mfs")
+            : modeLower.includes("mfs") || modeLower.includes("mobile")
               ? "mfs"
               : "cash";
 
@@ -215,7 +215,7 @@ export function SupplierPaymentModal({
         bank_name: (paymentMode === "Bank Transfer" || paymentMode === "Cheque") ? bankName.trim() || null : null,
         cheque_no: paymentMode === "Cheque" ? (chequeNo.trim() || null) : null,
         cheque_date: paymentMode === "Cheque" ? (chequeDate || null) : null,
-        transaction_id: (paymentMode === "Bank Transfer" || paymentMode === "MFS/Bkash")
+        transaction_id: (paymentMode === "Bank Transfer" || paymentMode === "MFS")
           ? (transactionId.trim() || referenceNo.trim() || null)
           : null,
         invoice_id: selectedInvoiceId || null,
@@ -261,7 +261,7 @@ export function SupplierPaymentModal({
           bank_name: (paymentMode === "Bank Transfer" || paymentMode === "Cheque") ? bankName.trim() || null : null,
           cheque_no: paymentMode === "Cheque" ? (chequeNo.trim() || null) : null,
           cheque_date: paymentMode === "Cheque" ? (chequeDate || null) : null,
-          transaction_id: (paymentMode === "Bank Transfer" || paymentMode === "MFS/Bkash")
+          transaction_id: (paymentMode === "Bank Transfer" || paymentMode === "MFS")
             ? (transactionId.trim() || referenceNo.trim() || null)
             : null,
           payment_date: paymentDate,
@@ -392,13 +392,13 @@ export function SupplierPaymentModal({
           />
         </div>
 
-        {/* Payment Mode Selector: [Bank Transfer, Cash, Cheque, MFS/Bkash] */}
+        {/* Payment Mode Selector: [Bank Transfer, Cash, Cheque, MFS] */}
         <div className="space-y-1.5">
           <Label className="flex items-center gap-1.5 font-medium">
             {paymentMode === "Bank Transfer" && <Landmark className="h-4 w-4 text-primary" />}
             {paymentMode === "Cash" && <Banknote className="h-4 w-4 text-primary" />}
             {paymentMode === "Cheque" && <CreditCard className="h-4 w-4 text-primary" />}
-            {paymentMode === "MFS/Bkash" && <Smartphone className="h-4 w-4 text-primary" />}
+            {paymentMode === "MFS" && <Smartphone className="h-4 w-4 text-primary" />}
             Payment Mode
           </Label>
           <Select
@@ -409,7 +409,7 @@ export function SupplierPaymentModal({
             <option value="Bank Transfer">Bank Transfer (EFT / RTGS / NPSB)</option>
             <option value="Cash">Cash</option>
             <option value="Cheque">Cheque</option>
-            <option value="MFS/Bkash">MFS/Bkash</option>
+            <option value="MFS">MFS</option>
           </Select>
         </div>
 
@@ -485,7 +485,7 @@ export function SupplierPaymentModal({
           </div>
         )}
 
-        {paymentMode === "MFS/Bkash" && (
+        {paymentMode === "MFS" && (
           <div className="p-3 bg-muted/30 rounded-lg border space-y-3">
             <div className="text-xs font-semibold text-muted-foreground flex items-center gap-1.5">
               <Smartphone className="h-3.5 w-3.5 text-primary" />
@@ -499,7 +499,7 @@ export function SupplierPaymentModal({
                   onChange={(e) => setMfsProvider(e.target.value)}
                   className="text-xs"
                 >
-                  <option value="bKash">bKash</option>
+                  <option value="MFS">MFS</option>
                   <option value="Nagad">Nagad</option>
                   <option value="Rocket">Rocket (DBBL)</option>
                   <option value="Upay">Upay</option>

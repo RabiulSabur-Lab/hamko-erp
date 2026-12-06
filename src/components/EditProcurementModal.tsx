@@ -117,7 +117,8 @@ export function EditProcurementModal({
         setDate(pay.payment_date || (pay.created_at ? pay.created_at.slice(0, 10) : ""));
         setAmount(pay.amount || 0);
         setVoucherNumber(pay.payment_number || pay.reference_no || "");
-        setPaymentMode(pay.payment_mode || "Bank Transfer");
+        const rawMode = String(pay.payment_mode || "Bank Transfer");
+        setPaymentMode(rawMode.toLowerCase().includes("mfs") || rawMode.toLowerCase().includes("mobile") ? "MFS" : rawMode);
         setBankName(pay.bank_name || "");
         setChequeNo(pay.cheque_no || "");
         setChequeDate(pay.cheque_date || "");
@@ -212,7 +213,7 @@ export function EditProcurementModal({
           bank_name: (paymentMode === "Bank Transfer" || paymentMode === "Cheque") ? bankName.trim() || null : null,
           cheque_no: paymentMode === "Cheque" ? chequeNo.trim() || null : null,
           cheque_date: paymentMode === "Cheque" ? chequeDate || null : null,
-          transaction_id: (paymentMode === "Bank Transfer" || paymentMode === "MFS/Bkash") ? transactionId.trim() || null : null,
+          transaction_id: (paymentMode === "Bank Transfer" || paymentMode === "MFS") ? transactionId.trim() || null : null,
           notes: notes.trim() || null,
         };
         const previewPay = { ...item.payment, ...updates };
@@ -441,7 +442,7 @@ export function EditProcurementModal({
                 <option value="Bank Transfer">Bank Transfer (EFT / RTGS / NPSB)</option>
                 <option value="Cash">Cash</option>
                 <option value="Cheque">Cheque</option>
-                <option value="MFS/Bkash">MFS/Bkash</option>
+                <option value="MFS">MFS</option>
               </Select>
             </div>
 
@@ -489,7 +490,7 @@ export function EditProcurementModal({
               </div>
             )}
 
-            {(paymentMode === "Bank Transfer" || paymentMode === "MFS/Bkash") && (
+            {(paymentMode === "Bank Transfer" || paymentMode === "MFS") && (
               <div className="space-y-1.5">
                 <Label className="flex items-center gap-1.5 text-xs font-medium">
                   <Smartphone className="h-3.5 w-3.5 text-primary" />

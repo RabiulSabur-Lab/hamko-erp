@@ -286,7 +286,7 @@ export function normalizePaymentMethod(rawMethod: unknown): "Cash" | "Cheque" | 
   const lower = clean.toLowerCase();
   if (lower.includes("cheque") || lower.includes("check")) return "Cheque";
   if (lower.includes("bank")) return "Bank Transfer";
-  if (lower.includes("mobile") || lower.includes("bkash") || lower.includes("nagad") || lower.includes("rocket")) {
+  if (lower.includes("mobile") || lower.includes("mfs") || lower.includes("nagad") || lower.includes("rocket") || lower.includes("upay")) {
     return "Mobile Banking";
   }
   return "Cash";

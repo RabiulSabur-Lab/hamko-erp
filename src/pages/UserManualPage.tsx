@@ -580,7 +580,7 @@ const CHAPTERS: ManualChapter[] = [
     titleBn: "ক্যাশ কালেকশন ও বকেয়া হিসাব (Cash Collection & Due Management)",
     titleEn: "Recording Cash Collections & Managing Customer Dues",
     subtitleBn: "দোকান থেকে টাকা আদায় এন্ট্রি, মানি রিসিট প্রদান ও ৮৫%+ কালেকশন রিকভারি",
-    subtitleEn: "How to log cash/bKash/bank collections, print money receipts, and audit party due ledgers",
+    subtitleEn: "How to log cash/MFS/bank collections, print money receipts, and audit party due ledgers",
     icon: Wallet,
     accentText: "text-teal-600 dark:text-teal-400",
     accentBg: "bg-teal-500/10",
@@ -588,7 +588,7 @@ const CHAPTERS: ManualChapter[] = [
     menuNameBn: "বাম মেনু → হিসাব ও অর্থ (Accounts & Finance)",
     menuNameEn: "Sidebar → Accounts & Finance",
     whyItMattersBn:
-      "মাল ডেলিভারি দেওয়ার পর সময়মতো টাকা আদায় (Collection) করা ব্যবসার মূল চালিকাশক্তি। আপনি দোকানদারের কাছ থেকে যে টাকাই তুলবেন (নগদ, বিকাশ, নগদ, ব্যাংক বা চেক), তা সাথে সাথে অ্যাপে এন্ট্রি দিলে কাস্টমারের বকেয়া অটোমেটিক কমে যাবে এবং একটি মানি রিসিট তৈরি হবে।",
+      "মাল ডেলিভারি দেওয়ার পর সময়মতো টাকা আদায় (Collection) করা ব্যবসার মূল চালিকাশক্তি। আপনি দোকানদারের কাছ থেকে যে টাকাই তুলবেন (নগদ, MFS, ব্যাংক বা চেক), তা সাথে সাথে অ্যাপে এন্ট্রি দিলে কাস্টমারের বকেয়া অটোমেটিক কমে যাবে এবং একটি মানি রিসিট তৈরি হবে।",
     whyItMattersEn:
       "Timely collection is the lifeblood of distribution. Recording every payment immediately in Accounts automatically reduces the retailer's due balance, generates an official Money Receipt, and credits your officer collection log.",
     realScenarioBn:
@@ -619,9 +619,9 @@ const CHAPTERS: ManualChapter[] = [
         titleBn: "পেমেন্ট মাধ্যম (Cash / Mobile Banking / Bank / Cheque) দিন",
         titleEn: "Select Payment Method & Reference Notes",
         descBn:
-          "নগদ টাকা হলে 'Cash', বিকাশ/নগদ হলে 'Mobile Banking', ব্যাংক জমার স্লিপ হলে 'Bank Transfer' এবং চেক হলে 'Cheque' সিলেক্ট করুন। নোট ঘরে ট্রানজেকশন আইডি বা চেক নম্বর লিখে 'Save' করুন।",
+          "নগদ টাকা হলে 'Cash', MFS হলে 'Mobile Banking', ব্যাংক জমার স্লিপ হলে 'Bank Transfer' এবং চেক হলে 'Cheque' সিলেক্ট করুন। নোট ঘরে ট্রানজেকশন আইডি বা চেক নম্বর লিখে 'Save' করুন।",
         descEn:
-          "Choose Cash, Mobile Banking (bKash/Nagad), Bank Transfer, or Cheque. Add the bKash TrxID or cheque number in Notes and click 'Save'.",
+          "Choose Cash, Mobile Banking (MFS), Bank Transfer, or Cheque. Add the MFS TrxID or cheque number in Notes and click 'Save'.",
       },
       {
         stepNum: "④",
@@ -675,21 +675,21 @@ const CHAPTERS: ManualChapter[] = [
         elementLabel: "Amount * + Payment Method (Cash / Mobile Banking / Bank / Cheque)",
         controlTypeBn: "টাকার অংক ও পেমেন্ট মাধ্যম",
         controlTypeEn: "Amount Input & Method Select",
-        systemBehaviorBn: "নগদ, বিকাশ/নগদ (Mobile Banking), ব্যাংক ট্রান্সফার অথবা চেক অনুযায়ী আদায় শ্রেণিবদ্ধ করে।",
+        systemBehaviorBn: "নগদ, MFS (Mobile Banking), ব্যাংক ট্রান্সফার অথবা চেক অনুযায়ী আদায় শ্রেণিবদ্ধ করে।",
         systemBehaviorEn: "Records the exact amount and payment channel for Daily Cash Book & Evening Handover.",
       },
       {
         elementLabel: "Notes (TrxID / Cheque No) & [Customer Due] Tab",
         controlTypeBn: "রেফারেন্স নোট ও বকেয়া ট্যাব",
         controlTypeEn: "Reference Input & Ledger Tab",
-        systemBehaviorBn: "বিকাশ TrxID বা চেক নম্বর সংরক্ষণ করে এবং পার্টি-ওয়াইজ বকেয়া খাতায় ৮৫%+ রিকভারি ট্র্যাক করে।",
+        systemBehaviorBn: "MFS TrxID বা চেক নম্বর সংরক্ষণ করে এবং পার্টি-ওয়াইজ বকেয়া খাতায় ৮৫%+ রিকভারি ট্র্যাক করে।",
         systemBehaviorEn: "Stores payment verification references and updates the party-wise due aging table.",
       },
     ],
     proTipBn:
-      "বিকাশ বা ব্যাংকে টাকা নিলে Notes-এর ঘরে অবশ্যই বিকাশ নম্বর/TrxID বা ব্যাংকের জমার স্লিপ নম্বর লিখে রাখবেন—এতে সন্ধ্যায় অ্যাকাউন্টস বিভাগে হিসাব মেলাতে মাত্র কয়েক সেকেন্ড লাগবে।",
+      "MFS বা ব্যাংকে টাকা নিলে Notes-এর ঘরে অবশ্যই MFS নম্বর/TrxID বা ব্যাংকের জমার স্লিপ নম্বর লিখে রাখবেন—এতে সন্ধ্যায় অ্যাকাউন্টস বিভাগে হিসাব মেলাতে মাত্র কয়েক সেকেন্ড লাগবে।",
     proTipEn:
-      "Always write the bKash TrxID, sender number, or bank slip reference in the 'Notes' field so the cashier can verify your collection in seconds.",
+      "Always write the MFS TrxID, sender number, or bank slip reference in the 'Notes' field so the cashier can verify your collection in seconds.",
     mistakeWarningBn:
       "দোকান থেকে টাকা নেওয়ার সাথে সাথেই দোকানে বসে অ্যাপে কালেকশন এন্ট্রি দিন। পরে এন্ট্রি করব ভেবে রেখে দিলে টাকার অংক বা দোকানের নাম ভুল হওয়ার ঝুঁকি থাকে।",
     mistakeWarningEn:
@@ -856,9 +856,9 @@ const CHAPTERS: ManualChapter[] = [
         titleBn: "দিনশেষে 'Evening Cash Handover' দিয়ে হিসাব বুঝিয়ে দিন",
         titleEn: "Complete Evening Cash Handover with 4-Digit PIN",
         descBn:
-          "সন্ধ্যায় মার্কেট থেকে ফিরে SFA পেজের উপরে থাকা 'Evening Handover' বাটনে ক্লিক করুন। সারাদিনে আপনি নগদ (Cash), বিকাশ (bKash) ও চেকের মাধ্যমে মোট কত টাকা তুলেছেন তার অটোমেটিক সামারি ও একটি ৪-ডিজিট পিন কোড তৈরি হবে। ক্যাশিয়ারকে টাকা ও পিন বুঝিয়ে দিয়ে দিনের কাজ শেষ করুন।",
+          "সন্ধ্যায় মার্কেট থেকে ফিরে SFA পেজের উপরে থাকা 'Evening Handover' বাটনে ক্লিক করুন। সারাদিনে আপনি নগদ (Cash), MFS ও চেকের মাধ্যমে মোট কত টাকা তুলেছেন তার অটোমেটিক সামারি ও একটি ৪-ডিজিট পিন কোড তৈরি হবে। ক্যাশিয়ারকে টাকা ও পিন বুঝিয়ে দিয়ে দিনের কাজ শেষ করুন।",
         descEn:
-          "At shift end, click 'Evening Handover'. The app summarizes your total Cash, bKash, and Cheque collections for the day and generates a 4-digit verification PIN for cashier sign-off.",
+          "At shift end, click 'Evening Handover'. The app summarizes your total Cash, MFS, and Cheque collections for the day and generates a 4-digit verification PIN for cashier sign-off.",
       },
     ],
     screenCallouts: [
@@ -903,8 +903,8 @@ const CHAPTERS: ManualChapter[] = [
         elementLabel: "[🔐 Evening Handover] → 4-Digit Verification PIN",
         controlTypeBn: "ডে-এন্ড ক্যাশ হ্যান্ডওভার মডাল",
         controlTypeEn: "Evening Cash Handover Generator",
-        systemBehaviorBn: "সারাদিনের Cash, bKash ও Cheque আদায় একত্রিত করে ক্যাশিয়ারের কাছে জমা দেওয়ার জন্য ৪-ডিজিট পিন তৈরি করে।",
-        systemBehaviorEn: "Aggregates daily Cash, bKash, and Cheque collections with a 4-digit verification PIN.",
+        systemBehaviorBn: "সারাদিনের Cash, MFS ও Cheque আদায় একত্রিত করে ক্যাশিয়ারের কাছে জমা দেওয়ার জন্য ৪-ডিজিট পিন তৈরি করে।",
+        systemBehaviorEn: "Aggregates daily Cash, MFS, and Cheque collections with a 4-digit verification PIN.",
       },
     ],
     proTipBn:
@@ -912,9 +912,9 @@ const CHAPTERS: ManualChapter[] = [
     proTipEn:
       "Even if a shopkeeper does not place an order today, still log the visit with a short follow-up note so management sees your complete daily market coverage.",
     mistakeWarningBn:
-      "দিনশেষে ক্যাশ হ্যান্ডওভার করার আগে আপনার হাতের নগদ টাকা ও বিকাশ ট্রানজেকশনের সাথে অ্যাপের কালেকশন লিস্ট একবার মিলিয়ে নেবেন।",
+      "দিনশেষে ক্যাশ হ্যান্ডওভার করার আগে আপনার হাতের নগদ টাকা ও MFS ট্রানজেকশনের সাথে অ্যাপের কালেকশন লিস্ট একবার মিলিয়ে নেবেন।",
     mistakeWarningEn:
-      "Always count your physical cash and verify bKash TrxIDs against your daily collection list before submitting your Evening Cash Handover.",
+      "Always count your physical cash and verify MFS TrxIDs against your daily collection list before submitting your Evening Cash Handover.",
     mockupKey: "sfa",
   },
   {
@@ -1308,7 +1308,7 @@ function ChapterScreenMockup({ mockupKey }: { mockupKey: ManualChapter["mockupKe
                     মাসের আদায় (Month Collection)
                   </span>
                   <span className="text-sm font-black text-emerald-700 dark:text-emerald-300">৳৯,৪৫,০০০</span>
-                  <span className="block text-[9px] text-emerald-600 font-bold mt-0.5">নগদ ও বিকাশ</span>
+                  <span className="block text-[9px] text-emerald-600 font-bold mt-0.5">নগদ ও MFS</span>
                 </div>
                 <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-2.5">
                   <span className="text-[9.5px] font-semibold text-amber-700 dark:text-amber-300 block">
@@ -1760,7 +1760,7 @@ function ChapterScreenMockup({ mockupKey }: { mockupKey: ManualChapter["mockupKe
             </div>
             <div className="rounded-xl border border-sky-500/30 bg-white dark:bg-slate-900 p-2.5">
               <span className="font-bold text-sky-700 dark:text-sky-300 block">
-                আজকের নগদ ও বিকাশ আদায় (Today&apos;s Collection)
+                আজকের নগদ ও MFS আদায় (Today&apos;s Collection)
               </span>
               <span className="text-base font-black text-sky-700 dark:text-sky-300">৳৪৫,০০০</span>
             </div>
@@ -1814,7 +1814,7 @@ function ChapterScreenMockup({ mockupKey }: { mockupKey: ManualChapter["mockupKe
                 </div>
                 <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 px-2.5 py-1.5">
                   <span className="text-[9.5px] text-slate-500 block">Payment Method (মাধ্যম)</span>
-                  <span className="font-bold">Cash / Mobile Banking (bKash) ▾</span>
+                  <span className="font-bold">Cash / MFS ▾</span>
                 </div>
                 <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 px-2.5 py-1.5">
                   <span className="text-[9.5px] text-slate-500 block">Notes / TrxID / Cheque No</span>
@@ -1971,7 +1971,7 @@ function ChapterScreenMockup({ mockupKey }: { mockupKey: ManualChapter["mockupKe
                   <span className="font-extrabold">৳৩৫,০০০</span>
                 </div>
                 <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-1.5">
-                  <span className="text-[9.5px] text-slate-500 block">বিকাশ (bKash)</span>
+                  <span className="text-[9.5px] text-slate-500 block">MFS</span>
                   <span className="font-extrabold">৳১০,০০০</span>
                 </div>
                 <div className="rounded-lg bg-white dark:bg-slate-900 border-2 border-emerald-500/50 p-1.5">
@@ -2261,7 +2261,7 @@ function buildMockupHtmlForPdf(mockupKey: ManualChapter["mockupKey"]): string {
           <tr>
             <td style="width: 60%; border: 1px solid #cbd5e1; background: #ffffff; padding: 5px 7px;">
               <strong>কাস্টমার:</strong> [ বিসমিল্লাহ ক্রোকারিজ (বকেয়া: ৳৩৪,৫০০) ▾ ]<br/>
-              <strong>আদায় (Amount):</strong> <strong style="color: #059669;">[ ৳২০,০০০ ]</strong> &nbsp;|&nbsp; <strong>মাধ্যম:</strong> [ Cash / bKash ▾ ] &nbsp;➔&nbsp; <strong>[✓ Save]</strong>
+              <strong>আদায় (Amount):</strong> <strong style="color: #059669;">[ ৳২০,০০০ ]</strong> &nbsp;|&nbsp; <strong>মাধ্যম:</strong> [ Cash / MFS ▾ ] &nbsp;➔&nbsp; <strong>[✓ Save]</strong>
             </td>
             <td style="width: 40%; border: 1px solid #86efac; background: #f0fdf4; padding: 5px 7px;">
               <strong>② আমার মোট কালেকশন: ৳১,৪৫,০০০</strong><br/>
@@ -2308,7 +2308,7 @@ function buildMockupHtmlForPdf(mockupKey: ManualChapter["mockupKey"]): string {
           </span>
         </div>
         <div style="border: 1px solid #cbd5e1; background: #ffffff; padding: 4px 7px; border-radius: 3px;">
-          <strong>আজকের হ্যান্ডওভার সামারি:</strong> নগদ (Cash): <strong>৳৩৫,০০০</strong> &nbsp;|&nbsp; বিকাশ (bKash): <strong>৳১০,০০০</strong> &nbsp;|&nbsp;
+          <strong>আজকের হ্যান্ডওভার সামারি:</strong> নগদ (Cash): <strong>৳৩৫,০০০</strong> &nbsp;|&nbsp; MFS: <strong>৳১০,০০০</strong> &nbsp;|&nbsp;
           মোট জমা: <strong style="color: #059669;">৳৪৫,০০০</strong> &nbsp;|&nbsp; ক্যাশিয়ার ভেরিফিকেশন পিন: <strong style="color: #0369a1;">[ 4 8 2 9 ]</strong>
         </div>`,
       );
@@ -2387,8 +2387,8 @@ function buildStandaloneA4ManualHtml(
       step: langMode === "en" ? "Step 4 (Collection)" : "ধাপ ৪ (বকেয়া আদায়)",
       titleBn: "$ ক্যাশ কালেকশন এন্ট্রি",
       titleEn: "Record Cash Collection",
-      descBn: "নগদ, বিকাশ বা চেক যা-ই আদায় করবেন, সাথে সাথে '$ ক্যাশ কালেকশন'-এ এন্ট্রি দিয়ে মানি রিসিট দিন।",
-      descEn: "Log every cash, bKash, or cheque payment immediately in Accounts.",
+      descBn: "নগদ, MFS বা চেক যা-ই আদায় করবেন, সাথে সাথে '$ ক্যাশ কালেকশন'-এ এন্ট্রি দিয়ে মানি রিসিট দিন।",
+      descEn: "Log every cash, MFS, or cheque payment immediately in Accounts.",
     },
     {
       step: langMode === "en" ? "Step 5 (7:00 PM)" : "ধাপ ৫ (সন্ধ্যা ৭:০০)",
@@ -2561,8 +2561,8 @@ function buildStandaloneA4ManualHtml(
       en: "2. Are all new orders submitted and completed deliveries marked as 'Delivered'?",
     },
     {
-      bn: "৩. দোকান থেকে তোলা প্রতিটি নগদ টাকা, বিকাশ ও চেক '$ ক্যাশ কালেকশন'-এ এন্ট্রি দিয়েছেন কি?",
-      en: "3. Has every cash, bKash, and cheque payment collected today been entered in Cash Collection?",
+      bn: "৩. দোকান থেকে তোলা প্রতিটি নগদ টাকা, MFS ও চেক '$ ক্যাশ কালেকশন'-এ এন্ট্রি দিয়েছেন কি?",
+      en: "3. Has every cash, MFS, and cheque payment collected today been entered in Cash Collection?",
     },
     {
       bn: "৪. SFA পেজের 'Evening Handover' থেকে ৪-ডিজিট পিন কোড নিয়ে ক্যাশিয়ারের কাছে টাকা বুঝিয়ে দিয়েছেন কি?",
@@ -3219,8 +3219,8 @@ export function UserManualPage() {
                 stepEn: "Step 4 (Collection)",
                 titleBn: "$ ক্যাশ কালেকশন এন্ট্রি",
                 titleEn: "Record Cash Collection",
-                descBn: "নগদ, বিকাশ বা চেক যা-ই আদায় করবেন, সাথে সাথে '$ ক্যাশ কালেকশন'-এ এন্ট্রি দিয়ে মানি রিসিট দিন।",
-                descEn: "Log every cash, bKash, or cheque payment immediately in Accounts.",
+                descBn: "নগদ, MFS বা চেক যা-ই আদায় করবেন, সাথে সাথে '$ ক্যাশ কালেকশন'-এ এন্ট্রি দিয়ে মানি রিসিট দিন।",
+                descEn: "Log every cash, MFS, or cheque payment immediately in Accounts.",
                 color: "border-teal-500/30 bg-teal-500/10 text-teal-700 dark:text-teal-300",
               },
               {
@@ -3618,8 +3618,8 @@ export function UserManualPage() {
                 en: "2. Are all new orders submitted and completed deliveries marked as 'Delivered'?",
               },
               {
-                bn: "৩. দোকান থেকে তোলা প্রতিটি নগদ টাকা, বিকাশ ও চেক '$ ক্যাশ কালেকশন'-এ এন্ট্রি দিয়েছেন কি?",
-                en: "3. Has every cash, bKash, and cheque payment collected today been entered in Cash Collection?",
+                bn: "৩. দোকান থেকে তোলা প্রতিটি নগদ টাকা, MFS ও চেক '$ ক্যাশ কালেকশন'-এ এন্ট্রি দিয়েছেন কি?",
+                en: "3. Has every cash, MFS, and cheque payment collected today been entered in Cash Collection?",
               },
               {
                 bn: "৪. SFA পেজের 'Evening Handover' থেকে ৪-ডিজিট পিন কোড নিয়ে ক্যাশিয়ারের কাছে টাকা বুঝিয়ে দিয়েছেন কি?",

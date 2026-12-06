@@ -991,7 +991,7 @@ export interface SupplierPayment {
   supplier_id: string;
   supplier_name: string;
   amount: number;
-  payment_mode: "Cash" | "Bank" | "Bank Transfer" | "Cheque" | "MFS/Bkash" | "Mobile Banking" | string;
+  payment_mode: "Cash" | "Bank" | "Bank Transfer" | "Cheque" | "MFS" | "Mobile Banking" | string;
   reference_no?: string | null;
   payment_date: string;
   notes?: string | null;
@@ -1049,11 +1049,15 @@ export interface HandoverRecord {
   id: string;
   handover_number: string;
   officer_id: string | null;
+  sales_rep_id?: string | null;
   officer_name: string;
+  handover_date?: string;
   session_date: string;
   total_amount: number;
+  total_collected?: number;
   cash_amount: number;
-  bkash_amount: number;
+  cash_handed_over?: number;
+  mfs_amount: number;
   cheque_amount: number;
   verification_pin: string;
   status: "PENDING_VERIFICATION" | "VERIFIED";
