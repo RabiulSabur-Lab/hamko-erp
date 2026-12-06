@@ -2,6 +2,20 @@
   "css.lint.unknownAtRules": "ignore",
   "scss.lint.unknownAtRules": "ignore",
   "less.lint.unknownAtRules": "ignore",
+  "java.jdt.ls.java.home": "C:\\Users\\Hamko\\.jdks\\jdk-21.0.13.1+2",
+  "java.import.gradle.java.home": "C:\\Users\\Hamko\\.jdks\\jdk-21.0.13.1+2",
+  "java.import.gradle.wrapper.enabled": true,
+  "java.configuration.runtimes": [
+    {
+      "name": "JavaSE-21",
+      "path": "C:\\Users\\Hamko\\.jdks\\jdk-21.0.13.1+2",
+      "default": true
+    },
+    {
+      "name": "JavaSE-17",
+      "path": "C:\\Program Files\\Microsoft\\jdk-17.0.21.103-hotspot"
+    }
+  ],
   "java.errors.incompleteClasspath.severity": "ignore",
   "java.import.gradle.enabled": false,
   "java.diagnostic.filter": [
