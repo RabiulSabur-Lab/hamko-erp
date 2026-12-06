@@ -20,6 +20,7 @@ dist-ssr
 *.p12
 *.jks
 *.keystore
+android/keystore.properties
 google-services.json
 
 # Local build & Capacitor Android artifacts

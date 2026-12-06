@@ -95,17 +95,53 @@ jobs:
       - name: Grant Gradle wrapper execute permission
         run: chmod +x android/gradlew
 
-      - name: Clean & Build Android Debug APK with Dynamic Version
-        run: cd android && ./gradlew clean assembleDebug -PVERSION_NAME="${APP_VERSION_NAME}" -PVERSION_CODE="${APP_VERSION_CODE}" --no-build-cache --no-daemon
-
-      - name: Verify fresh web bundle inside APK & rename output
+      - name: Decode Optional Release Keystore (if configured in GitHub Secrets)
+        id: release_signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          mv android/app/build/outputs/apk/debug/app-debug.apk android/app/build/outputs/apk/debug/Hamko-ERP.apk
-          unzip -l android/app/build/outputs/apk/debug/Hamko-ERP.apk | grep "assets/public/assets/index-"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$GITHUB_WORKSPACE/android/app/release.keystore"
+            echo "ANDROID_KEYSTORE_PATH=$GITHUB_WORKSPACE/android/app/release.keystore" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Release keystore detected — building signed Release APK."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "No release keystore secrets configured — building Debug APK."
+          fi
+
+      - name: Clean & Build Android APK with Dynamic Version
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          cd android
+          if [ "${{ steps.release_signing.outputs.signed }}" = "true" ]; then
+            ./gradlew clean assembleRelease -PVERSION_NAME="${APP_VERSION_NAME}" -PVERSION_CODE="${APP_VERSION_CODE}" --no-build-cache --no-daemon
+          else
+            ./gradlew clean assembleDebug -PVERSION_NAME="${APP_VERSION_NAME}" -PVERSION_CODE="${APP_VERSION_CODE}" --no-build-cache --no-daemon
+          fi
+
+      - name: Verify fresh web bundle inside APK, Print App Links SHA-256 & rename output
+        run: |
+          if [ "${{ steps.release_signing.outputs.signed }}" = "true" ]; then
+            SRC_APK="android/app/build/outputs/apk/release/app-release.apk"
+          else
+            SRC_APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          fi
+          mkdir -p android/app/build/outputs/apk/final
+          cp "$SRC_APK" android/app/build/outputs/apk/final/Hamko-ERP.apk
+          unzip -l android/app/build/outputs/apk/final/Hamko-ERP.apk | grep "assets/public/assets/index-"
+          echo "=== Android App Links Signing Certificate SHA-256 ==="
+          keytool -printcert -jarfile android/app/build/outputs/apk/final/Hamko-ERP.apk | grep "SHA256:" || true
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: Hamko-ERP.apk
-          path: android/app/build/outputs/apk/debug/Hamko-ERP.apk
+          path: android/app/build/outputs/apk/final/Hamko-ERP.apk
           if-no-files-found: error
