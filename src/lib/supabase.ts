@@ -3,8 +3,8 @@ import { Capacitor } from "@capacitor/core";
 import { Filesystem, Directory, Encoding } from "@capacitor/filesystem";
 import { emergencyStoragePrune } from "./storageManager";
 
-const DEFAULT_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJramVsb3Jub2plb29xdWZjdXdrIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODQzMjQ3OTYsImV4cCI6MjA5OTkwMDc5Nn0.gs4GtGqYHbparOAx-h8Ny0GXcMX5opx2_7LSIHfc0sk";
-const DEFAULT_URL = "https://rkjelornojeooqufcuwk.supabase.co";
+const DEFAULT_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImFxYmFjYmFtbHZ3eW1pZWR1YmxpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTE2MjE5MzgsImV4cCI6MjEwNzE5NzkzOH0.Dcf5SeMgcZQNgDnvKyQmI9tUVgaT2Jbn_k8L-YDQkvI";
+const DEFAULT_URL = "https://aqbacbamlvwymiedubli.supabase.co";
 
 function stripEnvQuotes(raw?: string | null): string {
   if (!raw || typeof raw !== "string") return "";
@@ -60,7 +60,7 @@ function sanitizeUrl(candidate?: string | null, keyCandidate?: string | null): s
       const parsed = new URL(trimmed);
       if (parsed.protocol === "http:" || parsed.protocol === "https:") {
         const hostRef = parsed.hostname.split(".")[0];
-        // If the key specifically has a ref (e.g. rkjelornojeooqufcuwk) and the candidate URL has
+        // If the key specifically has a ref (e.g. aqbacbamlvwymiedubli) and the candidate URL has
         // a different ref that causes 401 Invalid API Key, resolve to the matching live project
         if (keyRef && parsed.hostname.endsWith(".supabase.co") && hostRef !== keyRef) {
           console.info(`Supabase URL auto-aligned to match key project ref: https://${keyRef}.supabase.co`);

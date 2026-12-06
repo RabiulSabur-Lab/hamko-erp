@@ -18,6 +18,24 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+
+            <!-- Verified Android App Links for https://hamko-erp.vercel.app -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="hamko-erp.vercel.app" />
+                <data android:scheme="http" android:host="hamko-erp.vercel.app" />
+            </intent-filter>
+
+            <!-- Custom URI Scheme fallback (com.hamko.erp:// and hamkoerp://) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="@string/custom_url_scheme" />
+                <data android:scheme="hamkoerp" />
+            </intent-filter>
         </activity>
 
         <provider

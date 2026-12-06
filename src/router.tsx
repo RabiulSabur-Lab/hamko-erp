@@ -10,16 +10,115 @@ export interface RouterContextValue {
 
 const RouterContext = createContext<RouterContextValue | undefined>(undefined);
 
+const ALLOWED_APP_LINK_HOSTS = new Set(["hamko-erp.vercel.app"]);
+const ALLOWED_CUSTOM_SCHEMES = new Set(["hamkoerp:", "com.hamko.erp:"]);
+
+/**
+ * Resolves an incoming Android App Link (`https://hamko-erp.vercel.app/...`)
+ * or custom URI scheme (`hamkoerp://...`, `com.hamko.erp://...`) into an
+ * internal ERP route path (including preserved query/auth-recovery parameters).
+ * Returns `null` for untrusted/unrecognized URLs.
+ */
+export function resolveDeepLinkTarget(rawUrl: string): string | null {
+  if (!rawUrl || typeof rawUrl !== "string") return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return null;
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+  const hostname = parsed.hostname.toLowerCase();
+  const isVerifiedWebHost =
+    (protocol === "https:" || protocol === "http:") && ALLOWED_APP_LINK_HOSTS.has(hostname);
+  const isAllowedCustomScheme = ALLOWED_CUSTOM_SCHEMES.has(protocol);
+
+  if (!isVerifiedWebHost && !isAllowedCustomScheme) {
+    return null;
+  }
+
+  // Extract raw hash without leading '#'
+  const rawHash = parsed.hash ? parsed.hash.replace(/^#+/, "") : "";
+  const mergedParams = new URLSearchParams(parsed.search || "");
+
+  let targetPath = "/";
+
+  if (isAllowedCustomScheme) {
+    // e.g. hamkoerp://orders/create or com.hamko.erp://reset-password?code=...
+    const hostPart = parsed.hostname && parsed.hostname !== "localhost" ? `/${parsed.hostname}` : "";
+    const pathPart = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "";
+    targetPath = `${hostPart}${pathPart}` || "/";
+  } else {
+    targetPath = parsed.pathname && parsed.pathname !== "/index.html" ? parsed.pathname : "/";
+  }
+
+  // Handle hash-routed web URLs (e.g. https://hamko-erp.vercel.app/#/orders?id=123)
+  // as well as Supabase auth recovery fragments (#access_token=...&type=recovery)
+  if (rawHash) {
+    const looksLikeAuthFragment =
+      rawHash.includes("access_token=") ||
+      rawHash.includes("refresh_token=") ||
+      rawHash.includes("type=recovery") ||
+      rawHash.includes("error_description=");
+
+    if (looksLikeAuthFragment && !rawHash.startsWith("/")) {
+      new URLSearchParams(rawHash).forEach((v, k) => {
+        if (!mergedParams.has(k)) mergedParams.set(k, v);
+      });
+      if (rawHash.includes("type=recovery") || targetPath.includes("reset-password")) {
+        targetPath = "/reset-password";
+      }
+    } else if (rawHash.startsWith("/") || targetPath === "/") {
+      const [hashPathPart, hashQueryPart = ""] = rawHash.split("?");
+      const normalizedHashPath = hashPathPart.startsWith("/") ? hashPathPart : `/${hashPathPart}`;
+      if (normalizedHashPath && normalizedHashPath !== "/") {
+        targetPath = normalizedHashPath;
+      }
+      if (hashQueryPart) {
+        new URLSearchParams(hashQueryPart).forEach((v, k) => {
+          if (!mergedParams.has(k)) mergedParams.set(k, v);
+        });
+      }
+    }
+  }
+
+  // Support query-driven module deep links (e.g. https://hamko-erp.vercel.app/?page=orders)
+  if (targetPath === "/" && mergedParams.has("page")) {
+    const pageParam = (mergedParams.get("page") || "").trim().replace(/^\/+/, "");
+    if (pageParam) {
+      targetPath = `/${pageParam}`;
+      mergedParams.delete("page");
+    }
+  }
+
+  const normalizedPath = targetPath.startsWith("/") ? targetPath : `/${targetPath}`;
+  const cleanSearch = mergedParams.toString();
+  return cleanSearch ? `${normalizedPath}?${cleanSearch}` : normalizedPath;
+}
+
 function parseHashLocation() {
-  const hashRaw = window.location.hash.replace(/^#+/, "") || "/";
-  let pathname = hashRaw;
+  const rawHashToken = window.location.hash.replace(/^#+/, "");
+  const pathNameFromWindow = window.location.pathname || "";
+  const hasExplicitNonRootPathname =
+    pathNameFromWindow.length > 1 &&
+    pathNameFromWindow !== "/" &&
+    pathNameFromWindow !== "/index.html";
+
+  let pathname = rawHashToken || (hasExplicitNonRootPathname ? pathNameFromWindow : "/");
   let queryString = "";
   let fragmentString = "";
 
-  const pathNameFromWindow = window.location.pathname || "";
   if (pathNameFromWindow.includes("reset-password") || pathNameFromWindow === "/reset-password") {
     pathname = "/reset-password";
-    fragmentString = hashRaw.startsWith("/") ? hashRaw.slice(1) : hashRaw;
+    fragmentString = rawHashToken.startsWith("/") ? rawHashToken.slice(1) : rawHashToken;
+  } else if (
+    rawHashToken &&
+    !rawHashToken.startsWith("/") &&
+    (rawHashToken.includes("access_token=") || rawHashToken.includes("type=recovery"))
+  ) {
+    pathname = rawHashToken.includes("type=recovery") ? "/reset-password" : (hasExplicitNonRootPathname ? pathNameFromWindow : "/");
+    fragmentString = rawHashToken;
   } else if (pathname.includes("?")) {
     const parts = pathname.split("?");
     pathname = parts[0];
@@ -68,7 +167,10 @@ export function RouterProvider({ children }: { children: ReactNode }) {
       setRouteState(parseHashLocation());
     };
     window.addEventListener("hashchange", handler);
-    if (!window.location.hash) window.location.hash = "/";
+    if (!window.location.hash) {
+      const initial = parseHashLocation();
+      window.location.hash = initial.fullPath || "/";
+    }
     return () => window.removeEventListener("hashchange", handler);
   }, []);
 

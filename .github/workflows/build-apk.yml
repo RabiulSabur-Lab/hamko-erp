@@ -72,8 +72,8 @@ jobs:
 
       - name: TypeScript check & clean web application build
         env:
-          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || 'https://rkjelornojeooqufcuwk.supabase.co' }}
-          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJramVsb3Jub2plb29xdWZjdXdrIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODQzMjQ3OTYsImV4cCI6MjA5OTkwMDc5Nn0.gs4GtGqYHbparOAx-h8Ny0GXcMX5opx2_7LSIHfc0sk' }}
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || 'https://aqbacbamlvwymiedubli.supabase.co' }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImFxYmFjYmFtbHZ3eW1pZWR1YmxpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTE2MjE5MzgsImV4cCI6MjEwNzE5NzkzOH0.Dcf5SeMgcZQNgDnvKyQmI9tUVgaT2Jbn_k8L-YDQkvI' }}
         run: |
           npx tsc --noEmit
           npm run build

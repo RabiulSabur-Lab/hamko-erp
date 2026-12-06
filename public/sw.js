@@ -3,7 +3,7 @@
  * Strict Network-First for HTML & Hashed Assets so new deployments take effect immediately
  */
 
-const CACHE_NAME = "hamko-erp-cache-v27-20261204";
+const CACHE_NAME = "hamko-erp-cache-v28-20261206";
 
 const STATIC_ASSETS = [
   "/",
@@ -69,9 +69,10 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(req.url);
 
-  // Bypass database, Supabase REST/Realtime, and authentication requests completely
+  // Bypass database, Supabase REST/Realtime, Digital Asset Links, and authentication requests completely
   if (
     url.hostname.includes("supabase.co") ||
+    url.pathname.startsWith("/.well-known/") ||
     url.pathname.startsWith("/rest/") ||
     url.pathname.startsWith("/auth/") ||
     url.pathname.startsWith("/realtime/") ||

@@ -1,7 +1,7 @@
-import { useState, useEffect, type ReactNode } from "react";
+import { useState, useEffect, useRef, type ReactNode } from "react";
 import { toast } from "sonner";
 import { useAuth, resolveVerifiedRole } from "./lib/auth";
-import { useRouter } from "./router";
+import { useRouter, resolveDeepLinkTarget } from "./router";
 import { AuthPage } from "./pages/AuthPage";
 import { LandingPage } from "./pages/LandingPage";
 import { AppLayout } from "./components/layout/AppLayout";
@@ -73,6 +73,57 @@ export function App() {
   const [initTimeout, setInitTimeout] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const navigateRef = useRef(navigate);
+  const lastDeepLinkRef = useRef<{ url: string; ts: number }>({ url: "", ts: 0 });
+  navigateRef.current = navigate;
+
+  // Android App Links & Deep Linking handler (warm-start appUrlOpen + cold-start getLaunchUrl)
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let isMounted = true;
+    let urlOpenHandle: { remove: () => Promise<void> } | null = null;
+
+    const handleIncomingUrl = (rawUrl?: string | null) => {
+      if (!isMounted || !rawUrl) return;
+      const now = Date.now();
+      if (lastDeepLinkRef.current.url === rawUrl && now - lastDeepLinkRef.current.ts < 2000) {
+        return;
+      }
+      const target = resolveDeepLinkTarget(rawUrl);
+      if (!target) return;
+      lastDeepLinkRef.current = { url: rawUrl, ts: now };
+      navigateRef.current(target);
+    };
+
+    // 1. Cold-start: check if the app was launched directly from an App Link / notification URL
+    CapacitorApp.getLaunchUrl()
+      .then((launch) => {
+        if (launch?.url) {
+          handleIncomingUrl(launch.url);
+        }
+      })
+      .catch(() => null);
+
+    // 2. Warm-start: listen for App Links delivered while the app is already active/backgrounded
+    CapacitorApp.addListener("appUrlOpen", (event) => {
+      handleIncomingUrl(event?.url);
+    })
+      .then((handle) => {
+        if (!isMounted) {
+          void handle.remove();
+          return;
+        }
+        urlOpenHandle = handle;
+      })
+      .catch(() => null);
+
+    return () => {
+      isMounted = false;
+      if (urlOpenHandle) {
+        void urlOpenHandle.remove();
+      }
+    };
+  }, []);
 
   // In-App Mobile Update Checker (on startup, app resume, and manual trigger)
   useEffect(() => {
