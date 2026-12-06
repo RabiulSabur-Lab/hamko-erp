@@ -4,6 +4,7 @@
   "less.lint.unknownAtRules": "ignore",
   "java.jdt.ls.java.home": "C:\\Users\\Hamko\\.jdks\\jdk-21.0.13.1+2",
   "java.import.gradle.java.home": "C:\\Users\\Hamko\\.jdks\\jdk-21.0.13.1+2",
+  "gradle.enabled": false,
   "gradle.javaHome": "C:\\Users\\Hamko\\.jdks\\jdk-21.0.13.1+2",
   "gradle.autoDetect": "off",
   "gradle.nestedProjects": false,
