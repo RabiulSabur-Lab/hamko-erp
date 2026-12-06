@@ -112,8 +112,13 @@ export function SupplierLedger() {
   });
   const [isOfflineMode, setIsOfflineMode] = useState<boolean>(() => typeof navigator !== "undefined" && !navigator.onLine);
   const mountedRef = useRef(true);
+  const loadVersionRef = useRef(0);
+  const selectedSupplierIdRef = useRef(selectedSupplierId);
+  selectedSupplierIdRef.current = selectedSupplierId;
+  const printTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
 
   const fetchRemoteData = useCallback(async (isManual = false) => {
+    const myVersion = ++loadVersionRef.current;
     if (isManual) setLoading(true);
     try {
       const timeoutPromise = new Promise<never>((_, reject) =>
@@ -145,73 +150,75 @@ export function SupplierLedger() {
         ]),
         timeoutPromise,
       ]);
-      if (mountedRef.current) {
-        if (!supRes.error && Array.isArray(supRes.data)) {
-          reconcileSuppliersWithRemote(supRes.data);
-        }
-        if (!invRes.error && Array.isArray(invRes.data)) {
-          reconcilePurchaseInvoicesWithRemote(invRes.data);
-        }
-        if (!payRes.error && Array.isArray(payRes.data)) {
-          reconcileSupplierPaymentsWithRemote(payRes.data);
-        }
-        if (!txRes.error && Array.isArray(txRes.data)) {
-          reconcileStockTransactionsWithRemote(txRes.data);
-        }
-        if (!expRes.error && Array.isArray(expRes.data)) {
-          reconcileExpensesWithRemote(expRes.data);
-        }
+      if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
 
-        // Reconstruct any chalans/payments from cloud stock_transactions & expenses and recalculate balances
-        reconstructProcurementFromCloudData(
-          !txRes.error && Array.isArray(txRes.data) ? txRes.data : undefined,
-          !expRes.error && Array.isArray(expRes.data) ? expRes.data : undefined
-        );
+      // Reconcile silently on reads so 5 table pulls NEVER trigger 5 cross-device reload storms!
+      if (!supRes.error && Array.isArray(supRes.data)) {
+        reconcileSuppliersWithRemote(supRes.data, { persist: true, silent: true });
+      }
+      if (!invRes.error && Array.isArray(invRes.data)) {
+        reconcilePurchaseInvoicesWithRemote(invRes.data, { persist: true, silent: true });
+      }
+      if (!payRes.error && Array.isArray(payRes.data)) {
+        reconcileSupplierPaymentsWithRemote(payRes.data, { persist: true, silent: true });
+      }
+      if (!txRes.error && Array.isArray(txRes.data)) {
+        reconcileStockTransactionsWithRemote(txRes.data, { persist: true, silent: true });
+      }
+      if (!expRes.error && Array.isArray(expRes.data)) {
+        reconcileExpensesWithRemote(expRes.data, { persist: true, silent: true });
+      }
 
-        const freshSuppliers = getSuppliers();
-        const freshInvoices = getPurchaseInvoices();
-        const freshPayments = getSupplierPayments();
+      // Reconstruct any chalans/payments from cloud stock_transactions & expenses and recalculate balances
+      reconstructProcurementFromCloudData(
+        !txRes.error && Array.isArray(txRes.data) ? txRes.data : undefined,
+        !expRes.error && Array.isArray(expRes.data) ? expRes.data : undefined
+      );
 
-        setSuppliers(freshSuppliers);
-        setPurchaseInvoices(freshInvoices);
-        setSupplierPayments(freshPayments);
+      const freshSuppliers = getSuppliers();
+      const freshInvoices = getPurchaseInvoices();
+      const freshPayments = getSupplierPayments();
 
-        const hamko = freshSuppliers.find((s) => s.name.toLowerCase().includes("hamko")) || freshSuppliers[0];
-        if (hamko && (!selectedSupplierId || !freshSuppliers.some((s) => s.id === selectedSupplierId))) {
-          setSelectedSupplierId(hamko.id);
-        }
+      setSuppliers(freshSuppliers);
+      setPurchaseInvoices(freshInvoices);
+      setSupplierPayments(freshPayments);
 
-        setDataVersion((v) => v + 1);
-        setIsOfflineMode(false);
-        if (isManual) {
-          toast.success("Supplier ledger synchronized with cloud");
-        }
+      const currentSupId = selectedSupplierIdRef.current;
+      const hamko = freshSuppliers.find((s) => s.name.toLowerCase().includes("hamko")) || freshSuppliers[0];
+      if (hamko && (!currentSupId || !freshSuppliers.some((s) => s.id === currentSupId))) {
+        setSelectedSupplierId(hamko.id);
+      }
+
+      setDataVersion((v) => v + 1);
+      setIsOfflineMode(false);
+      if (isManual) {
+        toast.success("Supplier ledger synchronized with cloud");
       }
     } catch (err: any) {
+      if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
       console.warn("[SupplierLedger] Remote pull notice:", err);
-      if (mountedRef.current) {
-        reconstructProcurementFromCloudData();
-        setSuppliers(getSuppliers());
-        setPurchaseInvoices(getPurchaseInvoices());
-        setSupplierPayments(getSupplierPayments());
-      }
+      reconstructProcurementFromCloudData();
+      setSuppliers(getSuppliers());
+      setPurchaseInvoices(getPurchaseInvoices());
+      setSupplierPayments(getSupplierPayments());
       setIsOfflineMode(true);
       if (isManual) {
         toast.error(err?.message || "Failed to synchronize supplier ledger from cloud.");
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && myVersion === loadVersionRef.current) {
         setLoading(false);
       }
     }
-  }, [selectedSupplierId]);
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
     const list = getSuppliers();
     setSuppliers(list);
+    const currentSupId = selectedSupplierIdRef.current;
     const hamko = list.find((s) => s.name.toLowerCase().includes("hamko")) || list[0];
-    if (hamko && (!selectedSupplierId || !list.some((s) => s.id === selectedSupplierId))) {
+    if (hamko && (!currentSupId || !list.some((s) => s.id === currentSupId))) {
       setSelectedSupplierId(hamko.id);
     }
 
@@ -227,13 +234,17 @@ export function SupplierLedger() {
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
 
+    let storageTimer: ReturnType<typeof setTimeout> | null = null;
     const handleStorageUpdate = () => {
-      if (mountedRef.current) {
-        setSuppliers(getSuppliers());
-        setPurchaseInvoices(getPurchaseInvoices());
-        setSupplierPayments(getSupplierPayments());
-        setDataVersion((v) => v + 1);
-      }
+      if (storageTimer) clearTimeout(storageTimer);
+      storageTimer = setTimeout(() => {
+        if (mountedRef.current) {
+          setSuppliers(getSuppliers());
+          setPurchaseInvoices(getPurchaseInvoices());
+          setSupplierPayments(getSupplierPayments());
+          setDataVersion((v) => v + 1);
+        }
+      }, 450);
     };
     window.addEventListener("sales_erp_storage_update", handleStorageUpdate);
     window.addEventListener("storage", handleStorageUpdate);
@@ -245,11 +256,11 @@ export function SupplierLedger() {
       if (realtimeTimer) clearTimeout(realtimeTimer);
       realtimeTimer = setTimeout(() => {
         if (mountedRef.current) void fetchRemoteData(false);
-      }, 400);
+      }, 450);
     };
 
     const chan = supabase
-      .channel("supplier-ledger-page-realtime")
+      .channel(`supplier-ledger-page-realtime-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
       .on("postgres_changes", { event: "*", schema: "public", table: "suppliers" }, scheduleRemoteFetch)
       .on("postgres_changes", { event: "*", schema: "public", table: "purchase_invoices" }, scheduleRemoteFetch)
       .on("postgres_changes", { event: "*", schema: "public", table: "supplier_payments" }, scheduleRemoteFetch)
@@ -260,7 +271,10 @@ export function SupplierLedger() {
     return () => {
       mountedRef.current = false;
       clearTimeout(watchdog);
+      if (storageTimer) clearTimeout(storageTimer);
       if (realtimeTimer) clearTimeout(realtimeTimer);
+      printTimersRef.current.forEach((tid) => clearTimeout(tid));
+      printTimersRef.current = [];
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
       window.removeEventListener("sales_erp_storage_update", handleStorageUpdate);
@@ -271,7 +285,7 @@ export function SupplierLedger() {
         }
       } catch (e) { }
     };
-  }, [fetchRemoteData, selectedSupplierId]);
+  }, [fetchRemoteData]);
 
   // Synchronize query parameter
   useEffect(() => {
@@ -516,75 +530,84 @@ export function SupplierLedger() {
     setIsPrinting(true);
     const safeName = (supplier?.name || "Supplier").replace(/[^a-zA-Z0-9]/g, "_");
     const dateStr = new Date().toISOString().slice(0, 10);
-    // Small delay to allow the portal to mount before printing / rendering PDF
-    setTimeout(() => {
+    const t1 = setTimeout(() => {
       void printElementOrDocument({
         elementId: "print-supplier-ledger",
         filename: `Supplier_Ledger_${safeName}_${dateStr}`,
         bodyPrintClass: "printing-supplier-ledger",
         orientation: "portrait",
         title: `Supplier Ledger - ${supplier?.name || "HAMKO Industries Ltd."}`,
-      }).finally(() => {
-        setTimeout(() => setIsPrinting(false), 600);
-      });
+      })
+        .catch((err: any) => toast.error(err?.message || "Failed to print supplier ledger"))
+        .finally(() => {
+          const t2 = setTimeout(() => {
+            if (mountedRef.current) setIsPrinting(false);
+          }, 600);
+          printTimersRef.current.push(t2);
+        });
     }, 150);
+    printTimersRef.current.push(t1);
   };
 
   // Excel / CSV Export Handler
-  const handleExportExcel = () => {
+  const handleExportExcel = async () => {
     if (!supplier || procurementLedger.entries.length === 0) {
       toast.error("No ledger transactions available to export");
       return;
     }
 
-    const titleRows = [
-      ["SUPPLIER PROCUREMENT & PAYMENT LEDGER STATEMENT"],
-      [`Supplier: ${supplier.name || "HAMKO Industries Ltd."}`, `Account Holder: M/S Swarna Enterprise (HD/OD: 75078)`],
-      [`Contact: ${supplier.phone || "—"} | Address: ${supplier.address || "—"}`, `Exported: ${new Date().toLocaleDateString('en-BD', { day: '2-digit', month: 'long', year: 'numeric' })}`],
-      [`Statement Period: ${startDate || "All Time"} to ${endDate || "Present"}`],
-      [], // blank separator row
-      ["Date", "Ref / Voucher No", "Particulars", "Purchase (+৳)", "Payment / Return (-৳)", "Balance (৳)"],
-    ];
+    try {
+      const titleRows = [
+        ["SUPPLIER PROCUREMENT & PAYMENT LEDGER STATEMENT"],
+        [`Supplier: ${supplier.name || "HAMKO Industries Ltd."}`, `Account Holder: M/S Swarna Enterprise (HD/OD: 75078)`],
+        [`Contact: ${supplier.phone || "—"} | Address: ${supplier.address || "—"}`, `Exported: ${new Date().toLocaleDateString('en-BD', { day: '2-digit', month: 'long', year: 'numeric' })}`],
+        [`Statement Period: ${startDate || "All Time"} to ${endDate || "Present"}`],
+        [], // blank separator row
+        ["Date", "Ref / Voucher No", "Particulars", "Purchase (+৳)", "Payment / Return (-৳)", "Balance (৳)"],
+      ];
 
-    const dataRows = procurementLedger.entries.map((entry) => [
-      entry.date,
-      entry.reference,
-      entry.particulars,
-      entry.purchaseAmount ? entry.purchaseAmount : 0,
-      entry.paymentAmount ? entry.paymentAmount : 0,
-      entry.runningBalance,
-    ]);
+      const dataRows = procurementLedger.entries.map((entry) => [
+        entry.date,
+        entry.reference,
+        entry.particulars,
+        entry.purchaseAmount ? entry.purchaseAmount : 0,
+        entry.paymentAmount ? entry.paymentAmount : 0,
+        entry.runningBalance,
+      ]);
 
-    const summaryRow = [
-      [
-        "TOTALS",
-        "",
-        `Opening: ৳${procurementLedger.openingBalance} | Purchases: ৳${procurementLedger.totalPurchases} | Payments: ৳${procurementLedger.totalPayments}`,
-        procurementLedger.totalPurchases,
-        procurementLedger.totalPayments,
-        procurementLedger.closingBalance,
-      ],
-    ];
+      const summaryRow = [
+        [
+          "TOTALS",
+          "",
+          `Opening: ৳${procurementLedger.openingBalance} | Purchases: ৳${procurementLedger.totalPurchases} | Payments: ৳${procurementLedger.totalPayments}`,
+          procurementLedger.totalPurchases,
+          procurementLedger.totalPayments,
+          procurementLedger.closingBalance,
+        ],
+      ];
 
-    const wsData = [...titleRows, ...dataRows, ...summaryRow];
-    const ws = XLSX.utils.aoa_to_sheet(wsData);
+      const wsData = [...titleRows, ...dataRows, ...summaryRow];
+      const ws = XLSX.utils.aoa_to_sheet(wsData);
 
-    ws["!cols"] = [
-      { wch: 14 },
-      { wch: 20 },
-      { wch: 44 },
-      { wch: 16 },
-      { wch: 22 },
-      { wch: 16 },
-    ];
+      ws["!cols"] = [
+        { wch: 14 },
+        { wch: 20 },
+        { wch: 44 },
+        { wch: 16 },
+        { wch: 22 },
+        { wch: 16 },
+      ];
 
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Ledger Statement");
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, "Ledger Statement");
 
-    const safeName = (supplier.name || "Supplier").replace(/[^a-zA-Z0-9]/g, "_");
-    const dateStr = new Date().toISOString().slice(0, 10);
-    void exportWorkbookToExcel(wb, `Supplier_Ledger_${safeName}_${dateStr}.xlsx`);
-    toast.success("Excel ledger statement prepared successfully.");
+      const safeName = (supplier.name || "Supplier").replace(/[^a-zA-Z0-9]/g, "_");
+      const dateStr = new Date().toISOString().slice(0, 10);
+      await exportWorkbookToExcel(wb, `Supplier_Ledger_${safeName}_${dateStr}.xlsx`);
+      toast.success("Excel ledger statement prepared successfully.");
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to export Excel ledger statement");
+    }
   };
 
   // Build PDF items from procurementLedger entries

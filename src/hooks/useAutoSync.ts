@@ -16,24 +16,47 @@ export function useAutoSync(
   pollIntervalMs = 0, // Disabled periodic polling loop to prevent Supabase Disk IO exhaustion; real-time CDC handles live updates
 ) {
   const lastSyncRef = useRef<number>(0);
+  const inFlightRef = useRef<boolean>(false);
+  const pendingTrailingRef = useRef<boolean>(false);
   const onSyncRef = useRef(onSync);
   onSyncRef.current = onSync;
 
   useEffect(() => {
     if (!enabled) return;
+    let active = true;
+    let eventDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const runSequentially = async (forceCloudPull: boolean) => {
+      if (!active) return;
+      if (inFlightRef.current) {
+        pendingTrailingRef.current = true;
+        return;
+      }
+      inFlightRef.current = true;
+      try {
+        if (forceCloudPull) {
+          await pullFreshCloudStateToLocalStore({ force: false, silent: true }).catch(() => {});
+        }
+        if (!active) return;
+        await Promise.resolve(onSyncRef.current()).catch((e) => {
+          console.warn("AutoSync callback warning:", e);
+        });
+      } finally {
+        inFlightRef.current = false;
+        if (pendingTrailingRef.current && active) {
+          pendingTrailingRef.current = false;
+          setTimeout(() => {
+            if (active) void runSequentially(false);
+          }, 450);
+        }
+      }
+    };
 
     const triggerSync = (forceCloudPull = false) => {
       const now = Date.now();
       if (now - lastSyncRef.current > debounceMs) {
         lastSyncRef.current = now;
-        try {
-          if (forceCloudPull) {
-            void pullFreshCloudStateToLocalStore({ force: false, silent: true });
-          }
-          void onSyncRef.current();
-        } catch (e) {
-          console.warn("AutoSync trigger warning:", e);
-        }
+        void runSequentially(forceCloudPull);
       }
     };
 
@@ -72,23 +95,21 @@ export function useAutoSync(
     const handleGlobalCloudUpdate = (e: Event) => {
       const detail = (e as CustomEvent)?.detail;
       const eventType = String(detail?.type || "");
-      // When an authoritative global cloud pull, live sync, or cross-device broadcast finishes,
-      // re-invoke the component's onSync callback without re-triggering another full cloud pull.
+      // Debounce reactive UI refresh on cloud pulls, live syncs, remote broadcasts, and Realtime CDC patches
       if (
         eventType === "cloud_pull_completed" ||
         eventType === "cloud_sync_completed" ||
         eventType === "live_sync_forced" ||
-        eventType === "erp_mutation"
+        eventType === "realtime_cdc" ||
+        (eventType === "erp_mutation" && detail?.fromRemoteBroadcast === true)
       ) {
-        const now = Date.now();
-        if (now - lastSyncRef.current > 1200) {
-          lastSyncRef.current = now;
-          try {
-            void onSyncRef.current();
-          } catch (err) {
-            console.warn("AutoSync cloud update warning:", err);
-          }
-        }
+        if (eventDebounceTimer) clearTimeout(eventDebounceTimer);
+        eventDebounceTimer = setTimeout(() => {
+          eventDebounceTimer = null;
+          if (!active) return;
+          lastSyncRef.current = Date.now();
+          void runSequentially(false);
+        }, 450);
       }
     };
 
@@ -101,7 +122,9 @@ export function useAutoSync(
     window.addEventListener("sales_erp_storage_update", handleGlobalCloudUpdate);
 
     return () => {
+      active = false;
       if (intervalId) clearInterval(intervalId);
+      if (eventDebounceTimer) clearTimeout(eventDebounceTimer);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       document.removeEventListener("resume", handleResume as EventListener);
       window.removeEventListener("focus", handleFocus);

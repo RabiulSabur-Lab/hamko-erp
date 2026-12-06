@@ -244,11 +244,9 @@ export async function fetchAllPaginated<T>(
     try {
       const res = await withQueryTimeout(queryFactory(offset, to), timeoutMs, `${label} [${offset}-${to}]`);
       if (res.error) {
-        if (accumulated.length === 0) {
-          return { data: null, error: res.error };
-        }
-        console.warn(`[fetchAllPaginated] ${label} stopped at offset ${offset}:`, res.error.message || res.error);
-        break;
+        console.warn(`[fetchAllPaginated] ${label} failed at offset ${offset}:`, res.error.message || res.error);
+        // Never return partial truncated pages with error: null — callers must NOT treat incomplete pages as full authoritative state
+        return { data: null, error: res.error };
       }
       const chunk = Array.isArray(res.data) ? res.data : [];
       accumulated.push(...chunk);
@@ -257,11 +255,8 @@ export async function fetchAllPaginated<T>(
       }
       offset += pageSize;
     } catch (err) {
-      if (accumulated.length === 0) {
-        return { data: null, error: err };
-      }
       console.warn(`[fetchAllPaginated] ${label} interrupted at offset ${offset}:`, err);
-      break;
+      return { data: null, error: err };
     }
   }
 

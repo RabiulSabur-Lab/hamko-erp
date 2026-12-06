@@ -259,12 +259,48 @@ export const STORAGE_KEYS = {
   DELETED_SUPPLIER_PAYMENTS: 'sales_erp_local_deleted_supplier_payments',
   DELETED_STOCK_TRANSACTIONS: 'sales_erp_local_deleted_stock_transactions',
   DELETED_ROUTE_PLAN: 'sales_erp_local_deleted_route_plan',
+  DELETED_HANDOVERS: 'sales_erp_local_deleted_handovers',
+  DELETED_INVENTORY: 'sales_erp_local_deleted_inventory',
   PROCUREMENT_AUDIT_LOGS: 'sales_erp_procurement_audit_logs',
   HANDOVERS: 'sales_erp_local_handovers',
   USERS: 'sales_erp_local_users',
   DELETED_USERS: 'sales_erp_local_deleted_users',
   AUTH_CREDENTIALS: 'sales_erp_auth_credentials',
 } as const;
+
+// In-flight deletion registry: blocks concurrent Realtime / cloud pulls from re-injecting a row
+// during the async window between user clicking Delete and Supabase confirming the DELETE.
+const inFlightDeletes = new Set<string>();
+
+export function markDeleteInFlight(table: string, id: string): void {
+  const cleanId = String(id || "").trim();
+  if (!table || !cleanId) return;
+  inFlightDeletes.add(`${table}:${cleanId}`);
+}
+
+export function clearDeleteInFlight(table: string, id: string): void {
+  const cleanId = String(id || "").trim();
+  if (!table || !cleanId) return;
+  inFlightDeletes.delete(`${table}:${cleanId}`);
+}
+
+export function isDeleteInFlight(table: string, id?: string | null): boolean {
+  const cleanId = String(id || "").trim();
+  if (!table || !cleanId) return false;
+  return inFlightDeletes.has(`${table}:${cleanId}`);
+}
+
+export function isRpcMissingError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err.code || "");
+  const msg = String(err.message || "").toLowerCase();
+  return (
+    code === "PGRST202" ||
+    code === "42883" ||
+    msg.includes("could not find the function") ||
+    msg.includes("does not exist")
+  );
+}
 
 export const CACHE_SYNC_VERSION = "hamko-cloud-sync-v8";
 const CACHE_SYNC_META_KEY = "sales_erp_cloud_cache_meta_v8";
@@ -365,22 +401,27 @@ export function isRemoteAuthoritative(remoteRecord: any, localRecord: any): bool
   if (localTs <= 0) return true;
 
   const now = Date.now();
-  const isRecentlyModified = (now - localTs < OPTIMISTIC_LOCK_GRACE_PERIOD_MS) || isPendingOfflineRecord(localRecord);
+  const withinGraceWindow = now - localTs < OPTIMISTIC_LOCK_GRACE_PERIOD_MS;
+  const isPending = isPendingOfflineRecord(localRecord);
 
-  if (isRecentlyModified) {
-    // Strictly protect local change unless remote has an explicitly newer timestamp
-    if (remoteTs > 0 && remoteTs > (localTs + 1000)) {
+  if (withinGraceWindow) {
+    // Protect active local mutation briefly unless server already reflects this write or a newer edit
+    if (remoteTs > 0 && remoteTs >= localTs - 2000 && !isPending) {
+      return true;
+    }
+    if (remoteTs > 0 && remoteTs > localTs + 1000) {
       return true;
     }
     return false;
   }
 
-  // Normal convergence outside grace period
-  if (remoteTs > 0 && localTs > 0) {
-    return remoteTs >= localTs;
+  // Outside the 25s grace window: if the record ALREADY exists on Supabase with a valid timestamp,
+  // server state wins when remoteTs >= localTs - 5000 (prevents permanent _unsynced zombie flags!).
+  if (remoteTs > 0) {
+    return remoteTs >= localTs - 5000;
   }
 
-  return true;
+  return !isPending;
 }
 
 /**
@@ -633,24 +674,28 @@ export const getDeletedIds = (key: string): Set<string> => {
 
 export const saveDeletedId = (key: string, id: string): void => {
   try {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || !id) return;
     const set = getDeletedIds(key);
-    set.add(id);
+    set.add(String(id));
     const arr = Array.from(set);
-    // Keep tombstones bounded to max 200 items to prevent unbounded storage bloat
-    const bounded = arr.length > 200 ? arr.slice(arr.length - 200) : arr;
-    setItemWithTTL(key, bounded, TTL.LONG);
-  } catch {}
+    // Bound tombstones generously at 1,000 items with PERMANENT TTL so deleted records never resurrect after 30 days
+    const bounded = arr.length > 1000 ? arr.slice(arr.length - 1000) : arr;
+    setItemWithTTL(key, bounded, TTL.PERMANENT);
+  } catch (err) {
+    console.warn(`[LocalStore] Failed saving deletion tombstone for ${key}:`, err);
+  }
 };
 
 export const removeDeletedId = (key: string, id: string): void => {
   try {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || !id) return;
     const set = getDeletedIds(key);
-    set.delete(id);
+    set.delete(String(id));
     const arr = Array.from(set);
-    setItemWithTTL(key, arr, TTL.LONG);
-  } catch {}
+    setItemWithTTL(key, arr, TTL.PERMANENT);
+  } catch (err) {
+    console.warn(`[LocalStore] Failed removing deletion tombstone for ${key}:`, err);
+  }
 };
 
 /**
@@ -863,56 +908,70 @@ export async function deleteCustomer(id: string): Promise<{ success: boolean; er
   const targetCustomer = prevCustomers.find((c: any) => String(c?.id) === String(id));
   const isOfflineOnly = !isValidUUID(id) || (targetCustomer ? isOfflineOnlyRecord(targetCustomer) : false);
 
-  // 1. Confirm deletion in Supabase FIRST (verifying returned row count to catch silent 0-row RLS denials)
-  if (!isOfflineOnly) {
-    try {
-      const { data: deletedRows, error } = await supabase
-        .from("customers")
-        .delete()
-        .eq("id", id)
-        .select("id");
-
-      if (error) throw error;
-
-      if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
-        const { data: stillExists, error: chkErr } = await supabase
-          .from("customers")
-          .select("id")
-          .eq("id", id)
-          .maybeSingle();
-        if (chkErr) throw chkErr;
-        if (stillExists) {
-          return {
-            success: false,
-            error: "Permission denied: Database blocked deletion of this customer (0 rows deleted). Check RLS DELETE policy on customers.",
-          };
+  // 1. Confirm deletion in Supabase FIRST via atomic RPC (with hardened fallback & in-flight lock)
+  markDeleteInFlight("customers", id);
+  try {
+    if (!isOfflineOnly) {
+      try {
+        const { error: rpcErr } = await supabase.rpc("delete_customer_atomic", {
+          p_customer_id: id,
+        });
+        if (rpcErr && !isRpcMissingError(rpcErr)) {
+          throw rpcErr;
         }
+        if (rpcErr && isRpcMissingError(rpcErr)) {
+          const { data: deletedRows, error } = await supabase
+            .from("customers")
+            .delete()
+            .eq("id", id)
+            .select("id");
+
+          if (error) throw error;
+
+          if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+            const { data: stillExists, error: chkErr } = await supabase
+              .from("customers")
+              .select("id")
+              .eq("id", id)
+              .maybeSingle();
+            if (chkErr) throw chkErr;
+            if (stillExists) {
+              return {
+                success: false,
+                error: "Permission denied: Database blocked deletion of this customer (0 rows deleted). Check RLS DELETE policy on customers.",
+              };
+            }
+          }
+        }
+      } catch (err: any) {
+        console.error("deleteCustomer failed:", err);
+        const isFkError =
+          err?.code === "23503" ||
+          (err?.message &&
+            (err.message.includes("foreign key") ||
+              err.message.includes("violates") ||
+              err.message.includes("23503") ||
+              err.message.includes("orders") ||
+              err.message.includes("collections") ||
+              err.message.includes("visits")));
+
+        const message = isFkError
+          ? "Cannot delete customer with existing orders, visits, or financial history. Mark as Inactive instead."
+          : (err?.message || "Failed to delete customer");
+
+        return { success: false, error: message };
       }
-    } catch (err: any) {
-      console.error("deleteCustomer failed:", err);
-      const isFkError =
-        err?.code === "23503" ||
-        (err?.message &&
-          (err.message.includes("foreign key") ||
-            err.message.includes("violates") ||
-            err.message.includes("23503") ||
-            err.message.includes("orders") ||
-            err.message.includes("collections") ||
-            err.message.includes("visits")));
-
-      const message = isFkError
-        ? "Cannot delete customer with existing orders, visits, or financial history. Mark as Inactive instead."
-        : (err?.message || "Failed to delete customer");
-
-      return { success: false, error: message };
     }
-  }
 
-  // 2. Database confirmed (or offline-only): persist tombstone and update local cache
-  const updated = prevCustomers.filter((c: any) => String(c?.id) !== String(id));
-  saveDeletedId(STORAGE_KEYS.DELETED_CUSTOMERS, id);
-  setLocalData(STORAGE_KEYS.CUSTOMERS, updated);
-  return { success: true };
+    // 2. Database confirmed (or offline-only): persist tombstone and update local cache
+    const latestCustomers = getLocalData<any>(STORAGE_KEYS.CUSTOMERS, []);
+    const updated = latestCustomers.filter((c: any) => String(c?.id) !== String(id));
+    saveDeletedId(STORAGE_KEYS.DELETED_CUSTOMERS, id);
+    setLocalData(STORAGE_KEYS.CUSTOMERS, updated);
+    return { success: true };
+  } finally {
+    clearDeleteInFlight("customers", id);
+  }
 }
 
 /**
@@ -962,164 +1021,186 @@ export async function deleteOrderVerified(
     };
   }
 
-  // 1. Live database pre-check & confirmed remote delete BEFORE mutating local stock/collections
-  if (isValidUuid(id)) {
-    if (!isCancelled) {
-      const [{ data: liveOrd }, { count: liveColCount }] = await Promise.all([
-        supabase.from("orders").select("id, status, paid_amount").eq("id", id).maybeSingle(),
-        supabase.from("collections").select("id", { count: "exact", head: true }).eq("order_id", id),
-      ]);
-      if (
-        liveOrd &&
-        liveOrd.status !== "Cancelled" &&
-        (Number(liveOrd.paid_amount || 0) > 0 || (liveColCount ?? 0) > 0)
-      ) {
+  // 1. Atomic Postgres RPC deletion (with hardened fallback & in-flight delete guard)
+  let rpcHandledOrderDelete = false;
+  markDeleteInFlight("orders", id);
+  try {
+    if (isValidUuid(id)) {
+      const { error: rpcErr } = await supabase.rpc("delete_order_atomic", { p_order_id: id });
+      if (!rpcErr) {
+        rpcHandledOrderDelete = true;
+      } else if (!isRpcMissingError(rpcErr)) {
         return {
           success: false,
           orders: [...source],
-          error: `Cannot delete order ${orderNumber}: live database shows recorded payment(s). Void payment or cancel the order first.`,
+          error: rpcErr.message || `Database order delete failed for ${orderNumber}`,
         };
       }
-    } else {
-      // Cancelled order: cleanly unlink collections into Customer Advance Credit BEFORE deleting order
-      const { error: unlinkErr } = await supabase
-        .from("collections")
-        .update({ order_id: null })
-        .eq("order_id", id);
-      if (unlinkErr) {
-        return {
-          success: false,
-          orders: [...source],
-          error: `Failed to unlink payments for cancelled order ${orderNumber}: ${unlinkErr.message}`,
-        };
-      }
-    }
 
-    // Delete parent order directly — PostgreSQL ON DELETE CASCADE removes order_items atomically
-    // ONLY if orders.delete succeeds (never wipes order_items if trigger blocks deletion!)
-    const { data: deletedRows, error: delErr } = await supabase
-      .from("orders")
-      .delete()
-      .eq("id", id)
-      .select("id");
-
-    if (delErr) {
-      return {
-        success: false,
-        orders: [...source],
-        error: `Database order delete failed: ${delErr.message}`,
-      };
-    }
-
-    if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
-      const { data: stillExists, error: chkErr } = await supabase
-        .from("orders")
-        .select("id")
-        .eq("id", id)
-        .maybeSingle();
-      if (chkErr) {
-        return {
-          success: false,
-          orders: [...source],
-          error: `Could not confirm order deletion: ${chkErr.message}`,
-        };
-      }
-      if (stillExists) {
-        return {
-          success: false,
-          orders: [...source],
-          error: `Delete blocked by database permissions (0 rows deleted for order ${orderNumber}). Check RLS DELETE policy on orders.`,
-        };
-      }
-    }
-  }
-
-  // 2. Remote deletion confirmed — now safely update local collections, orders, tombstones & stock
-  if (isCancelled && hasLocalLinkedCollection) {
-    const updatedCollections = localCollections.map((c: any) => {
-      const isMatch =
-        String(c.order_id || "") === String(id) ||
-        (targetOrder?.order_number &&
-          String(c.reference || "").trim().toUpperCase() === String(targetOrder.order_number).trim().toUpperCase());
-      if (isMatch) {
-        const existingNote = c.notes && String(c.notes).trim() ? String(c.notes).trim() : "";
-        const advanceNote = `Advance Credit from cancelled order ${orderNumber}`;
-        const newNote = existingNote
-          ? existingNote.includes("Advance Credit")
-            ? existingNote
-            : `${existingNote} · ${advanceNote}`
-          : advanceNote;
-        return {
-          ...c,
-          order_id: null,
-          orderId: null,
-          reference: c.reference === targetOrder?.order_number ? null : c.reference,
-          notes: newNote,
-          updated_at: new Date().toISOString(),
-        };
-      }
-      return c;
-    });
-    setLocalData(STORAGE_KEYS.COLLECTIONS, updatedCollections);
-  }
-
-  const updatedOrders = source.filter((o: any) => String(o.id) !== String(id));
-  setLocalData(STORAGE_KEYS.ORDERS, updatedOrders);
-  saveDeletedId(STORAGE_KEYS.DELETED_ORDERS, id);
-
-  // 3. Reverse stock ONCE if the deleted order was already Delivered (supports both order_items and items)
-  if (targetOrder && targetOrder.status === "Delivered") {
-    const orderItems: any[] =
-      Array.isArray(targetOrder.order_items) && targetOrder.order_items.length > 0
-        ? targetOrder.order_items
-        : Array.isArray(targetOrder.items)
-        ? targetOrder.items
-        : [];
-
-    if (orderItems.length > 0) {
-      const qtyByProduct = new Map<string, number>();
-      orderItems.forEach((it: any) => {
-        const q = Math.max(0, Math.round(Number(it?.quantity) || 0));
-        if (it?.product_id && q > 0) {
-          qtyByProduct.set(String(it.product_id), (qtyByProduct.get(String(it.product_id)) || 0) + q);
+      if (!rpcHandledOrderDelete) {
+        if (!isCancelled) {
+          const [{ data: liveOrd }, { count: liveColCount }] = await Promise.all([
+            supabase.from("orders").select("id, status, paid_amount").eq("id", id).maybeSingle(),
+            supabase.from("collections").select("id", { count: "exact", head: true }).eq("order_id", id),
+          ]);
+          if (
+            liveOrd &&
+            liveOrd.status !== "Cancelled" &&
+            (Number(liveOrd.paid_amount || 0) > 0 || (liveColCount ?? 0) > 0)
+          ) {
+            return {
+              success: false,
+              orders: [...source],
+              error: `Cannot delete order ${orderNumber}: live database shows recorded payment(s). Void payment or cancel the order first.`,
+            };
+          }
+        } else {
+          // Cancelled order: cleanly unlink collections into Customer Advance Credit BEFORE deleting order
+          const { error: unlinkErr } = await supabase
+            .from("collections")
+            .update({ order_id: null })
+            .eq("order_id", id);
+          if (unlinkErr) {
+            return {
+              success: false,
+              orders: [...source],
+              error: `Failed to unlink payments for cancelled order ${orderNumber}: ${unlinkErr.message}`,
+            };
+          }
         }
-      });
 
-      qtyByProduct.forEach((qty, prodId) => {
-        adjustProductStock(prodId, qty, "Main Warehouse");
-      });
+        // Delete parent order directly — PostgreSQL ON DELETE CASCADE removes order_items atomically
+        const { data: deletedRows, error: delErr } = await supabase
+          .from("orders")
+          .delete()
+          .eq("id", id)
+          .select("id");
 
-      const nowIso = new Date().toISOString();
-      const reverseTx = Array.from(qtyByProduct.entries()).map(([prodId, qty]) => ({
-        id: generateUuid(),
-        product_id: prodId,
-        transaction_type: "Stock In",
-        quantity: qty,
-        from_warehouse: "Main Warehouse",
-        to_warehouse: "Main Warehouse",
-        reference: targetOrder.order_number || `Order-${id}`,
-        notes: `Order ${targetOrder.order_number || id} deleted (stock restored)`,
-        transaction_date: nowIso,
-      }));
+        if (delErr) {
+          return {
+            success: false,
+            orders: [...source],
+            error: `Database order delete failed: ${delErr.message}`,
+          };
+        }
 
-      const existingTx = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
-      setLocalData(STORAGE_KEYS.TRANSACTIONS, [...reverseTx, ...existingTx]);
-
-      // Pass explicit id so cloud pull reconciles the exact same row without duplicating it
-      const dbTxPayload = reverseTx.map((tx) => sanitizeStockTxPayload(tx, true));
-      await supabase.from("stock_transactions").insert(dbTxPayload).then(undefined, (err) => {
-        console.warn("Reverse stock tx insert notice:", err);
-      });
+        if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+          const { data: stillExists, error: chkErr } = await supabase
+            .from("orders")
+            .select("id")
+            .eq("id", id)
+            .maybeSingle();
+          if (chkErr) {
+            return {
+              success: false,
+              orders: [...source],
+              error: `Could not confirm order deletion: ${chkErr.message}`,
+            };
+          }
+          if (stillExists) {
+            return {
+              success: false,
+              orders: [...source],
+              error: `Delete blocked by database permissions (0 rows deleted for order ${orderNumber}). Check RLS DELETE policy on orders.`,
+            };
+          }
+        }
+      }
     }
-  }
 
-  // 4. Single authoritative customer due recalculation & remote persist (prevents double-subtraction race!)
-  if (targetOrder?.customer_id) {
-    recalculateCustomerLedger(targetOrder.customer_id, updatedOrders, undefined, { persist: true });
-  }
-  dispatchGlobalStateUpdate({ customerId: targetOrder?.customer_id, type: "order_deleted" });
+    // 2. Remote deletion confirmed — persist tombstone FIRST, then cleanly update local state
+    saveDeletedId(STORAGE_KEYS.DELETED_ORDERS, id);
 
-  return { success: true, orders: updatedOrders };
+    if (isCancelled && hasLocalLinkedCollection) {
+      const latestCols = getLocalData<any[]>(STORAGE_KEYS.COLLECTIONS, []);
+      const updatedCollections = latestCols.map((c: any) => {
+        const isMatch =
+          String(c.order_id || "") === String(id) ||
+          (targetOrder?.order_number &&
+            String(c.reference || "").trim().toUpperCase() === String(targetOrder.order_number).trim().toUpperCase());
+        if (isMatch) {
+          const existingNote = c.notes && String(c.notes).trim() ? String(c.notes).trim() : "";
+          const advanceNote = `Advance Credit from cancelled order ${orderNumber}`;
+          const newNote = existingNote
+            ? existingNote.includes("Advance Credit")
+              ? existingNote
+              : `${existingNote} · ${advanceNote}`
+            : advanceNote;
+          return {
+            ...c,
+            order_id: null,
+            orderId: null,
+            reference: c.reference === targetOrder?.order_number ? null : c.reference,
+            notes: newNote,
+            updated_at: new Date().toISOString(),
+          };
+        }
+        return c;
+      });
+      setLocalData(STORAGE_KEYS.COLLECTIONS, updatedCollections, null, true, false);
+    }
+
+    const updatedOrders = source.filter((o: any) => String(o.id) !== String(id));
+    setLocalData(STORAGE_KEYS.ORDERS, updatedOrders);
+
+    // 3. Reverse stock locally (and remotely ONLY when atomic RPC did not already restore stock in Postgres)
+    if (targetOrder && targetOrder.status === "Delivered") {
+      const orderItems: any[] =
+        Array.isArray(targetOrder.order_items) && targetOrder.order_items.length > 0
+          ? targetOrder.order_items
+          : Array.isArray(targetOrder.items)
+          ? targetOrder.items
+          : [];
+
+      if (orderItems.length > 0) {
+        const qtyByProduct = new Map<string, number>();
+        orderItems.forEach((it: any) => {
+          const q = Math.max(0, Math.round(Number(it?.quantity) || 0));
+          if (it?.product_id && q > 0) {
+            qtyByProduct.set(String(it.product_id), (qtyByProduct.get(String(it.product_id)) || 0) + q);
+          }
+        });
+
+        qtyByProduct.forEach((qty, prodId) => {
+          adjustProductStock(prodId, qty, "Main Warehouse", { skipRemoteProductUpdate: rpcHandledOrderDelete });
+        });
+
+        if (!rpcHandledOrderDelete) {
+          const nowIso = new Date().toISOString();
+          const reverseTx = Array.from(qtyByProduct.entries()).map(([prodId, qty]) => ({
+            id: generateUuid(),
+            product_id: prodId,
+            transaction_type: "Stock In",
+            quantity: qty,
+            from_warehouse: "Main Warehouse",
+            to_warehouse: "Main Warehouse",
+            reference: targetOrder.order_number || `Order-${id}`,
+            notes: `Order ${targetOrder.order_number || id} deleted (stock restored)`,
+            transaction_date: nowIso,
+          }));
+
+          const existingTx = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
+          setLocalData(STORAGE_KEYS.TRANSACTIONS, [...reverseTx, ...existingTx], null, true, false);
+
+          const dbTxPayload = reverseTx.map((tx) => sanitizeStockTxPayload(tx, true));
+          const { error: txErr } = await supabase.from("stock_transactions").insert(dbTxPayload);
+          if (txErr) {
+            console.warn("Reverse stock tx insert error:", txErr.message);
+          }
+        }
+      }
+    }
+
+    // 4. Single authoritative customer due recalculation (skip redundant remote update if RPC already recalculated)
+    if (targetOrder?.customer_id) {
+      recalculateCustomerLedger(targetOrder.customer_id, updatedOrders, undefined, { persist: !rpcHandledOrderDelete });
+    }
+    dispatchGlobalStateUpdate({ customerId: targetOrder?.customer_id, type: "order_deleted" });
+
+    return { success: true, orders: updatedOrders };
+  } finally {
+    clearDeleteInFlight("orders", id);
+  }
 }
 
 /**
@@ -1391,7 +1472,8 @@ export function getAreas(): Area[] {
  */
 export function addArea(
   name: string,
-  codePrefix?: string
+  codePrefix?: string,
+  options?: { id?: string; skipCloudSync?: boolean }
 ): { success: boolean; error?: string; area?: Area; areas: Area[] } {
   const trimmedName = (name || "").trim();
   if (!trimmedName) {
@@ -1407,7 +1489,7 @@ export function addArea(
   }
 
   const prefix = (codePrefix?.replace(/[^a-zA-Z0-9]/g, "").trim().toUpperCase() || deriveCodePrefix(trimmedName)).slice(0, 3);
-  const areaId = generateUuid();
+  const areaId = options?.id && isValidUuid(options.id) ? options.id : generateUuid();
   const nowIso = new Date().toISOString();
   const newArea: Area = {
     id: areaId,
@@ -1418,33 +1500,36 @@ export function addArea(
 
   // Un-tombstone if previously deleted
   removeDeletedId(STORAGE_KEYS.DELETED_AREAS, trimmedName.toLowerCase());
+  removeDeletedId(STORAGE_KEYS.DELETED_AREAS, areaId);
 
   const updated = [...currentAreas, newArea].sort((a, b) => a.name.localeCompare(b.name));
   setLocalData(STORAGE_KEYS.AREAS, updated);
 
-  // Persist to Supabase with valid UUID primary key
-  const cleanTerritory = sanitizeTerritoryPayload(
-    {
-      id: areaId,
-      name: newArea.name,
-      code: newArea.code_prefix,
-      created_at: nowIso,
-    },
-    true,
-  );
-  supabase
-    .from("territories")
-    .upsert(cleanTerritory, { onConflict: "name" })
-    .then(
-      ({ error }) => {
-        if (error) {
-          console.warn("Supabase territories upsert notice:", error.message);
-        }
+  if (!options?.skipCloudSync) {
+    // Persist to Supabase with valid UUID primary key
+    const cleanTerritory = sanitizeTerritoryPayload(
+      {
+        id: areaId,
+        name: newArea.name,
+        code: newArea.code_prefix,
+        created_at: nowIso,
       },
-      (err) => {
-        console.warn("Supabase territories insert notice:", err);
-      },
+      true,
     );
+    supabase
+      .from("territories")
+      .upsert(cleanTerritory, { onConflict: "name" })
+      .then(
+        ({ error }) => {
+          if (error) {
+            console.warn("Supabase territories upsert notice:", error.message);
+          }
+        },
+        (err) => {
+          console.warn("Supabase territories insert notice:", err);
+        },
+      );
+  }
 
   return { success: true, area: newArea, areas: updated };
 }
@@ -1456,7 +1541,8 @@ export function addArea(
 export function updateArea(
   id: string,
   newName: string,
-  newCodePrefix?: string
+  newCodePrefix?: string,
+  options?: { skipTerritorySync?: boolean }
 ): { success: boolean; error?: string; area?: Area; areas: Area[] } {
   const trimmedName = (newName || "").trim();
   if (!trimmedName) {
@@ -1598,30 +1684,32 @@ export function updateArea(
   }
 
   // Supabase territory update with valid UUID guard (prevents 22P02 errors)
-  if (isValidUuid(id)) {
-    supabase
-      .from("territories")
-      .update({ name: trimmedName, code: prefix })
-      .eq("id", id)
-      .select()
-      .then(
-        ({ data, error }) => {
-          if (error || !data || data.length === 0) {
-            supabase
-              .from("territories")
-              .update({ name: trimmedName, code: prefix })
-              .eq("name", oldName)
-              .then(undefined, () => {});
-          }
-        },
-        () => {},
-      );
-  } else {
-    supabase
-      .from("territories")
-      .update({ name: trimmedName, code: prefix })
-      .eq("name", oldName)
-      .then(undefined, () => {});
+  if (!options?.skipTerritorySync) {
+    if (isValidUuid(id)) {
+      supabase
+        .from("territories")
+        .update({ name: trimmedName, code: prefix })
+        .eq("id", id)
+        .select()
+        .then(
+          ({ data, error }) => {
+            if (error || !data || data.length === 0) {
+              supabase
+                .from("territories")
+                .update({ name: trimmedName, code: prefix })
+                .eq("name", oldName)
+                .then(undefined, () => {});
+            }
+          },
+          () => {},
+        );
+    } else {
+      supabase
+        .from("territories")
+        .update({ name: trimmedName, code: prefix })
+        .eq("name", oldName)
+        .then(undefined, () => {});
+    }
   }
 
   if (typeof window !== "undefined") {
@@ -1637,7 +1725,10 @@ export function updateArea(
  * Deletes an area from the store.
  * Prevents deletion if any active customer is currently assigned to this area.
  */
-export function deleteArea(id: string): { success: boolean; error?: string; areas: Area[] } {
+export function deleteArea(
+  id: string,
+  options?: { skipCloudSync?: boolean }
+): { success: boolean; error?: string; areas: Area[] } {
   const currentAreas = getAreas();
   const existing = currentAreas.find((a) => a.id === id);
   if (!existing) {
@@ -1665,29 +1756,31 @@ export function deleteArea(id: string): { success: boolean; error?: string; area
   saveDeletedId(STORAGE_KEYS.DELETED_AREAS, id);
   saveDeletedId(STORAGE_KEYS.DELETED_AREAS, existing.name.trim().toLowerCase());
 
-  if (isValidUuid(id)) {
-    supabase
-      .from("territories")
-      .delete()
-      .eq("id", id)
-      .then(
-        ({ error }) => {
-          if (error) {
-            supabase
-              .from("territories")
-              .delete()
-              .eq("name", existing.name)
-              .then(undefined, () => {});
-          }
-        },
-        () => {},
-      );
-  } else {
-    supabase
-      .from("territories")
-      .delete()
-      .eq("name", existing.name)
-      .then(undefined, () => {});
+  if (!options?.skipCloudSync) {
+    if (isValidUuid(id)) {
+      supabase
+        .from("territories")
+        .delete()
+        .eq("id", id)
+        .then(
+          ({ error }) => {
+            if (error) {
+              supabase
+                .from("territories")
+                .delete()
+                .eq("name", existing.name)
+                .then(undefined, () => {});
+            }
+          },
+          () => {},
+        );
+    } else {
+      supabase
+        .from("territories")
+        .delete()
+        .eq("name", existing.name)
+        .then(undefined, () => {});
+    }
   }
 
   return { success: true, areas: remaining };
@@ -2186,10 +2279,12 @@ export function mergeAndEnrichCustomers(
 ): Customer[] {
   const deletedCustomerIds = getDeletedIds(STORAGE_KEYS.DELETED_CUSTOMERS);
   const validRemote: Customer[] = (Array.isArray(remoteCustomers) ? remoteCustomers : []).filter(
-    (c: Customer) => Boolean(c && c.id) && !deletedCustomerIds.has(c.id)
+    (c: Customer) => Boolean(c && c.id) && !deletedCustomerIds.has(c.id) && !isDeleteInFlight("customers", c.id)
   );
   const remoteIdSet = new Set<string>(validRemote.map((c: Customer) => String(c.id)));
-  const currentLocal: Customer[] = getCustomers().filter((c) => !deletedCustomerIds.has(c.id));
+  const currentLocal: Customer[] = getCustomers().filter(
+    (c) => !deletedCustomerIds.has(c.id) && !isDeleteInFlight("customers", c.id)
+  );
   // SYNC-01: Retain ONLY genuinely unsynced offline local customers; evict cloud-deleted records
   const localNotOnRemote = currentLocal.filter(
     (lc: Customer) => !remoteIdSet.has(String(lc.id)) && isPendingOfflineRecord(lc),
@@ -2351,7 +2446,9 @@ export function reconcileOrdersWithRemote(
   options?: { persist?: boolean; maxCache?: number; incremental?: boolean; silent?: boolean },
 ): Order[] {
   const deletedOrderIds = getDeletedIds(STORAGE_KEYS.DELETED_ORDERS);
-  const currentLocal = getOrders().filter((o) => Boolean(o && o.id) && !deletedOrderIds.has(o.id));
+  const currentLocal = getOrders().filter(
+    (o) => Boolean(o && o.id) && !deletedOrderIds.has(o.id) && !isDeleteInFlight("orders", o.id)
+  );
   const localById = new Map<string, Order>();
   const localByNum = new Map<string, Order>();
   for (let i = 0; i < currentLocal.length; i++) {
@@ -2361,7 +2458,7 @@ export function reconcileOrdersWithRemote(
   }
 
   const validRemote = (Array.isArray(remoteOrders) ? remoteOrders : [])
-    .filter((ro) => Boolean(ro && ro.id) && !deletedOrderIds.has(ro.id))
+    .filter((ro) => Boolean(ro && ro.id) && !deletedOrderIds.has(ro.id) && !isDeleteInFlight("orders", ro.id))
     .map((ro) => {
       const matchLocal =
         localById.get(String(ro.id)) ||
@@ -2372,19 +2469,21 @@ export function reconcileOrdersWithRemote(
       const remoteItems = Array.isArray((ro as any).order_items) ? (ro as any).order_items : undefined;
       const hasRemoteItems = Boolean(remoteItems && remoteItems.length > 0);
       const fallbackItems = !hasRemoteItems && matchLocal ? (matchLocal as any).order_items : undefined;
-      const resolvedItems = hasRemoteItems
+      const resolvedItems = !remoteWins && matchLocal && Array.isArray((matchLocal as any).order_items)
+        ? (matchLocal as any).order_items
+        : hasRemoteItems
         ? remoteItems
         : fallbackItems !== undefined
         ? fallbackItems
         : remoteItems;
-      const resolvedTotal = Number(ro.total_amount ?? (matchLocal as any)?.total_amount ?? 0);
-      const resolvedPaid = Number(ro.paid_amount ?? (matchLocal as any)?.paid_amount ?? 0);
-      const resolvedDue = Number(ro.due_amount ?? Math.max(0, r2(resolvedTotal - resolvedPaid)));
+      const resolvedTotal = Number((remoteWins ? ro.total_amount : (matchLocal as any)?.total_amount) ?? ro.total_amount ?? 0);
+      const resolvedPaid = Number((remoteWins ? ro.paid_amount : (matchLocal as any)?.paid_amount) ?? ro.paid_amount ?? 0);
+      const resolvedDue = Number((remoteWins ? ro.due_amount : (matchLocal as any)?.due_amount) ?? Math.max(0, r2(resolvedTotal - resolvedPaid)));
       return {
         ...(matchLocal || {}),
         ...ro,
         ...(remoteWins ? {} : (matchLocal || {})),
-        subtotal: Number(ro.subtotal ?? (matchLocal as any)?.subtotal ?? resolvedTotal),
+        subtotal: Number((remoteWins ? ro.subtotal : (matchLocal as any)?.subtotal) ?? ro.subtotal ?? resolvedTotal),
         total_amount: resolvedTotal,
         paid_amount: resolvedPaid,
         paidAmount: resolvedPaid,
@@ -2392,8 +2491,10 @@ export function reconcileOrdersWithRemote(
         dueAmount: resolvedDue,
         ...(resolvedItems !== undefined ? { order_items: resolvedItems, items: resolvedItems } : {}),
         customer: (ro as any).customer || (matchLocal as any)?.customer || undefined,
-        is_offline: locIsPending ? (matchLocal?.is_offline ?? true) : false,
-        _unsynced: locIsPending ? (matchLocal?._unsynced ?? true) : false,
+        // Clear _unsynced/is_offline whenever server state wins (prevents permanent zombie resurrection!)
+        is_offline: !remoteWins ? (matchLocal?.is_offline ?? true) : false,
+        _unsynced: !remoteWins ? (matchLocal?._unsynced ?? true) : false,
+        _modifiedAt: !remoteWins ? (matchLocal?._modifiedAt ?? Date.now()) : parseRecordTimestamp(ro),
       } as Order;
     });
 
@@ -2455,7 +2556,9 @@ export function reconcileCollectionsWithRemote(
   options?: { persist?: boolean; maxCache?: number; incremental?: boolean; silent?: boolean },
 ): Collection[] {
   const deletedColIds = getDeletedIds(STORAGE_KEYS.DELETED_COLLECTIONS);
-  const currentLocal = getCollections().filter((c) => Boolean(c && c.id) && !deletedColIds.has(c.id));
+  const currentLocal = getCollections().filter(
+    (c) => Boolean(c && c.id) && !deletedColIds.has(c.id) && !isDeleteInFlight("collections", c.id)
+  );
   const localById = new Map<string, Collection>();
   const localByNum = new Map<string, Collection>();
   for (let i = 0; i < currentLocal.length; i++) {
@@ -2465,13 +2568,13 @@ export function reconcileCollectionsWithRemote(
   }
 
   const validRemote = (Array.isArray(remoteCols) ? remoteCols : [])
-    .filter((rc) => Boolean(rc && rc.id) && !deletedColIds.has(rc.id))
+    .filter((rc) => Boolean(rc && rc.id) && !deletedColIds.has(rc.id) && !isDeleteInFlight("collections", rc.id))
     .map((rc) => {
       const matchLocal =
         localById.get(String(rc.id)) ||
         (rc.collection_number ? localByNum.get(String(rc.collection_number).trim().toUpperCase()) : undefined);
       if (!matchLocal) {
-        return { ...rc, is_offline: false } as Collection;
+        return { ...rc, is_offline: false, _unsynced: false, _modifiedAt: parseRecordTimestamp(rc) } as Collection;
       }
       const locIsPending = isPendingOfflineRecord(matchLocal);
       const remoteWins = !locIsPending || isRemoteAuthoritative(rc, matchLocal);
@@ -2479,11 +2582,19 @@ export function reconcileCollectionsWithRemote(
         ...matchLocal,
         ...rc,
         ...(remoteWins ? {} : matchLocal),
-        settlement_discount: (rc as any).settlement_discount ?? matchLocal.settlement_discount ?? null,
-        previous_due: (rc as any).previous_due ?? matchLocal.previous_due ?? null,
-        remaining_due: (rc as any).remaining_due ?? matchLocal.remaining_due ?? null,
-        is_offline: locIsPending ? (matchLocal.is_offline ?? true) : false,
-        _unsynced: locIsPending ? (matchLocal._unsynced ?? true) : false,
+        settlement_discount: remoteWins
+          ? ((rc as any).settlement_discount ?? matchLocal.settlement_discount ?? null)
+          : (matchLocal.settlement_discount ?? (rc as any).settlement_discount ?? null),
+        previous_due: remoteWins
+          ? ((rc as any).previous_due ?? matchLocal.previous_due ?? null)
+          : (matchLocal.previous_due ?? (rc as any).previous_due ?? null),
+        remaining_due: remoteWins
+          ? ((rc as any).remaining_due ?? matchLocal.remaining_due ?? null)
+          : (matchLocal.remaining_due ?? (rc as any).remaining_due ?? null),
+        // Clear _unsynced/is_offline whenever server state wins (prevents permanent zombie resurrection!)
+        is_offline: !remoteWins ? (matchLocal.is_offline ?? true) : false,
+        _unsynced: !remoteWins ? (matchLocal._unsynced ?? true) : false,
+        _modifiedAt: !remoteWins ? (matchLocal._modifiedAt ?? Date.now()) : parseRecordTimestamp(rc),
       } as Collection;
     });
 
@@ -2560,11 +2671,21 @@ export function reconcileProductsWithRemote(
     if (lp.sku_code) localSkuMap.set(String(lp.sku_code).trim().toUpperCase(), lp);
   }
 
+  // Track ALL remote IDs (including soft-archived is_active=false products) BEFORE filtering inactive
+  // so soft-deleted cloud products are NEVER preserved in localNotOnRemote and re-activated on push!
+  const allRemoteIdSet = new Set<string>();
+  const allRemoteSkuSet = new Set<string>();
+  (Array.isArray(remoteProducts) ? remoteProducts : []).forEach((rp) => {
+    if (rp?.id) allRemoteIdSet.add(String(rp.id));
+    if (rp?.sku_code) allRemoteSkuSet.add(String(rp.sku_code).trim().toUpperCase());
+  });
+
   const validRemote = (Array.isArray(remoteProducts) ? remoteProducts : [])
     .filter(
       (rp) =>
         Boolean(rp && rp.id) &&
         !deletedProdIds.has(String(rp.id)) &&
+        !isDeleteInFlight("products", rp.id) &&
         rp.is_active !== false &&
         String(rp.name || "").trim() !== "[Deleted Product]",
     )
@@ -2632,16 +2753,12 @@ export function reconcileProductsWithRemote(
     return result;
   }
 
-  const remoteIdSet = new Set(validRemote.map((p) => String(p.id)));
-  const remoteSkuSet = new Set(
-    validRemote.map((p) => String(p.sku_code || "").trim().toUpperCase()).filter(Boolean),
-  );
-
   const localNotOnRemote = localProds.filter(
     (lp) =>
       isPendingOfflineRecord(lp) &&
-      !remoteIdSet.has(String(lp.id)) &&
-      (!lp.sku_code || !remoteSkuSet.has(String(lp.sku_code).trim().toUpperCase()))
+      !isDeleteInFlight("products", lp.id) &&
+      !allRemoteIdSet.has(String(lp.id)) &&
+      (!lp.sku_code || !allRemoteSkuSet.has(String(lp.sku_code).trim().toUpperCase()))
   );
 
   const reconciled = [...localNotOnRemote, ...validRemote].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
@@ -2658,24 +2775,29 @@ export function reconcileCategoriesWithRemote(
   remoteCats: Category[],
   options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): Category[] {
-  const currentLocal = getLocalData<Category[]>(STORAGE_KEYS.CATEGORIES, []);
-  const validRemote = (Array.isArray(remoteCats) ? remoteCats : []).filter((c) => Boolean(c && c.id));
+  const deletedCategoryIds = getDeletedIds(STORAGE_KEYS.DELETED_CATEGORIES);
+  const currentLocal = getLocalData<Category[]>(STORAGE_KEYS.CATEGORIES, []).filter(
+    (c) => Boolean(c && c.id) && !deletedCategoryIds.has(String(c.id)) && !isDeleteInFlight("categories", c.id),
+  );
+  const validRemote = (Array.isArray(remoteCats) ? remoteCats : []).filter(
+    (c) => Boolean(c && c.id) && !deletedCategoryIds.has(String(c.id)) && !isDeleteInFlight("categories", c.id),
+  );
 
   // Self-deletion guardrail: never wipe a populated local categories list with an unexpected empty array
-  if (!options?.incremental && validRemote.length === 0 && Array.isArray(currentLocal) && currentLocal.length >= 2) {
+  if (!options?.incremental && validRemote.length === 0 && currentLocal.length >= 2) {
     console.warn("[LocalStore] Guardrail blocked empty remote categories array from wiping local cache.");
     return currentLocal;
   }
 
   if (options?.incremental) {
     const map = new Map<string, Category>();
-    (Array.isArray(currentLocal) ? currentLocal : []).forEach((c) => {
+    currentLocal.forEach((c) => {
       if (c && c.id) map.set(String(c.id), c);
     });
     for (const rc of validRemote) {
       const existing = map.get(String(rc.id));
       if (!existing || isRemoteAuthoritative(rc, existing)) {
-        map.set(String(rc.id), { ...(existing || {}), ...rc });
+        map.set(String(rc.id), { ...(existing || {}), ...rc, is_offline: false, _unsynced: false } as any);
       }
     }
     const result = Array.from(map.values()).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
@@ -2685,9 +2807,8 @@ export function reconcileCategoriesWithRemote(
     return result;
   }
 
-  const deletedCategoryIds = getDeletedIds(STORAGE_KEYS.DELETED_CATEGORIES);
   const remoteIdSet = new Set(validRemote.map((c) => String(c.id)));
-  const localNotOnRemote = (Array.isArray(currentLocal) ? currentLocal : []).filter(
+  const localNotOnRemote = currentLocal.filter(
     (lc) =>
       lc &&
       isPendingOfflineRecord(lc) &&
@@ -2879,8 +3000,13 @@ export function reconcileInventoryWithRemote(
   remoteInv: any[],
   options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): any[] {
-  const currentLocal = getLocalData<any[]>(STORAGE_KEYS.INVENTORY, []);
-  const validRemote = (Array.isArray(remoteInv) ? remoteInv : []).filter((i) => Boolean(i && (i.id || i.product_id)));
+  const deletedInvIds = getDeletedIds(STORAGE_KEYS.DELETED_INVENTORY);
+  const currentLocal = getLocalData<any[]>(STORAGE_KEYS.INVENTORY, []).filter(
+    (item) => Boolean(item && (item.id || item.product_id)) && !deletedInvIds.has(String(item.id || "")) && !isDeleteInFlight("inventory", item.id),
+  );
+  const validRemote = (Array.isArray(remoteInv) ? remoteInv : []).filter(
+    (i) => Boolean(i && (i.id || i.product_id)) && !deletedInvIds.has(String(i.id || "")) && !isDeleteInFlight("inventory", i.id),
+  );
 
   // CALC-02: Preserve multi-warehouse rows by keying on (product_id + warehouse) instead of product_id alone
   const makeInvKey = (item: any): string => {
@@ -2890,16 +3016,25 @@ export function reconcileInventoryWithRemote(
   };
 
   const map = new Map<string, any>();
-  (Array.isArray(currentLocal) ? currentLocal : []).forEach((item) => {
-    const key = makeInvKey(item);
-    if (key) map.set(key, item);
+  // Respect incremental vs full pull: on full pull, evict cloud-deleted inventory rows (keep ONLY genuinely unsynced offline rows)
+  currentLocal.forEach((item) => {
+    if (options?.incremental || isPendingOfflineRecord(item)) {
+      const key = makeInvKey(item);
+      if (key) map.set(key, item);
+    }
   });
   for (const ri of validRemote) {
     const key = makeInvKey(ri);
     if (!key) continue;
     const existing = map.get(key);
     if (!existing || isRemoteAuthoritative(ri, existing)) {
-      map.set(key, { ...(existing || {}), ...ri });
+      map.set(key, {
+        ...(existing || {}),
+        ...ri,
+        is_offline: false,
+        _unsynced: false,
+        _modifiedAt: parseRecordTimestamp(ri),
+      });
     }
   }
   const result = Array.from(map.values());
@@ -2916,7 +3051,10 @@ export function reconcileSuppliersWithRemote(
   remoteSuppliers: Supplier[],
   options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): Supplier[] {
-  const currentLocal = getSuppliers();
+  const deletedSupplierIds = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIERS);
+  const currentLocal = getSuppliers().filter(
+    (s) => Boolean(s && s.id) && !deletedSupplierIds.has(String(s.id)) && !isDeleteInFlight("suppliers", s.id),
+  );
   const localByName = new Map<string, Supplier>();
   const localById = new Map<string, Supplier>();
   currentLocal.forEach((ls) => {
@@ -2924,20 +3062,25 @@ export function reconcileSuppliersWithRemote(
     if (ls && ls.name) localByName.set(ls.name.trim().toLowerCase(), ls);
   });
 
-  const deletedSupplierIds = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIERS);
   const validRemote = (Array.isArray(remoteSuppliers) ? remoteSuppliers : [])
     .filter(
       (s) =>
         Boolean(s && s.id && s.name && s.name.trim().length > 0) &&
-        !deletedSupplierIds.has(String(s.id)),
+        !deletedSupplierIds.has(String(s.id)) &&
+        !isDeleteInFlight("suppliers", s.id),
     )
     .map((rs) => {
       const matchedLocal = localById.get(String(rs.id)) || localByName.get(rs.name.trim().toLowerCase());
+      const remoteWins = !matchedLocal || !isPendingOfflineRecord(matchedLocal) || isRemoteAuthoritative(rs, matchedLocal);
       return {
         ...(matchedLocal || {}),
         ...rs,
-        company_name: rs.company_name ?? matchedLocal?.company_name ?? null,
-        current_payable: rs.current_payable ?? matchedLocal?.current_payable ?? Number(rs.opening_balance || 0),
+        ...(remoteWins ? {} : (matchedLocal || {})),
+        company_name: (remoteWins ? rs.company_name : matchedLocal?.company_name) ?? rs.company_name ?? matchedLocal?.company_name ?? null,
+        current_payable: (remoteWins ? rs.current_payable : matchedLocal?.current_payable) ?? rs.current_payable ?? matchedLocal?.current_payable ?? Number(rs.opening_balance || 0),
+        is_offline: !remoteWins ? (matchedLocal?.is_offline ?? true) : false,
+        _unsynced: !remoteWins ? (matchedLocal?._unsynced ?? true) : false,
+        _modifiedAt: !remoteWins ? (matchedLocal?._modifiedAt ?? Date.now()) : parseRecordTimestamp(rs),
       };
     });
 
@@ -2963,6 +3106,9 @@ export function reconcileSuppliersWithRemote(
           ...(existing || {}),
           ...rs,
           company_name: rs.company_name ?? existing?.company_name ?? null,
+          is_offline: false,
+          _unsynced: false,
+          _modifiedAt: parseRecordTimestamp(rs),
         });
       }
     }
@@ -2984,7 +3130,8 @@ export function reconcileSuppliersWithRemote(
       !remoteNameSet.has(ls.name.trim().toLowerCase()),
   );
   const reconciled = [...localNotOnRemote, ...validRemote];
-  const finalResult = reconciled.length > 0 ? reconciled : DEFAULT_SUPPLIERS;
+  const fallbackDefaults = DEFAULT_SUPPLIERS.filter((ds) => !deletedSupplierIds.has(String(ds.id)));
+  const finalResult = reconciled.length > 0 ? reconciled : fallbackDefaults;
   if (options?.persist !== false) {
     setLocalData(STORAGE_KEYS.SUPPLIERS, finalResult, null, Boolean(options?.silent), false);
   }
@@ -3003,7 +3150,10 @@ export function reconcilePurchaseInvoicesWithRemote(
     if (!inv) return true;
     const idStr = inv.id ? String(inv.id).trim() : "";
     const numStr = inv.invoice_number ? String(inv.invoice_number).trim().toUpperCase() : "";
-    return Boolean((idStr && deletedInvKeys.has(idStr)) || (numStr && deletedInvKeys.has(numStr)));
+    return Boolean(
+      (idStr && (deletedInvKeys.has(idStr) || isDeleteInFlight("purchase_invoices", idStr))) ||
+        (numStr && deletedInvKeys.has(numStr)),
+    );
   };
   const currentLocal = getLocalData<PurchaseInvoice[]>(STORAGE_KEYS.PURCHASE_INVOICES, []).filter(
     (inv) => Boolean(inv && inv.id) && !isDeletedInvoice(inv),
@@ -3017,6 +3167,7 @@ export function reconcilePurchaseInvoicesWithRemote(
     .filter((i) => Boolean(i && i.id) && !isDeletedInvoice(i))
     .map((ri: any) => {
       const existing = localById.get(String(ri.id));
+      const remoteWins = !existing || !isPendingOfflineRecord(existing) || isRemoteAuthoritative(ri, existing);
       const rawStatus = String(ri.status || ri.payment_status || existing?.status || "Received").toLowerCase();
       const normalizedStatus: InvoiceStatus =
         rawStatus === "paid"
@@ -3027,7 +3178,11 @@ export function reconcilePurchaseInvoicesWithRemote(
       return {
         ...(existing || {}),
         ...ri,
-        status: normalizedStatus,
+        ...(remoteWins ? {} : (existing || {})),
+        status: remoteWins ? normalizedStatus : (existing?.status || normalizedStatus),
+        is_offline: !remoteWins ? (existing?.is_offline ?? true) : false,
+        _unsynced: !remoteWins ? (existing?._unsynced ?? true) : false,
+        _modifiedAt: !remoteWins ? (existing?._modifiedAt ?? Date.now()) : parseRecordTimestamp(ri),
       };
     });
 
@@ -3036,7 +3191,7 @@ export function reconcilePurchaseInvoicesWithRemote(
     for (const ri of validRemote) {
       const existing = map.get(String(ri.id));
       if (!existing || isRemoteAuthoritative(ri, existing)) {
-        map.set(String(ri.id), { ...(existing || {}), ...ri });
+        map.set(String(ri.id), { ...(existing || {}), ...ri, is_offline: false, _unsynced: false });
       }
     }
     const result = Array.from(map.values()).sort(
@@ -3075,7 +3230,7 @@ export function reconcileSupplierPaymentsWithRemote(
     const payNum = pay.payment_number ? String(pay.payment_number).trim().toUpperCase() : "";
     const refNo = pay.reference_no ? String(pay.reference_no).trim().toUpperCase() : "";
     return Boolean(
-      (idStr && deletedPayKeys.has(idStr)) ||
+      (idStr && (deletedPayKeys.has(idStr) || isDeleteInFlight("supplier_payments", idStr))) ||
         (payNum && deletedPayKeys.has(payNum)) ||
         (refNo && deletedPayKeys.has(refNo)),
     );
@@ -3092,17 +3247,19 @@ export function reconcileSupplierPaymentsWithRemote(
     .filter((p) => Boolean(p && p.id) && !isDeletedPayment(p))
     .map((rp: any) => {
       const existing = localById.get(String(rp.id));
+      const remoteWins = !existing || !isPendingOfflineRecord(existing) || isRemoteAuthoritative(rp, existing);
       const refStr = String(rp.reference_no || rp.payment_number || existing?.reference_no || "");
       const isDn =
         rp.payment_type === "Debit Note" ||
+        String(rp.payment_method || "").toLowerCase() === "debit_note" ||
         existing?.payment_type === "Debit Note" ||
         refStr.startsWith("DN-");
       const rawMethod = String(rp.payment_mode || rp.payment_method || existing?.payment_mode || "Cash").toLowerCase();
       const paymentMode =
-        rawMethod.includes("bank")
-          ? "Bank Transfer"
-          : rawMethod.includes("cheque") || rawMethod.includes("check")
+        rawMethod.includes("cheque") || rawMethod.includes("check")
           ? "Cheque"
+          : rawMethod.includes("bank")
+          ? "Bank Transfer"
           : rawMethod.includes("mfs") || rawMethod.includes("bkash") || rawMethod.includes("mobile")
           ? "MFS/Bkash"
           : "Cash";
@@ -3110,9 +3267,13 @@ export function reconcileSupplierPaymentsWithRemote(
       return {
         ...(existing || {}),
         ...rp,
-        payment_mode: existing?.payment_mode || paymentMode,
-        payment_type: isDn ? "Debit Note" : (existing?.payment_type || "Payment"),
+        ...(remoteWins ? {} : (existing || {})),
+        payment_mode: (remoteWins ? (rp.payment_mode || paymentMode) : (existing?.payment_mode || paymentMode)),
+        payment_type: isDn ? "Debit Note" : (rp.payment_type || existing?.payment_type || "Payment"),
         reference_no: rp.reference_no || rp.payment_number || existing?.reference_no,
+        is_offline: !remoteWins ? (existing?.is_offline ?? true) : false,
+        _unsynced: !remoteWins ? (existing?._unsynced ?? true) : false,
+        _modifiedAt: !remoteWins ? (existing?._modifiedAt ?? Date.now()) : parseRecordTimestamp(rp),
       };
     });
 
@@ -3121,7 +3282,7 @@ export function reconcileSupplierPaymentsWithRemote(
     for (const rp of validRemote) {
       const existing = map.get(String(rp.id));
       if (!existing || isRemoteAuthoritative(rp, existing)) {
-        map.set(String(rp.id), { ...(existing || {}), ...rp });
+        map.set(String(rp.id), { ...(existing || {}), ...rp, is_offline: false, _unsynced: false });
       }
     }
     const result = Array.from(map.values()).sort(
@@ -3467,9 +3628,15 @@ export function reconcileRoutePlanWithRemote(
   remoteRoutes: any[],
   options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): any[] {
-  const currentLocal = getLocalData<any[]>(STORAGE_KEYS.ROUTE_PLAN, []);
+  const deletedRouteKeys = getDeletedIds(STORAGE_KEYS.DELETED_ROUTE_PLAN);
+  const isDeletedRoute = (r: any) =>
+    Boolean(
+      (r?.id && (deletedRouteKeys.has(String(r.id)) || isDeleteInFlight("route_plan", r.id))) ||
+        (r?.customer_id && (deletedRouteKeys.has(String(r.customer_id)) || isDeleteInFlight("route_plan", r.customer_id))),
+    );
+  const currentLocal = getLocalData<any[]>(STORAGE_KEYS.ROUTE_PLAN, []).filter((r) => !isDeletedRoute(r));
   const validRemote = (Array.isArray(remoteRoutes) ? remoteRoutes : []).filter(
-    (r) => Boolean(r && (r.id || r.customer_id)),
+    (r) => Boolean(r && (r.id || r.customer_id)) && !isDeletedRoute(r),
   );
 
   if (options?.incremental) {
@@ -3481,24 +3648,18 @@ export function reconcileRoutePlanWithRemote(
     for (const rr of validRemote) {
       const key = String(rr.customer_id || rr.id);
       const existing = map.get(key);
-      map.set(key, { ...(existing || {}), ...rr });
+      if (!existing || isRemoteAuthoritative(rr, existing)) {
+        map.set(key, { ...(existing || {}), ...rr, is_offline: false, _unsynced: false });
+      }
     }
     const result = Array.from(map.values());
     if (options?.persist !== false) {
       setLocalData(STORAGE_KEYS.ROUTE_PLAN, result, null, Boolean(options?.silent), false);
-      setLocalData(STORAGE_KEYS.ROUTE_VISITS, result, null, Boolean(options?.silent), false);
     }
     return result;
   }
 
-  const deletedRouteKeys = getDeletedIds(STORAGE_KEYS.DELETED_ROUTE_PLAN);
-  const isDeletedRoute = (r: any) =>
-    Boolean(
-      (r?.id && deletedRouteKeys.has(String(r.id))) ||
-        (r?.customer_id && deletedRouteKeys.has(String(r.customer_id))),
-    );
-  const filteredRemote = validRemote.filter((r) => !isDeletedRoute(r));
-  const remoteCustSet = new Set(filteredRemote.map((r) => String(r.customer_id || r.id)));
+  const remoteCustSet = new Set(validRemote.map((r) => String(r.customer_id || r.id)));
   const localNotOnRemote = currentLocal.filter(
     (lr) =>
       lr &&
@@ -3506,10 +3667,12 @@ export function reconcileRoutePlanWithRemote(
       !remoteCustSet.has(String(lr.customer_id || lr.id)) &&
       isPendingOfflineRecord(lr),
   );
-  const reconciled = [...filteredRemote, ...localNotOnRemote];
+  const reconciled = [
+    ...validRemote.map((rr) => ({ ...rr, is_offline: false, _unsynced: false })),
+    ...localNotOnRemote,
+  ];
   if (options?.persist !== false) {
     setLocalData(STORAGE_KEYS.ROUTE_PLAN, reconciled, null, Boolean(options?.silent), false);
-    setLocalData(STORAGE_KEYS.ROUTE_VISITS, reconciled, null, Boolean(options?.silent), false);
   }
   return reconciled;
 }
@@ -3521,9 +3684,12 @@ export function reconcileHandoversWithRemote(
   remoteHandovers: any[],
   options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): any[] {
-  const currentLocal = getLocalData<any[]>(STORAGE_KEYS.HANDOVERS, []);
+  const deletedHandoverIds = getDeletedIds(STORAGE_KEYS.DELETED_HANDOVERS);
+  const currentLocal = getLocalData<any[]>(STORAGE_KEYS.HANDOVERS, []).filter(
+    (h) => Boolean(h && h.id) && !deletedHandoverIds.has(String(h.id)) && !isDeleteInFlight("handovers", h.id),
+  );
   const validRemote = (Array.isArray(remoteHandovers) ? remoteHandovers : []).filter(
-    (h) => Boolean(h && h.id),
+    (h) => Boolean(h && h.id) && !deletedHandoverIds.has(String(h.id)) && !isDeleteInFlight("handovers", h.id),
   );
 
   if (options?.incremental) {
@@ -3533,7 +3699,9 @@ export function reconcileHandoversWithRemote(
     });
     for (const rh of validRemote) {
       const existing = map.get(String(rh.id));
-      map.set(String(rh.id), { ...(existing || {}), ...rh });
+      if (!existing || isRemoteAuthoritative(rh, existing)) {
+        map.set(String(rh.id), { ...(existing || {}), ...rh, is_offline: false, _unsynced: false });
+      }
     }
     const result = Array.from(map.values()).sort(
       (a, b) => new Date(b.handover_date || b.created_at || 0).getTime() - new Date(a.handover_date || a.created_at || 0).getTime(),
@@ -3548,7 +3716,10 @@ export function reconcileHandoversWithRemote(
   const localNotOnRemote = currentLocal.filter(
     (lh) => lh && !remoteIdSet.has(String(lh.id)) && isPendingOfflineRecord(lh),
   );
-  const reconciled = [...localNotOnRemote, ...validRemote].sort(
+  const reconciled = [
+    ...localNotOnRemote,
+    ...validRemote.map((rh) => ({ ...rh, is_offline: false, _unsynced: false })),
+  ].sort(
     (a, b) => new Date(b.handover_date || b.created_at || 0).getTime() - new Date(a.handover_date || a.created_at || 0).getTime(),
   );
   if (options?.persist !== false) {
@@ -3569,7 +3740,7 @@ export function reconcileStockTransactionsWithRemote(
     if (!tx || !tx.id) return true;
     const idStr = String(tx.id).trim();
     const refStr = tx.reference ? `ref:${String(tx.reference).trim().toUpperCase()}` : "";
-    return Boolean(deletedTxKeys.has(idStr) || (refStr && deletedTxKeys.has(refStr)));
+    return Boolean(deletedTxKeys.has(idStr) || isDeleteInFlight("stock_transactions", idStr) || (refStr && deletedTxKeys.has(refStr)));
   };
 
   const currentLocal = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []).filter((tx) => !isDeletedTx(tx));
@@ -3597,13 +3768,14 @@ export function reconcileStockTransactionsWithRemote(
   for (const rt of validRemote) {
     const rtId = String(rt.id);
     const existing = localById.get(rtId);
-    const isPending = Boolean(existing && isPendingOfflineRecord(existing));
+    const remoteWins = !existing || !isPendingOfflineRecord(existing) || isRemoteAuthoritative(rt, existing);
     txMap.set(rtId, {
       ...(existing || {}),
       ...rt,
-      ...(isPending ? (existing || {}) : {}),
-      is_offline: isPending ? (existing?.is_offline ?? true) : false,
-      _unsynced: isPending ? (existing?._unsynced ?? true) : false,
+      ...(remoteWins ? {} : (existing || {})),
+      is_offline: !remoteWins ? (existing?.is_offline ?? true) : false,
+      _unsynced: !remoteWins ? (existing?._unsynced ?? true) : false,
+      _modifiedAt: !remoteWins ? (existing?._modifiedAt ?? Date.now()) : parseRecordTimestamp(rt),
     });
   }
 
@@ -3619,7 +3791,8 @@ export function reconcileStockTransactionsWithRemote(
 }
 
 /**
- * Applies a granular zero-lag Realtime table patch directly into the local state.
+ * Applies a granular zero-lag Realtime table patch directly into localStorage SILENTLY
+ * (realtimeSync.ts handles coalesced 450ms UI notification so multi-row RPCs never trigger reload storms).
  */
 export function applyRealtimeTablePatch(
   table: string,
@@ -3632,95 +3805,102 @@ export function applyRealtimeTablePatch(
   if (eventType === "DELETE") {
     switch (table) {
       case "stock_transactions": {
+        if (id) saveDeletedId(STORAGE_KEYS.DELETED_STOCK_TRANSACTIONS, id);
         const current = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []).filter((tx) => String(tx.id) !== id);
-        setLocalData(STORAGE_KEYS.TRANSACTIONS, current, null, true);
+        setLocalData(STORAGE_KEYS.TRANSACTIONS, current, null, true, false);
         break;
       }
       case "orders": {
         if (id) saveDeletedId(STORAGE_KEYS.DELETED_ORDERS, id);
         const current = getOrders().filter((o) => String(o.id) !== id);
-        setLocalData(STORAGE_KEYS.ORDERS, current, null, true);
+        setLocalData(STORAGE_KEYS.ORDERS, current, null, true, false);
         break;
       }
       case "customers": {
         if (id) saveDeletedId(STORAGE_KEYS.DELETED_CUSTOMERS, id);
         const current = getCustomers().filter((c) => String(c.id) !== id);
-        setLocalData(STORAGE_KEYS.CUSTOMERS, current, null, true);
+        setLocalData(STORAGE_KEYS.CUSTOMERS, current, null, true, false);
         break;
       }
       case "products": {
         if (id) saveDeletedId(STORAGE_KEYS.DELETED_PRODUCTS, id);
         const current = getProducts().filter((p) => String(p.id) !== id);
-        setLocalData(STORAGE_KEYS.PRODUCTS, current, null, true);
+        setLocalData(STORAGE_KEYS.PRODUCTS, current, null, true, false);
         break;
       }
       case "collections": {
         if (id) saveDeletedId(STORAGE_KEYS.DELETED_COLLECTIONS, id);
         const current = getCollections().filter((c) => String(c.id) !== id);
-        setLocalData(STORAGE_KEYS.COLLECTIONS, current, null, true);
+        setLocalData(STORAGE_KEYS.COLLECTIONS, current, null, true, false);
         break;
       }
       case "expenses": {
         if (id) saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, id);
         const current = getExpenses().filter((e) => String(e.id) !== id);
-        setLocalData(STORAGE_KEYS.EXPENSES, current, null, true);
+        setLocalData(STORAGE_KEYS.EXPENSES, current, null, true, false);
         break;
       }
       case "categories": {
+        if (id) saveDeletedId(STORAGE_KEYS.DELETED_CATEGORIES, id);
         const current = getLocalData<Category[]>(STORAGE_KEYS.CATEGORIES, []).filter((c) => String(c.id) !== id);
-        setLocalData(STORAGE_KEYS.CATEGORIES, current, null, true);
+        setLocalData(STORAGE_KEYS.CATEGORIES, current, null, true, false);
         break;
       }
       case "visits": {
         if (id) saveDeletedId(STORAGE_KEYS.DELETED_VISITS, id);
         const current = getVisits().filter((v) => String(v.id) !== id);
-        setLocalData(STORAGE_KEYS.VISITS, current, null, true);
+        setLocalData(STORAGE_KEYS.VISITS, current, null, true, false);
         break;
       }
       case "territories": {
         if (id) saveDeletedId(STORAGE_KEYS.DELETED_AREAS, id);
         const current = getAreas().filter((a) => String(a.id) !== id);
-        setLocalData(STORAGE_KEYS.AREAS, current, null, true);
+        setLocalData(STORAGE_KEYS.AREAS, current, null, true, false);
         break;
       }
       case "inventory": {
+        // Delete ONLY the exact warehouse row matching id (never wipe other warehouses sharing product_id!)
+        if (id) saveDeletedId(STORAGE_KEYS.DELETED_INVENTORY, id);
         const current = getLocalData<any[]>(STORAGE_KEYS.INVENTORY, []).filter(
-          (inv) => String(inv.id) !== id && String(inv.product_id) !== String(payloadRecord.product_id),
+          (inv) => !id || String(inv.id) !== id,
         );
-        setLocalData(STORAGE_KEYS.INVENTORY, current, null, true);
+        setLocalData(STORAGE_KEYS.INVENTORY, current, null, true, false);
         break;
       }
       case "sales_targets": {
         if (id) saveDeletedId(STORAGE_KEYS.DELETED_TARGETS, id);
         const current = getLocalData<any[]>(STORAGE_KEYS.TARGETS, []).filter((t) => String(t.id) !== id);
-        setLocalData(STORAGE_KEYS.TARGETS, current, null, true);
+        setLocalData(STORAGE_KEYS.TARGETS, current, null, true, false);
         break;
       }
       case "suppliers": {
+        if (id) saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIERS, id);
         const current = getSuppliers().filter((s) => String(s.id) !== id);
-        setLocalData(STORAGE_KEYS.SUPPLIERS, current, null, true);
+        setLocalData(STORAGE_KEYS.SUPPLIERS, current, null, true, false);
         break;
       }
       case "purchase_invoices": {
+        if (id) saveDeletedId(STORAGE_KEYS.DELETED_PURCHASE_INVOICES, id);
         const current = getLocalData<PurchaseInvoice[]>(STORAGE_KEYS.PURCHASE_INVOICES, []).filter((i) => String(i.id) !== id);
-        setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, current, null, true);
+        setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, current, null, true, false);
         break;
       }
       case "supplier_payments": {
+        if (id) saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, id);
         const current = getLocalData<SupplierPayment[]>(STORAGE_KEYS.SUPPLIER_PAYMENTS, []).filter((p) => String(p.id) !== id);
-        setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, current, null, true);
+        setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, current, null, true, false);
         break;
       }
       case "notifications": {
         if (id) saveDeletedId(STORAGE_KEYS.DELETED_NOTIFICATIONS, id);
         const current = getLocalData<any[]>(STORAGE_KEYS.NOTIFICATIONS, []).filter((n) => String(n.id) !== id);
-        setLocalData(STORAGE_KEYS.NOTIFICATIONS, current, null, true);
+        setLocalData(STORAGE_KEYS.NOTIFICATIONS, current, null, true, false);
         break;
       }
       case "users": {
         if (id) saveDeletedId(STORAGE_KEYS.DELETED_USERS, id);
         const current = getLocalData<any[]>(STORAGE_KEYS.USERS, []).filter((u) => String(u.id) !== id);
-        setLocalData(STORAGE_KEYS.USERS, current, null, true);
+        setLocalData(STORAGE_KEYS.USERS, current, null, true, false);
         break;
       }
       case "order_items": {
@@ -3737,21 +3917,23 @@ export function applyRealtimeTablePatch(
           }
         });
         if (changed) {
-          setLocalData(STORAGE_KEYS.ORDERS, orders, null, true);
+          setLocalData(STORAGE_KEYS.ORDERS, orders, null, true, false);
         }
         break;
       }
       case "route_plan": {
+        if (id) saveDeletedId(STORAGE_KEYS.DELETED_ROUTE_PLAN, id);
+        if (payloadRecord.customer_id) saveDeletedId(STORAGE_KEYS.DELETED_ROUTE_PLAN, String(payloadRecord.customer_id));
         const current = getLocalData<any[]>(STORAGE_KEYS.ROUTE_PLAN, []).filter(
           (r) => String(r.id) !== id && String(r.customer_id) !== id,
         );
-        setLocalData(STORAGE_KEYS.ROUTE_PLAN, current, null, true);
-        setLocalData(STORAGE_KEYS.ROUTE_VISITS, current, null, true);
+        setLocalData(STORAGE_KEYS.ROUTE_PLAN, current, null, true, false);
         break;
       }
       case "handovers": {
+        if (id) saveDeletedId(STORAGE_KEYS.DELETED_HANDOVERS, id);
         const current = getLocalData<any[]>(STORAGE_KEYS.HANDOVERS, []).filter((h) => String(h.id) !== id);
-        setLocalData(STORAGE_KEYS.HANDOVERS, current, null, true);
+        setLocalData(STORAGE_KEYS.HANDOVERS, current, null, true, false);
         break;
       }
       default:
@@ -3760,10 +3942,15 @@ export function applyRealtimeTablePatch(
     return true;
   }
 
-  // INSERT or UPDATE
+  // Skip applying stale INSERT/UPDATE events for rows currently being deleted on this device
+  if (id && isDeleteInFlight(table, id)) {
+    return false;
+  }
+
+  // INSERT or UPDATE (always silent: true so realtimeSync's single debounced batch notifies UI cleanly)
   switch (table) {
     case "orders": {
-      reconcileOrdersWithRemote([payloadRecord], { incremental: true, persist: true });
+      reconcileOrdersWithRemote([payloadRecord], { incremental: true, persist: true, silent: true });
       break;
     }
     case "order_items": {
@@ -3781,77 +3968,77 @@ export function applyRealtimeTablePatch(
             rawItems.push(payloadRecord);
           }
           orders[oIdx] = { ...ord, order_items: rawItems, items: rawItems };
-          setLocalData(STORAGE_KEYS.ORDERS, orders, null, true);
+          setLocalData(STORAGE_KEYS.ORDERS, orders, null, true, false);
         }
       }
       break;
     }
     case "customers": {
-      mergeAndEnrichCustomers([payloadRecord], { incremental: true, persist: true });
+      mergeAndEnrichCustomers([payloadRecord], { incremental: true, persist: true, silent: true });
       break;
     }
     case "products": {
-      reconcileProductsWithRemote([payloadRecord], { incremental: true, persist: true });
+      reconcileProductsWithRemote([payloadRecord], { incremental: true, persist: true, silent: true });
       break;
     }
     case "collections": {
-      reconcileCollectionsWithRemote([payloadRecord], { incremental: true, persist: true });
+      reconcileCollectionsWithRemote([payloadRecord], { incremental: true, persist: true, silent: true });
       break;
     }
     case "expenses": {
-      reconcileExpensesWithRemote([payloadRecord], { incremental: true, persist: true });
+      reconcileExpensesWithRemote([payloadRecord], { incremental: true, persist: true, silent: true });
       break;
     }
     case "categories": {
-      reconcileCategoriesWithRemote([payloadRecord], { incremental: true, persist: true });
+      reconcileCategoriesWithRemote([payloadRecord], { incremental: true, persist: true, silent: true });
       break;
     }
     case "visits": {
-      reconcileVisitsWithRemote([payloadRecord], { incremental: true, persist: true });
+      reconcileVisitsWithRemote([payloadRecord], { incremental: true, persist: true, silent: true });
       break;
     }
     case "territories": {
-      reconcileAreasWithRemote([payloadRecord], { incremental: true, persist: true });
+      reconcileAreasWithRemote([payloadRecord], { incremental: true, persist: true, silent: true });
       break;
     }
     case "inventory": {
-      reconcileInventoryWithRemote([payloadRecord], { incremental: true, persist: true });
+      reconcileInventoryWithRemote([payloadRecord], { incremental: true, persist: true, silent: true });
       break;
     }
     case "stock_transactions": {
-      reconcileStockTransactionsWithRemote([payloadRecord], { incremental: true, persist: true });
+      reconcileStockTransactionsWithRemote([payloadRecord], { incremental: true, persist: true, silent: true });
       break;
     }
     case "sales_targets": {
-      reconcileSalesTargetsWithRemote([payloadRecord], { incremental: true, persist: true });
+      reconcileSalesTargetsWithRemote([payloadRecord], { incremental: true, persist: true, silent: true });
       break;
     }
     case "suppliers": {
-      reconcileSuppliersWithRemote([payloadRecord], { incremental: true, persist: true });
+      reconcileSuppliersWithRemote([payloadRecord], { incremental: true, persist: true, silent: true });
       break;
     }
     case "purchase_invoices": {
-      reconcilePurchaseInvoicesWithRemote([payloadRecord], { incremental: true, persist: true });
+      reconcilePurchaseInvoicesWithRemote([payloadRecord], { incremental: true, persist: true, silent: true });
       break;
     }
     case "supplier_payments": {
-      reconcileSupplierPaymentsWithRemote([payloadRecord], { incremental: true, persist: true });
+      reconcileSupplierPaymentsWithRemote([payloadRecord], { incremental: true, persist: true, silent: true });
       break;
     }
     case "notifications": {
-      reconcileNotificationsWithRemote([payloadRecord], { incremental: true, persist: true });
+      reconcileNotificationsWithRemote([payloadRecord], { incremental: true, persist: true, silent: true });
       break;
     }
     case "users": {
-      reconcileUsersWithRemote([payloadRecord], { incremental: true, persist: true });
+      reconcileUsersWithRemote([payloadRecord], { incremental: true, persist: true, silent: true });
       break;
     }
     case "route_plan": {
-      reconcileRoutePlanWithRemote([payloadRecord], { incremental: true, persist: true });
+      reconcileRoutePlanWithRemote([payloadRecord], { incremental: true, persist: true, silent: true });
       break;
     }
     case "handovers": {
-      reconcileHandoversWithRemote([payloadRecord], { incremental: true, persist: true });
+      reconcileHandoversWithRemote([payloadRecord], { incremental: true, persist: true, silent: true });
       break;
     }
     default:
@@ -3975,9 +4162,13 @@ export function saveCustomer(
         index < 0
       );
       if (cleanCust.name) {
-        executeWithSchemaResilience("customers", cleanCust, (p) =>
+        void executeWithSchemaResilience("customers", cleanCust, (p) =>
           supabase.from("customers").upsert(p)
-        ).then(undefined, () => {});
+        ).then((res) => {
+          if (!res?.error && customerToSave.id) {
+            markRecordSyncState(STORAGE_KEYS.CUSTOMERS, String(customerToSave.id), false);
+          }
+        }).catch(() => {});
       }
     } catch {
       // Non-critical background sync
@@ -4182,9 +4373,13 @@ export function saveVisit(visit: Visit | (Partial<Visit> & { id: string })): Vis
   try {
     const cleanVisit = sanitizeVisitPayload(visitToSave, index < 0);
     if (cleanVisit.customer_id) {
-      executeWithSchemaResilience("visits", cleanVisit, (p) =>
+      void executeWithSchemaResilience("visits", cleanVisit, (p) =>
         supabase.from("visits").upsert(p)
-      ).then(undefined, () => {});
+      ).then((res) => {
+        if (!res?.error && visitToSave.id) {
+          markRecordSyncState(STORAGE_KEYS.VISITS, String(visitToSave.id), false);
+        }
+      }).catch(() => {});
     }
   } catch {
     // Non-critical
@@ -4204,29 +4399,25 @@ export const getRoutePlan = (): any[] => {
 
 export const saveRoutePlan = (routes: any[]): void => {
   setLocalData(STORAGE_KEYS.ROUTE_PLAN, routes);
-  setLocalData(STORAGE_KEYS.ROUTE_VISITS, routes);
   if (Array.isArray(routes) && routes.length > 0) {
     try {
       const cleanRoutes = routes
         .filter((r) => r && isValidUuid(r.customer_id))
         .map((r) => sanitizeRoutePlanPayload(r));
       if (cleanRoutes.length > 0) {
-        supabase
-          .from("route_plan")
-          .upsert(cleanRoutes, { onConflict: "customer_id" })
-          .then(undefined, () => {});
+        void Promise.resolve(
+          supabase
+            .from("route_plan")
+            .upsert(cleanRoutes, { onConflict: "customer_id" }),
+        ).then((res: any) => {
+          if (res?.error) {
+            console.warn("Route plan background sync error:", res.error.message);
+          }
+        }).catch(() => {});
       }
     } catch {
       // Non-critical
     }
-  }
-  if (typeof window !== "undefined") {
-    try {
-      window.dispatchEvent(new CustomEvent("sales_erp_storage_update", { detail: { type: "route_plan_updated" } }));
-    } catch {
-      window.dispatchEvent(new Event("sales_erp_storage_update"));
-    }
-    window.dispatchEvent(new Event("storage"));
   }
 };
 
@@ -4325,7 +4516,11 @@ export const saveCollection = (
           return supabase.from("collections").insert(p);
         }
         return res;
-      }).then(undefined, () => {});
+      }).then((res) => {
+        if (!res?.error && record.id) {
+          markRecordSyncState(STORAGE_KEYS.COLLECTIONS, String(record.id), false);
+        }
+      }).catch(() => {});
     }
   } catch {
     // Non-critical
@@ -4362,60 +4557,77 @@ export const deleteCollection = (id: string, currentItems?: Collection[]): Colle
 export async function deleteCollectionVerified(
   id: string,
   currentItems?: Collection[],
-): Promise<{ success: boolean; collections: Collection[]; target?: Collection; error?: string }> {
+): Promise<{ success: boolean; collections: Collection[]; target?: Collection; rpcHandledBalances?: boolean; error?: string }> {
   const current = getCollections();
   const source = currentItems && currentItems.length > 0 ? currentItems : current;
   const targetCol =
     source.find((c: Collection) => String(c.id) === String(id)) ||
     current.find((c: Collection) => String(c.id) === String(id));
 
-  if (isValidUuid(id)) {
-    const { data: deletedRows, error } = await supabase
-      .from("collections")
-      .delete()
-      .eq("id", id)
-      .select("id");
+  let rpcHandledBalances = false;
+  markDeleteInFlight("collections", id);
+  try {
+    if (isValidUuid(id)) {
+      const { error: rpcErr } = await supabase.rpc("delete_collection_atomic", {
+        p_collection_id: id,
+      });
+      if (!rpcErr) {
+        rpcHandledBalances = true;
+      } else if (!isRpcMissingError(rpcErr)) {
+        return { success: false, collections: [...source], error: rpcErr.message || "Database delete failed" };
+      }
 
-    if (error) {
-      return { success: false, collections: [...source], error: `Database delete failed: ${error.message}` };
-    }
-    if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
-      const { data: stillExists, error: chkErr } = await supabase
+      if (!rpcHandledBalances) {
+        const { data: deletedRows, error } = await supabase
+          .from("collections")
+          .delete()
+          .eq("id", id)
+          .select("id");
+
+        if (error) {
+          return { success: false, collections: [...source], error: `Database delete failed: ${error.message}` };
+        }
+        if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+          const { data: stillExists, error: chkErr } = await supabase
+            .from("collections")
+            .select("id")
+            .eq("id", id)
+            .maybeSingle();
+          if (chkErr) {
+            return { success: false, collections: [...source], error: `Could not verify collection deletion: ${chkErr.message}` };
+          }
+          if (stillExists) {
+            return {
+              success: false,
+              collections: [...source],
+              error: "Delete blocked by database permissions (0 rows deleted on collections). Check RLS DELETE policy.",
+            };
+          }
+        }
+      }
+    } else if (targetCol?.collection_number) {
+      const { error } = await supabase
         .from("collections")
-        .select("id")
-        .eq("id", id)
-        .maybeSingle();
-      if (chkErr) {
-        return { success: false, collections: [...source], error: `Could not verify collection deletion: ${chkErr.message}` };
-      }
-      if (stillExists) {
-        return {
-          success: false,
-          collections: [...source],
-          error: "Delete blocked by database permissions (0 rows deleted on collections). Check RLS DELETE policy.",
-        };
+        .delete()
+        .eq("collection_number", targetCol.collection_number);
+      if (error) {
+        return { success: false, collections: [...source], error: `Database delete failed: ${error.message}` };
       }
     }
-  } else if (targetCol?.collection_number) {
-    const { error } = await supabase
-      .from("collections")
-      .delete()
-      .eq("collection_number", targetCol.collection_number);
-    if (error) {
-      return { success: false, collections: [...source], error: `Database delete failed: ${error.message}` };
+
+    saveDeletedId(STORAGE_KEYS.DELETED_COLLECTIONS, id);
+    const remaining = source.filter((c: Collection) => String(c.id) !== String(id));
+    setLocalData(STORAGE_KEYS.COLLECTIONS, remaining);
+
+    if (targetCol?.customer_id) {
+      recalculateCustomerLedger(targetCol.customer_id, undefined, remaining, { persist: !rpcHandledBalances });
     }
+    dispatchGlobalStateUpdate({ customerId: targetCol?.customer_id, type: "collection_deleted" });
+
+    return { success: true, collections: [...remaining], target: targetCol, rpcHandledBalances };
+  } finally {
+    clearDeleteInFlight("collections", id);
   }
-
-  const remaining = source.filter((c: Collection) => String(c.id) !== String(id));
-  setLocalData(STORAGE_KEYS.COLLECTIONS, remaining);
-  saveDeletedId(STORAGE_KEYS.DELETED_COLLECTIONS, id);
-
-  if (targetCol?.customer_id) {
-    recalculateCustomerLedger(targetCol.customer_id, undefined, remaining, { persist: true });
-  }
-  dispatchGlobalStateUpdate({ customerId: targetCol?.customer_id, type: "collection_deleted" });
-
-  return { success: true, collections: [...remaining], target: targetCol };
 }
 
 /**
@@ -4634,9 +4846,13 @@ export function saveExpense(expense: Expense | (Partial<Expense> & { id: string 
   try {
     const cleanExp = sanitizeExpensePayload(expenseToSave, index < 0);
     if (cleanExp.category && Number(cleanExp.amount) > 0) {
-      executeWithSchemaResilience("expenses", cleanExp, (p) =>
+      void executeWithSchemaResilience("expenses", cleanExp, (p) =>
         supabase.from("expenses").upsert(p, { onConflict: "id" })
-      ).then(undefined, () => {});
+      ).then((res) => {
+        if (!res?.error && expenseToSave.id) {
+          markRecordSyncState(STORAGE_KEYS.EXPENSES, String(expenseToSave.id), false);
+        }
+      }).catch(() => {});
     }
   } catch {
     // Non-critical
@@ -4690,38 +4906,55 @@ export async function deleteExpenseVerified(
 ): Promise<{ success: boolean; expenses: Expense[]; error?: string }> {
   const current = getExpenses();
   const source = currentItems && currentItems.length > 0 ? currentItems : current;
+  const targetExp = current.find((e: Expense) => String(e.id) === String(id)) || source.find((e: Expense) => String(e.id) === String(id));
 
-  if (isValidUuid(id)) {
-    const { data: deletedRows, error } = await supabase
-      .from("expenses")
-      .delete()
-      .eq("id", id)
-      .select("id");
-
-    if (error) {
-      return { success: false, expenses: [...source], error: `Database delete failed: ${error.message}` };
-    }
-    if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
-      const { data: stillExists, error: chkErr } = await supabase
+  markDeleteInFlight("expenses", id);
+  try {
+    if (isValidUuid(id)) {
+      const { data: deletedRows, error } = await supabase
         .from("expenses")
-        .select("id")
+        .delete()
         .eq("id", id)
-        .maybeSingle();
-      if (chkErr) {
-        return { success: false, expenses: [...source], error: `Failed to verify expense delete: ${chkErr.message}` };
+        .select("id");
+
+      if (error) {
+        return { success: false, expenses: [...source], error: `Database delete failed: ${error.message}` };
       }
-      if (stillExists) {
-        return {
-          success: false,
-          expenses: [...source],
-          error: "Delete blocked by database permissions (0 rows deleted on expenses). Check your RLS policy.",
-        };
+      if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+        const { data: stillExists, error: chkErr } = await supabase
+          .from("expenses")
+          .select("id")
+          .eq("id", id)
+          .maybeSingle();
+        if (chkErr) {
+          return { success: false, expenses: [...source], error: `Failed to verify expense delete: ${chkErr.message}` };
+        }
+        if (stillExists) {
+          return {
+            success: false,
+            expenses: [...source],
+            error: "Delete blocked by database permissions (0 rows deleted on expenses). Check your RLS policy.",
+          };
+        }
       }
     }
-  }
 
-  const remaining = deleteExpense(id, source);
-  return { success: true, expenses: remaining };
+    // Confirmed in DB: save tombstones & update local state directly (do NOT re-trigger duplicate DB delete!)
+    saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, id);
+    if (targetExp && (targetExp.category === "Supplier Payment" || String(targetExp.description || "").includes("Supplier Payment"))) {
+      const desc = String(targetExp.description || "");
+      const voucherMatch = desc.match(/\((PAY-[A-Z0-9-]+|DN-[A-Z0-9-]+)\)/i);
+      if (voucherMatch && voucherMatch[1]) {
+        const refUpper = voucherMatch[1].trim().toUpperCase();
+        saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, `sp-ref:${refUpper}`);
+      }
+    }
+    const remaining = source.filter((e: Expense) => String(e.id) !== String(id));
+    setLocalData(STORAGE_KEYS.EXPENSES, remaining);
+    return { success: true, expenses: [...remaining] };
+  } finally {
+    clearDeleteInFlight("expenses", id);
+  }
 }
 
 export const clearReadNotifications = (currentItems?: Notification[]): Notification[] => {
@@ -7130,12 +7363,16 @@ export function clearProcurementAuditLogs(): void {
 /**
  * Adds or updates a Supplier.
  */
-export function saveSupplier(supplierData: Partial<Supplier> & { name: string }): Supplier {
+export function saveSupplier(
+  supplierData: Partial<Supplier> & { name: string },
+  options?: { skipCloudSync?: boolean; synced?: boolean }
+): Supplier {
   const suppliers = getSuppliers();
   const now = new Date().toISOString();
   let savedSupplier: Supplier;
   const existing = supplierData.id ? suppliers.find((s) => s.id === supplierData.id) : undefined;
   const isUpdate = Boolean(existing);
+  const isSynced = Boolean(options?.synced);
 
   if (supplierData.id && existing) {
     const resolvedId = isValidUuid(supplierData.id) ? supplierData.id : generateUuid();
@@ -7169,6 +7406,9 @@ export function saveSupplier(supplierData: Partial<Supplier> & { name: string })
           ? supplierData.notes?.trim() || null
           : existing.notes || null,
       updated_at: now,
+      _unsynced: !isSynced,
+      is_offline: !isSynced,
+      _modifiedAt: Date.now(),
     };
     const updated = suppliers.map((s) => (s.id === supplierData.id ? savedSupplier : s));
     setLocalData(STORAGE_KEYS.SUPPLIERS, updated);
@@ -7187,6 +7427,9 @@ export function saveSupplier(supplierData: Partial<Supplier> & { name: string })
       notes: supplierData.notes?.trim() || null,
       created_at: now,
       updated_at: now,
+      _unsynced: !isSynced,
+      is_offline: !isSynced,
+      _modifiedAt: Date.now(),
     };
     setLocalData(STORAGE_KEYS.SUPPLIERS, [savedSupplier, ...suppliers]);
   }
@@ -7207,21 +7450,31 @@ export function saveSupplier(supplierData: Partial<Supplier> & { name: string })
 
   dispatchGlobalStateUpdate({ type: "supplier_updated", supplierId: savedSupplier.id });
 
-  // Background Cloud Sync to Supabase SSOT (sanitized to prevent PGRST204 on non-schema columns like company_name/current_payable/notes)
-  try {
-    const cleanSupplier = sanitizeSupplierPayload(savedSupplier, !isUpdate);
-    executeWithSchemaResilience("suppliers", cleanSupplier, (p) =>
-      supabase.from("suppliers").upsert(p)
-    ).then(
-      ({ error }) => {
-        if (error) {
-          console.warn("Supabase supplier upsert notice:", error.message);
-        }
-      },
-      (err) => console.warn("Supabase supplier upsert notice:", err)
-    );
-  } catch (err) {
-    console.warn("Supabase supplier sync error:", err);
+  // Background Cloud Sync to Supabase SSOT (skipped when caller already persisted to Supabase)
+  if (!options?.skipCloudSync) {
+    try {
+      const cleanSupplier = sanitizeSupplierPayload(savedSupplier, !isUpdate);
+      executeWithSchemaResilience("suppliers", cleanSupplier, (p) =>
+        supabase.from("suppliers").upsert(p)
+      ).then(
+        ({ error }) => {
+          if (!error) {
+            const current = getLocalData<Supplier[]>(STORAGE_KEYS.SUPPLIERS, []);
+            setLocalData(
+              STORAGE_KEYS.SUPPLIERS,
+              current.map((s) => (s.id === savedSupplier.id ? { ...s, _unsynced: false, is_offline: false } : s)),
+              null,
+              true
+            );
+          } else {
+            console.warn("Supabase supplier upsert notice:", error.message);
+          }
+        },
+        (err) => console.warn("Supabase supplier upsert notice:", err)
+      );
+    } catch (err) {
+      console.warn("Supabase supplier sync error:", err);
+    }
   }
 
   return savedSupplier;
@@ -7235,12 +7488,15 @@ export function saveSupplier(supplierData: Partial<Supplier> & { name: string })
  * 4. Adds to Supplier's current payable balance.
  */
 export function savePurchaseInvoice(
-  invoiceData: Omit<PurchaseInvoice, "id" | "created_at" | "updated_at"> & { id?: string }
+  invoiceData: Omit<PurchaseInvoice, "id" | "created_at" | "updated_at"> & { id?: string },
+  options?: { skipCloudSync?: boolean; synced?: boolean; serverPayment?: SupplierPayment | null }
 ): PurchaseInvoice {
   const invoices = getLocalData<PurchaseInvoice[]>(STORAGE_KEYS.PURCHASE_INVOICES, []);
   const now = new Date().toISOString();
   const invoiceId = isValidUuid(invoiceData.id) ? invoiceData.id! : generateUuid();
   const invoiceNumber = invoiceData.invoice_number?.trim() || generatePurchaseInvoiceNumber(invoices);
+  const isSynced = Boolean(options?.synced);
+  const skipCloud = Boolean(options?.skipCloudSync);
 
   // Idempotency guard: prevent duplicate purchase invoice entries and double stock increments
   const existingInvoice = invoices.find(
@@ -7265,8 +7521,8 @@ export function savePurchaseInvoice(
     status: dueAmount <= 0 && totalAmount > 0 ? "Paid" : paidAmount > 0 ? "Partially Paid" : "Received",
     created_at: now,
     updated_at: now,
-    _unsynced: true,
-    is_offline: true,
+    _unsynced: !isSynced,
+    is_offline: !isSynced,
     _modifiedAt: Date.now(),
   };
 
@@ -7282,8 +7538,8 @@ export function savePurchaseInvoice(
     newInvoice.items.forEach((item) => {
       const qty = Math.max(1, Math.round(Number(item.quantity) || 1));
 
-      // Single source of truth: adjustProductStock updates products, warehouse inventory, and Supabase
-      adjustProductStock(item.product_id, qty, whName);
+      // Single source of truth: adjustProductStock updates products, warehouse inventory (skip remote update when RPC already applied atomically)
+      adjustProductStock(item.product_id, qty, whName, { skipRemoteProductUpdate: skipCloud });
 
       newTransactions.push({
         id: generateUuid(),
@@ -7296,35 +7552,37 @@ export function savePurchaseInvoice(
         notes: `Procurement Chalan ${newInvoice.invoice_number} - ${item.product_name} (${qty} pcs @ ${formatCurrency(item.purchase_rate)})`,
         transaction_date: newInvoice.invoice_date || now,
         created_at: now,
-        _unsynced: true,
-        is_offline: true,
+        _unsynced: !isSynced,
+        is_offline: !isSynced,
         _modifiedAt: Date.now(),
       });
     });
 
-    setLocalData(STORAGE_KEYS.TRANSACTIONS, [...newTransactions, ...existingTransactions]);
+    setLocalData(STORAGE_KEYS.TRANSACTIONS, [...newTransactions, ...existingTransactions], null, true, false);
 
-    // Background sync stock transactions to Supabase
-    try {
-      const dbTxPayload = newTransactions.map((tx: any) => sanitizeStockTxPayload(tx, true));
-      supabase
-        .from("stock_transactions")
-        .insert(dbTxPayload)
-        .then(
-          ({ error }) => {
-            if (!error) {
-              const currentTx = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
-              const txIdSet = new Set(newTransactions.map((t) => t.id));
-              const reconciledTx = currentTx.map((t) => txIdSet.has(t.id) ? { ...t, _unsynced: false, is_offline: false } : t);
-              setLocalData(STORAGE_KEYS.TRANSACTIONS, reconciledTx, null, true);
-            } else {
-              console.warn("Supabase stock_transactions insert notice:", error.message);
-            }
-          },
-          (err) => console.warn("Supabase stock_transactions insert notice:", err)
-        );
-    } catch (err) {
-      console.warn("Supabase stock tx error:", err);
+    // Background sync stock transactions to Supabase (skipped when atomic RPC already inserted them)
+    if (!skipCloud) {
+      try {
+        const dbTxPayload = newTransactions.map((tx: any) => sanitizeStockTxPayload(tx, true));
+        supabase
+          .from("stock_transactions")
+          .insert(dbTxPayload)
+          .then(
+            ({ error }) => {
+              if (!error) {
+                const currentTx = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
+                const txIdSet = new Set(newTransactions.map((t) => t.id));
+                const reconciledTx = currentTx.map((t) => txIdSet.has(t.id) ? { ...t, _unsynced: false, is_offline: false } : t);
+                setLocalData(STORAGE_KEYS.TRANSACTIONS, reconciledTx, null, true);
+              } else {
+                console.warn("Supabase stock_transactions insert notice:", error.message);
+              }
+            },
+            (err) => console.warn("Supabase stock_transactions insert notice:", err)
+          );
+      } catch (err) {
+        console.warn("Supabase stock tx error:", err);
+      }
     }
   }
 
@@ -7341,54 +7599,57 @@ export function savePurchaseInvoice(
       current_payable: newPayable,
       updated_at: now,
     };
-    setLocalData(STORAGE_KEYS.SUPPLIERS, suppliers);
+    setLocalData(STORAGE_KEYS.SUPPLIERS, suppliers, null, true, false);
   }
 
-  // If immediate payment was made with invoice, record supplier payment in localStorage AND Supabase
+  // If immediate payment was made with invoice, record supplier payment in localStorage (and Supabase only if not already inserted by atomic RPC)
   if (paidAmount > 0) {
-    const paymentId = generateUuid();
-    const nextPayNum = getNextSupplierPaymentNumber();
+    const srvPay = options?.serverPayment;
+    const paymentId = srvPay?.id && isValidUuid(srvPay.id) ? srvPay.id : generateUuid();
+    const nextPayNum = srvPay?.payment_number || getNextSupplierPaymentNumber();
     const paymentRecord: SupplierPayment = {
       id: paymentId,
       payment_number: nextPayNum,
       supplier_id: newInvoice.supplier_id,
       supplier_name: newInvoice.supplier_name,
       amount: paidAmount,
-      payment_mode: "Cash",
-      reference_no: nextPayNum,
-      payment_date: newInvoice.invoice_date || now,
-      notes: `Advance/Initial payment on Chalan ${newInvoice.invoice_number}`,
-      created_at: now,
+      payment_mode: srvPay?.payment_mode || "Cash",
+      reference_no: srvPay?.reference_no || nextPayNum,
+      payment_date: srvPay?.payment_date || newInvoice.invoice_date || now,
+      notes: srvPay?.notes || `Advance/Initial payment on Chalan ${newInvoice.invoice_number}`,
+      created_at: srvPay?.created_at || now,
       invoice_id: invoiceId,
       chalan_id: invoiceId,
-      _unsynced: true,
-      is_offline: true,
+      _unsynced: !isSynced,
+      is_offline: !isSynced,
       _modifiedAt: Date.now(),
     };
-    const payments = getSupplierPayments();
-    setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, [paymentRecord, ...payments]);
-    recordSupplierPaymentExpense(paymentRecord);
+    const payments = getSupplierPayments().filter((p) => p.id !== paymentId);
+    setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, [paymentRecord, ...payments], null, true, false);
+    recordSupplierPaymentExpense(paymentRecord, { skipCloudSync: skipCloud });
 
-    try {
-      const cleanUpfrontPay = sanitizeSupplierPaymentPayload(paymentRecord, true);
-      executeWithSchemaResilience("supplier_payments", cleanUpfrontPay, (p) =>
-        supabase.from("supplier_payments").upsert(p)
-      ).then(
-        ({ error }) => {
-          if (!error) {
-            const currentPays = getLocalData<SupplierPayment[]>(STORAGE_KEYS.SUPPLIER_PAYMENTS, []);
-            const updatedPays = currentPays.map((p) =>
-              p.id === paymentRecord.id ? { ...p, _unsynced: false, is_offline: false } : p
-            );
-            setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, updatedPays, null, true);
-          } else {
-            console.warn("Supabase upfront supplier_payments insert notice:", error.message);
-          }
-        },
-        (err) => console.warn("Supabase upfront supplier_payments insert notice:", err)
-      );
-    } catch (err) {
-      console.warn("Supabase upfront supplier payment sync error:", err);
+    if (!skipCloud) {
+      try {
+        const cleanUpfrontPay = sanitizeSupplierPaymentPayload(paymentRecord, true);
+        executeWithSchemaResilience("supplier_payments", cleanUpfrontPay, (p) =>
+          supabase.from("supplier_payments").upsert(p)
+        ).then(
+          ({ error }) => {
+            if (!error) {
+              const currentPays = getLocalData<SupplierPayment[]>(STORAGE_KEYS.SUPPLIER_PAYMENTS, []);
+              const updatedPays = currentPays.map((p) =>
+                p.id === paymentRecord.id ? { ...p, _unsynced: false, is_offline: false } : p
+              );
+              setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, updatedPays, null, true);
+            } else {
+              console.warn("Supabase upfront supplier_payments insert notice:", error.message);
+            }
+          },
+          (err) => console.warn("Supabase upfront supplier_payments insert notice:", err)
+        );
+      } catch (err) {
+        console.warn("Supabase upfront supplier payment sync error:", err);
+      }
     }
   }
 
@@ -7411,25 +7672,27 @@ export function savePurchaseInvoice(
 
   dispatchGlobalStateUpdate({ type: "purchase_invoice_created", invoiceId });
 
-  // Background Cloud Sync to Supabase SSOT
-  try {
-    const cleanInvoice = sanitizePurchaseInvoicePayload(newInvoice, true);
-    executeWithSchemaResilience("purchase_invoices", cleanInvoice, (p) =>
-      supabase.from("purchase_invoices").upsert(p)
-    ).then(
-      ({ error }) => {
-        if (!error) {
-          const current = getLocalData<PurchaseInvoice[]>(STORAGE_KEYS.PURCHASE_INVOICES, []);
-          const updated = current.map((i) => i.id === newInvoice.id ? { ...i, _unsynced: false, is_offline: false } : i);
-          setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, updated, null, true);
-        } else {
-          console.warn("Supabase purchase_invoices upsert notice:", error.message);
-        }
-      },
-      (err) => console.warn("Supabase purchase_invoices upsert notice:", err)
-    );
-  } catch (err) {
-    console.warn("Supabase purchase invoice sync error:", err);
+  // Background Cloud Sync to Supabase SSOT (skipped when caller already persisted via atomic RPC or direct insert)
+  if (!skipCloud) {
+    try {
+      const cleanInvoice = sanitizePurchaseInvoicePayload(newInvoice, true);
+      executeWithSchemaResilience("purchase_invoices", cleanInvoice, (p) =>
+        supabase.from("purchase_invoices").upsert(p)
+      ).then(
+        ({ error }) => {
+          if (!error) {
+            const current = getLocalData<PurchaseInvoice[]>(STORAGE_KEYS.PURCHASE_INVOICES, []);
+            const updated = current.map((i) => i.id === newInvoice.id ? { ...i, _unsynced: false, is_offline: false } : i);
+            setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, updated, null, true);
+          } else {
+            console.warn("Supabase purchase_invoices upsert notice:", error.message);
+          }
+        },
+        (err) => console.warn("Supabase purchase_invoices upsert notice:", err)
+      );
+    } catch (err) {
+      console.warn("Supabase purchase invoice sync error:", err);
+    }
   }
 
   return newInvoice;
@@ -7438,7 +7701,10 @@ export function savePurchaseInvoice(
 /**
  * Records a Cash Outflow / Expense entry in central Cash Book & Expenses for a Supplier Payment.
  */
-export function recordSupplierPaymentExpense(payment: SupplierPayment): Expense | null {
+export function recordSupplierPaymentExpense(
+  payment: SupplierPayment,
+  options?: { skipCloudSync?: boolean; serverExpense?: Expense | null }
+): Expense | null {
   const isDebitNote =
     payment.payment_type === "Debit Note" ||
     payment.payment_mode === "Debit Note" ||
@@ -7467,36 +7733,56 @@ export function recordSupplierPaymentExpense(payment: SupplierPayment): Expense 
       e.description === desc ||
       (e.category === "Supplier Payment" && voucherRef && e.description?.includes(voucherRef))
   );
-  const expenseId = existingMatch && isValidUuid(existingMatch.id) ? existingMatch.id : generateUuid();
+  const srvExp = options?.serverExpense;
+  const expenseId =
+    srvExp?.id && isValidUuid(srvExp.id)
+      ? srvExp.id
+      : existingMatch && isValidUuid(existingMatch.id)
+        ? existingMatch.id
+        : generateUuid();
 
-  const expenseRecord: Expense = {
-    id: expenseId,
-    category: "Supplier Payment",
-    description: desc,
-    amount: amount,
-    expense_date: dateVal,
-    recorded_by: "Admin",
-    notes: notes,
-    created_at: payment.created_at || now,
-  };
+  const expenseRecord: Expense = srvExp
+    ? ({
+        ...srvExp,
+        id: expenseId,
+        _unsynced: false,
+        is_offline: false,
+        _modifiedAt: Date.now(),
+      } as any)
+    : ({
+        id: expenseId,
+        category: "Supplier Payment",
+        description: desc,
+        amount: amount,
+        expense_date: dateVal,
+        recorded_by: "Admin",
+        notes: notes,
+        created_at: payment.created_at || now,
+        _unsynced: !options?.skipCloudSync,
+        is_offline: !options?.skipCloudSync,
+        _modifiedAt: Date.now(),
+      } as any);
 
   const filtered = existingExpenses.filter(
     (e) =>
       e.id !== expenseId &&
       e.id !== legacyExpenseId &&
-      e.description !== desc
+      e.description !== desc &&
+      !(e.category === "Supplier Payment" && voucherRef && e.description?.includes(`(${voucherRef})`))
   );
   const updatedExpenses = [expenseRecord, ...filtered];
-  setLocalData(STORAGE_KEYS.EXPENSES, updatedExpenses);
+  setLocalData(STORAGE_KEYS.EXPENSES, updatedExpenses, null, Boolean(options?.skipCloudSync), !options?.skipCloudSync);
 
-  // Background persistence to Supabase using sanitized UUID payload
-  try {
-    const cleanExp = sanitizeExpensePayload(expenseRecord, true);
-    executeWithSchemaResilience("expenses", cleanExp, (p) =>
-      supabase.from("expenses").upsert(p, { onConflict: "id" })
-    ).then(undefined, (err) => console.warn("Notice syncing supplier payment expense to Supabase:", err));
-  } catch (err) {
-    console.warn("Notice: Exception syncing supplier payment expense to Supabase:", err);
+  // Background persistence to Supabase using sanitized UUID payload (skipped when atomic RPC already inserted it)
+  if (!options?.skipCloudSync) {
+    try {
+      const cleanExp = sanitizeExpensePayload(expenseRecord, true);
+      executeWithSchemaResilience("expenses", cleanExp, (p) =>
+        supabase.from("expenses").upsert(p, { onConflict: "id" })
+      ).then(undefined, (err) => console.warn("Notice syncing supplier payment expense to Supabase:", err));
+    } catch (err) {
+      console.warn("Notice: Exception syncing supplier payment expense to Supabase:", err);
+    }
   }
 
   return expenseRecord;
@@ -7522,7 +7808,12 @@ export function isSupplierPaymentExpense(expense?: any | null): boolean {
 /**
  * Ensures all non-debit-note supplier payments have a corresponding cash outflow entry in Expenses.
  */
-export function syncSupplierPaymentsToExpenses(currentExpenses?: Expense[]): Expense[] {
+export function syncSupplierPaymentsToExpenses(
+  currentExpenses?: Expense[],
+  options?: { silent?: boolean; skipCloudWrite?: boolean }
+): Expense[] {
+  const isSilent = Boolean(options?.silent);
+  const skipCloudWrite = Boolean(options?.skipCloudWrite);
   const exps = currentExpenses && currentExpenses.length > 0 ? [...currentExpenses] : getExpenses();
   const deletedExpIds = getDeletedIds(STORAGE_KEYS.DELETED_EXPENSES);
   const deletedPayIds = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS);
@@ -7589,14 +7880,16 @@ export function syncSupplierPaymentsToExpenses(currentExpenses?: Expense[]): Exp
         expMap.delete(existingEntry.id);
         expMap.set(deterministicExpId, upgradedExp);
         hasChanges = true;
-        try {
-          const cleanExp = sanitizeExpensePayload(upgradedExp, true);
-          supabase
-            .from("expenses")
-            .upsert(cleanExp, { onConflict: "id" })
-            .then(undefined, (err) => console.warn("Supabase expense upgrade sync notice:", err));
-        } catch (err) {
-          console.warn("Expense upgrade sync exception:", err);
+        if (!skipCloudWrite) {
+          try {
+            const cleanExp = sanitizeExpensePayload(upgradedExp, true);
+            supabase
+              .from("expenses")
+              .upsert(cleanExp, { onConflict: "id" })
+              .then(undefined, (err) => console.warn("Supabase expense upgrade sync notice:", err));
+          } catch (err) {
+            console.warn("Expense upgrade sync exception:", err);
+          }
         }
       }
       return;
@@ -7617,14 +7910,16 @@ export function syncSupplierPaymentsToExpenses(currentExpenses?: Expense[]): Exp
     hasChanges = true;
 
     // Sync to Supabase using deterministic UUID so multi-device syncs upsert the exact same row (zero duplicates)
-    try {
-      const cleanExp = sanitizeExpensePayload(newExp, true);
-      supabase
-        .from("expenses")
-        .upsert(cleanExp, { onConflict: "id" })
-        .then(undefined, (err) => console.warn("Supabase expense sync notice:", err));
-    } catch (err) {
-      console.warn("Expense sync exception:", err);
+    if (!skipCloudWrite) {
+      try {
+        const cleanExp = sanitizeExpensePayload(newExp, true);
+        supabase
+          .from("expenses")
+          .upsert(cleanExp, { onConflict: "id" })
+          .then(undefined, (err) => console.warn("Supabase expense sync notice:", err));
+      } catch (err) {
+        console.warn("Expense sync exception:", err);
+      }
     }
   });
 
@@ -7633,7 +7928,7 @@ export function syncSupplierPaymentsToExpenses(currentExpenses?: Expense[]): Exp
   );
 
   if (hasChanges) {
-    setLocalData(STORAGE_KEYS.EXPENSES, result);
+    setLocalData(STORAGE_KEYS.EXPENSES, result, null, isSilent, !isSilent);
   }
 
   return result;
@@ -7648,12 +7943,15 @@ export function syncSupplierPaymentsToExpenses(currentExpenses?: Expense[]): Exp
  * 5. Dispatches global state update.
  */
 export function saveSupplierPayment(
-  paymentData: Omit<SupplierPayment, "id" | "created_at"> & { id?: string }
+  paymentData: Omit<SupplierPayment, "id" | "created_at"> & { id?: string },
+  options?: { skipCloudSync?: boolean; synced?: boolean; serverExpense?: Expense | null }
 ): SupplierPayment {
   const payments = getSupplierPayments();
   const now = new Date().toISOString();
   const paymentId = isValidUuid(paymentData.id) ? paymentData.id! : generateUuid();
   const amount = r2(Number(paymentData.amount) || 0);
+  const isSynced = Boolean(options?.synced);
+  const skipCloud = Boolean(options?.skipCloudSync);
 
   const isDebitNote =
     paymentData.payment_type === "Debit Note" ||
@@ -7688,8 +7986,8 @@ export function saveSupplierPayment(
     reference_no: finalReferenceNo,
     amount,
     created_at: now,
-    _unsynced: true,
-    is_offline: true,
+    _unsynced: !isSynced,
+    is_offline: !isSynced,
     _modifiedAt: Date.now(),
   };
 
@@ -7710,30 +8008,32 @@ export function saveSupplierPayment(
       current_payable: newPayable,
       updated_at: now,
     };
-    setLocalData(STORAGE_KEYS.SUPPLIERS, suppliers);
+    setLocalData(STORAGE_KEYS.SUPPLIERS, suppliers, null, true, false);
   }
 
   // 3. Update all purchase invoices in storage with updated paid_amount, due_amount, status
   const rawInvoices = getLocalData<PurchaseInvoice[]>(STORAGE_KEYS.PURCHASE_INVOICES, []);
   if (Array.isArray(rawInvoices) && rawInvoices.length > 0) {
     const updatedInvoices = calculateInvoicesWithPayments(rawInvoices, allPayments);
-    setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, updatedInvoices);
+    setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, updatedInvoices, null, true, false);
 
-    // Sync any purchase invoices whose paid/due/status changed to Supabase
-    updatedInvoices.forEach((inv) => {
-      const prev = rawInvoices.find((r) => r.id === inv.id);
-      if (
-        isValidUuid(inv.id) &&
-        (!prev || prev.paid_amount !== inv.paid_amount || prev.due_amount !== inv.due_amount || prev.status !== inv.status)
-      ) {
-        const cleanInv = sanitizePurchaseInvoicePayload(inv, false);
-        supabase
-          .from("purchase_invoices")
-          .update(cleanInv)
-          .eq("id", inv.id)
-          .then(undefined, () => {});
-      }
-    });
+    // Sync any purchase invoices whose paid/due/status changed to Supabase (skipped when atomic RPC already recalculated)
+    if (!skipCloud) {
+      updatedInvoices.forEach((inv) => {
+        const prev = rawInvoices.find((r) => r.id === inv.id);
+        if (
+          isValidUuid(inv.id) &&
+          (!prev || prev.paid_amount !== inv.paid_amount || prev.due_amount !== inv.due_amount || prev.status !== inv.status)
+        ) {
+          const cleanInv = sanitizePurchaseInvoicePayload(inv, false);
+          supabase
+            .from("purchase_invoices")
+            .update(cleanInv)
+            .eq("id", inv.id)
+            .then(undefined, () => {});
+        }
+      });
+    }
   }
 
   // Audit Log
@@ -7758,30 +8058,32 @@ export function saveSupplierPayment(
 
   // 4. Record Cash Outflow/Expense entry in Cash Book & Accounts
   if (!isDebitNote && amount > 0) {
-    recordSupplierPaymentExpense(newPayment);
+    recordSupplierPaymentExpense(newPayment, { skipCloudSync: skipCloud, serverExpense: options?.serverExpense });
   }
 
   dispatchGlobalStateUpdate({ type: "supplier_payment_recorded", paymentId });
 
-  // Background Cloud Sync to Supabase SSOT
-  try {
-    const cleanPayment = sanitizeSupplierPaymentPayload(newPayment, true);
-    executeWithSchemaResilience("supplier_payments", cleanPayment, (p) =>
-      supabase.from("supplier_payments").upsert(p)
-    ).then(
-      ({ error }) => {
-        if (!error) {
-          const current = getLocalData<SupplierPayment[]>(STORAGE_KEYS.SUPPLIER_PAYMENTS, []);
-          const updated = current.map((p) => p.id === newPayment.id ? { ...p, _unsynced: false, is_offline: false } : p);
-          setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, updated, null, true);
-        } else {
-          console.warn("Supabase supplier_payments upsert notice:", error.message);
-        }
-      },
-      (err) => console.warn("Supabase supplier payment sync error:", err)
-    );
-  } catch (err) {
-    console.warn("Supabase supplier payment sync error:", err);
+  // Background Cloud Sync to Supabase SSOT (skipped when caller already persisted via atomic RPC or direct insert)
+  if (!skipCloud) {
+    try {
+      const cleanPayment = sanitizeSupplierPaymentPayload(newPayment, true);
+      executeWithSchemaResilience("supplier_payments", cleanPayment, (p) =>
+        supabase.from("supplier_payments").upsert(p)
+      ).then(
+        ({ error }) => {
+          if (!error) {
+            const current = getLocalData<SupplierPayment[]>(STORAGE_KEYS.SUPPLIER_PAYMENTS, []);
+            const updated = current.map((p) => p.id === newPayment.id ? { ...p, _unsynced: false, is_offline: false } : p);
+            setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, updated, null, true);
+          } else {
+            console.warn("Supabase supplier_payments upsert notice:", error.message);
+          }
+        },
+        (err) => console.warn("Supabase supplier payment sync error:", err)
+      );
+    } catch (err) {
+      console.warn("Supabase supplier payment sync error:", err);
+    }
   }
 
   return newPayment;
@@ -7793,18 +8095,21 @@ export function saveSupplierPayment(
  * 2. Deducts the amount from the supplier's payable balance.
  * 3. Auto-allocates to invoices and updates global state.
  */
-export function saveSupplierDebitNote(data: {
-  id?: string;
-  supplier_id: string;
-  supplier_name: string;
-  amount: number;
-  reference_no?: string;
-  payment_date?: string;
-  reason?: string;
-  notes?: string;
-  invoice_id?: string;
-  returnedItems?: Array<{ product_id: string; quantity: number }>;
-}): SupplierPayment {
+export function saveSupplierDebitNote(
+  data: {
+    id?: string;
+    supplier_id: string;
+    supplier_name: string;
+    amount: number;
+    reference_no?: string;
+    payment_date?: string;
+    reason?: string;
+    notes?: string;
+    invoice_id?: string;
+    returnedItems?: Array<{ product_id: string; quantity: number }>;
+  },
+  options?: { skipCloudSync?: boolean; synced?: boolean }
+): SupplierPayment {
   const existingPayments = getSupplierPayments();
   const dnNumber = data.reference_no?.trim() || generateDebitNoteNumber(existingPayments);
   const now = new Date().toISOString();
@@ -7812,20 +8117,23 @@ export function saveSupplierDebitNote(data: {
   // Embed [DEBIT_NOTE] marker so cloud sync never mistakes a custom-numbered Debit Note for a cash expense (CALC-12)
   const taggedNotes = /\[DEBIT_NOTE\]/i.test(rawNote) ? rawNote : `[DEBIT_NOTE] ${rawNote}`;
 
-  const debitNotePayment = saveSupplierPayment({
-    id: data.id && isValidUuid(data.id) ? data.id : generateUuid(),
-    payment_number: dnNumber,
-    supplier_id: data.supplier_id,
-    supplier_name: data.supplier_name,
-    amount: data.amount,
-    payment_mode: "Debit Note",
-    payment_type: "Debit Note",
-    reference_no: dnNumber,
-    payment_date: data.payment_date || getDhakaTodayDateKey(),
-    reason: data.reason || "Damaged goods return",
-    notes: taggedNotes,
-    invoice_id: data.invoice_id,
-  });
+  const debitNotePayment = saveSupplierPayment(
+    {
+      id: data.id && isValidUuid(data.id) ? data.id : generateUuid(),
+      payment_number: dnNumber,
+      supplier_id: data.supplier_id,
+      supplier_name: data.supplier_name,
+      amount: data.amount,
+      payment_mode: "Debit Note",
+      payment_type: "Debit Note",
+      reference_no: dnNumber,
+      payment_date: data.payment_date || getDhakaTodayDateKey(),
+      reason: data.reason || "Damaged goods return",
+      notes: taggedNotes,
+      invoice_id: data.invoice_id,
+    },
+    options
+  );
 
   // CALC-09: NEVER log bogus qty=1 Stock Out on prods[0]!
   // Only deduct real SKU stock when specific returned items & quantities are provided.
@@ -8011,7 +8319,8 @@ export function calculateSupplierPayablesUpToDate(
  */
 export function updatePurchaseInvoice(
   invoiceId: string,
-  updates: Partial<PurchaseInvoice>
+  updates: Partial<PurchaseInvoice>,
+  options?: { skipPrimaryCloudUpdate?: boolean }
 ): PurchaseInvoice | null {
   const invoices = getLocalData<PurchaseInvoice[]>(STORAGE_KEYS.PURCHASE_INVOICES, []);
   const index = invoices.findIndex((i) => i.id === invoiceId);
@@ -8151,27 +8460,29 @@ export function updatePurchaseInvoice(
     // Non-critical
   }
 
-  // Direct Supabase update on purchase_invoices table
-  try {
-    const cleanInvoice = sanitizePurchaseInvoicePayload(finalInvoice, false);
-    if (isValidUuid(invoiceId)) {
-      executeWithSchemaResilience("purchase_invoices", cleanInvoice, (p) =>
-        supabase.from("purchase_invoices").update(p).eq("id", invoiceId)
-      ).then(
-        ({ error }) => {
-          if (error) {
-            console.warn("Supabase purchase_invoices update notice:", error.message);
-          }
-        },
-        (err) => console.warn("Supabase purchase_invoices update notice:", err)
-      );
-    } else if (finalInvoice.invoice_number) {
-      executeWithSchemaResilience("purchase_invoices", cleanInvoice, (p) =>
-        supabase.from("purchase_invoices").update(p).eq("invoice_number", finalInvoice.invoice_number)
-      ).then(undefined, () => {});
+  // Direct Supabase update on purchase_invoices table (skipped when caller already persisted and verified DB row)
+  if (!options?.skipPrimaryCloudUpdate) {
+    try {
+      const cleanInvoice = sanitizePurchaseInvoicePayload(finalInvoice, false);
+      if (isValidUuid(invoiceId)) {
+        executeWithSchemaResilience("purchase_invoices", cleanInvoice, (p) =>
+          supabase.from("purchase_invoices").update(p).eq("id", invoiceId)
+        ).then(
+          ({ error }) => {
+            if (error) {
+              console.warn("Supabase purchase_invoices update notice:", error.message);
+            }
+          },
+          (err) => console.warn("Supabase purchase_invoices update notice:", err)
+        );
+      } else if (finalInvoice.invoice_number) {
+        executeWithSchemaResilience("purchase_invoices", cleanInvoice, (p) =>
+          supabase.from("purchase_invoices").update(p).eq("invoice_number", finalInvoice.invoice_number)
+        ).then(undefined, () => {});
+      }
+    } catch (err) {
+      console.warn("Supabase purchase_invoices update error:", err);
     }
-  } catch (err) {
-    console.warn("Supabase purchase_invoices update error:", err);
   }
 
   logProcurementAudit({
@@ -8203,222 +8514,242 @@ export async function deletePurchaseInvoice(invoiceId: string): Promise<{ succes
 
   const invRefUpper = String(invoice.invoice_number || "").trim().toUpperCase();
 
-  // 1. Delete from Supabase first (gracefully tolerating missing table PGRST205 while surfacing real RLS/DB errors)
+  // 1. Delete via atomic Postgres RPC FIRST (falling back ONLY if RPC not yet deployed; never swallow schema-cache errors!)
   const isMissingTable = (err: any) =>
-    Boolean(
-      err &&
-        (err.code === "PGRST205" ||
-          err.code === "42P01" ||
-          String(err.message || "").toLowerCase().includes("schema cache") ||
-          String(err.message || "").toLowerCase().includes("does not exist")),
+    Boolean(err && (err.code === "PGRST205" || err.code === "42P01"));
+
+  let rpcHandledCascade = false;
+  markDeleteInFlight("purchase_invoices", invoiceId);
+  try {
+    if (isValidUuid(invoiceId)) {
+      const { error: rpcErr } = await supabase.rpc("delete_purchase_invoice_atomic", {
+        p_invoice_id: invoiceId,
+      });
+      if (!rpcErr) {
+        rpcHandledCascade = true;
+      } else if (!isRpcMissingError(rpcErr)) {
+        return { success: false, error: rpcErr.message || "Database delete failed" };
+      }
+    }
+
+    if (!rpcHandledCascade) {
+      if (isValidUuid(invoiceId)) {
+        const { data: deletedRows, error: piErr } = await supabase
+          .from("purchase_invoices")
+          .delete()
+          .eq("id", invoiceId)
+          .select("id");
+        if (piErr && !isMissingTable(piErr)) {
+          return { success: false, error: `Database delete failed: ${piErr.message}` };
+        }
+        if (!piErr && (!Array.isArray(deletedRows) || deletedRows.length === 0)) {
+          const { data: stillExists, error: chkErr } = await supabase
+            .from("purchase_invoices")
+            .select("id")
+            .eq("id", invoiceId)
+            .maybeSingle();
+          if (chkErr && !isMissingTable(chkErr)) {
+            return { success: false, error: `Could not verify chalan deletion: ${chkErr.message}` };
+          }
+          if (stillExists) {
+            return {
+              success: false,
+              error: "Permission denied: Database blocked deletion of this purchase chalan (0 rows deleted). Only Super Admin can delete procurement chalans.",
+            };
+          }
+        }
+      } else if (invoice.invoice_number) {
+        const { data: deletedRows, error: piErr } = await supabase
+          .from("purchase_invoices")
+          .delete()
+          .eq("invoice_number", invoice.invoice_number)
+          .select("id");
+        if (piErr && !isMissingTable(piErr)) {
+          return { success: false, error: `Database delete failed: ${piErr.message}` };
+        }
+        if (!piErr && (!Array.isArray(deletedRows) || deletedRows.length === 0)) {
+          const { data: stillExists, error: chkErr } = await supabase
+            .from("purchase_invoices")
+            .select("id")
+            .eq("invoice_number", invoice.invoice_number)
+            .maybeSingle();
+          if (chkErr && !isMissingTable(chkErr)) {
+            return { success: false, error: `Could not verify chalan deletion: ${chkErr.message}` };
+          }
+          if (stillExists) {
+            return {
+              success: false,
+              error: "Permission denied: Database blocked deletion of this purchase chalan (0 rows deleted). Only Super Admin can delete procurement chalans.",
+            };
+          }
+        }
+      }
+
+      if (invoice.invoice_number) {
+        const cleanRef = invoice.invoice_number.trim();
+        const { data: deletedTxs, error: txErr } = await supabase
+          .from("stock_transactions")
+          .delete()
+          .eq("reference", cleanRef)
+          .select("id");
+        if (txErr && !isMissingTable(txErr)) {
+          return { success: false, error: `Failed to delete chalan stock movements: ${txErr.message}` };
+        }
+        if (!txErr && (!Array.isArray(deletedTxs) || deletedTxs.length === 0)) {
+          const { data: txStillExists } = await supabase
+            .from("stock_transactions")
+            .select("id")
+            .eq("reference", cleanRef)
+            .limit(1);
+          if (Array.isArray(txStillExists) && txStillExists.length > 0) {
+            return {
+              success: false,
+              error: "Permission denied: Database blocked deletion of chalan stock movements (0 rows deleted). Only Super Admin can delete procurement chalans.",
+            };
+          }
+        }
+      }
+    }
+
+    // 2. Persist tombstones immediately so Realtime / cloud reconstruction NEVER resurrects the chalan
+    saveDeletedId(STORAGE_KEYS.DELETED_PURCHASE_INVOICES, invoiceId);
+    if (invRefUpper) {
+      saveDeletedId(STORAGE_KEYS.DELETED_PURCHASE_INVOICES, invRefUpper);
+      saveDeletedId(STORAGE_KEYS.DELETED_STOCK_TRANSACTIONS, `ref:${invRefUpper}`);
+    }
+
+    const filtered = invoices.filter((i) => i.id !== invoiceId);
+    setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, filtered);
+
+    if (invRefUpper) {
+      const currentTxs = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
+      const remainingTxs = currentTxs.filter((tx) => {
+        const matchesRef = String(tx?.reference || "").trim().toUpperCase() === invRefUpper;
+        if (matchesRef && tx?.id) {
+          saveDeletedId(STORAGE_KEYS.DELETED_STOCK_TRANSACTIONS, String(tx.id));
+        }
+        return !matchesRef;
+      });
+      if (remainingTxs.length !== currentTxs.length) {
+        setLocalData(STORAGE_KEYS.TRANSACTIONS, remainingTxs, null, true, false);
+      }
+    }
+
+    // 3. Revert local inventory stock (skip remote write if atomic RPC already reversed inventory)
+    if (Array.isArray(invoice.items) && invoice.items.length > 0) {
+      const whName = (invoice as any).warehouse || "Main Warehouse";
+      invoice.items.forEach((item) => {
+        const qty = Math.max(1, Math.round(Number(item.quantity) || 1));
+        adjustProductStock(item.product_id, -qty, whName, { skipRemoteProductUpdate: rpcHandledCascade });
+      });
+    }
+
+    // 4. Remove all payments directly linked to this invoice (matches UUID OR invoice_number)
+    const payments = getSupplierPayments();
+    const linkedPayments = payments.filter(
+      (p) =>
+        p.invoice_id === invoiceId ||
+        p.chalan_id === invoiceId ||
+        (invRefUpper &&
+          (String(p.invoice_id || "").trim().toUpperCase() === invRefUpper ||
+            String(p.chalan_id || "").trim().toUpperCase() === invRefUpper)),
     );
+    const linkedPaymentIds = new Set(linkedPayments.map((p) => p.id));
+    if (linkedPayments.length > 0) {
+      linkedPayments.forEach((p) => {
+        saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, String(p.id));
+        const pRef = String(p.payment_number || p.reference_no || "").trim().toUpperCase();
+        if (pRef) {
+          saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, pRef);
+          saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, `sp-ref:${pRef}`);
+        }
+        saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, `exp-spay-${p.id}`);
+      });
 
-  if (isValidUuid(invoiceId)) {
-    const { data: deletedRows, error: piErr } = await supabase
-      .from("purchase_invoices")
-      .delete()
-      .eq("id", invoiceId)
-      .select("id");
-    if (piErr && !isMissingTable(piErr)) {
-      return { success: false, error: `Database delete failed: ${piErr.message}` };
-    }
-    if (!piErr && (!Array.isArray(deletedRows) || deletedRows.length === 0)) {
-      const { data: stillExists, error: chkErr } = await supabase
-        .from("purchase_invoices")
-        .select("id")
-        .eq("id", invoiceId)
-        .maybeSingle();
-      if (chkErr && !isMissingTable(chkErr)) {
-        return { success: false, error: `Could not verify chalan deletion: ${chkErr.message}` };
-      }
-      if (stillExists) {
-        return {
-          success: false,
-          error: "Permission denied: Database blocked deletion of this purchase chalan (0 rows deleted). Only Super Admin can delete procurement chalans.",
-        };
-      }
-    }
-  } else if (invoice.invoice_number) {
-    const { data: deletedRows, error: piErr } = await supabase
-      .from("purchase_invoices")
-      .delete()
-      .eq("invoice_number", invoice.invoice_number)
-      .select("id");
-    if (piErr && !isMissingTable(piErr)) {
-      return { success: false, error: `Database delete failed: ${piErr.message}` };
-    }
-    if (!piErr && (!Array.isArray(deletedRows) || deletedRows.length === 0)) {
-      const { data: stillExists, error: chkErr } = await supabase
-        .from("purchase_invoices")
-        .select("id")
-        .eq("invoice_number", invoice.invoice_number)
-        .maybeSingle();
-      if (chkErr && !isMissingTable(chkErr)) {
-        return { success: false, error: `Could not verify chalan deletion: ${chkErr.message}` };
-      }
-      if (stillExists) {
-        return {
-          success: false,
-          error: "Permission denied: Database blocked deletion of this purchase chalan (0 rows deleted). Only Super Admin can delete procurement chalans.",
-        };
-      }
-    }
-  }
+      const remainingPayments = payments.filter((p) => !linkedPaymentIds.has(p.id));
+      setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, remainingPayments);
 
-  // Delete mirrored stock_transactions in Supabase BEFORE mutating local stock/state (also verifying 0-row RLS blocks)
-  if (invoice.invoice_number) {
-    const cleanRef = invoice.invoice_number.trim();
-    const { data: deletedTxs, error: txErr } = await supabase
-      .from("stock_transactions")
-      .delete()
-      .eq("reference", cleanRef)
-      .select("id");
-    if (txErr && !isMissingTable(txErr)) {
-      return { success: false, error: `Failed to delete chalan stock movements: ${txErr.message}` };
-    }
-    if (!txErr && (!Array.isArray(deletedTxs) || deletedTxs.length === 0)) {
-      const { data: txStillExists } = await supabase
-        .from("stock_transactions")
-        .select("id")
-        .eq("reference", cleanRef)
-        .limit(1);
-      if (Array.isArray(txStillExists) && txStillExists.length > 0) {
-        return {
-          success: false,
-          error: "Permission denied: Database blocked deletion of chalan stock movements (0 rows deleted). Only Super Admin can delete procurement chalans.",
-        };
+      if (!rpcHandledCascade) {
+        const validLinkedPaymentUuids = Array.from(linkedPaymentIds).filter(isValidUuid);
+        if (validLinkedPaymentUuids.length > 0) {
+          const { error: lpErr } = await supabase
+            .from("supplier_payments")
+            .delete()
+            .in("id", validLinkedPaymentUuids);
+          if (lpErr && !isMissingTable(lpErr)) {
+            console.warn("Linked supplier payment delete error:", lpErr.message);
+          }
+        }
       }
     }
-  }
 
-  // 2. Persist tombstones immediately so Realtime / cloud reconstruction NEVER resurrects the chalan
-  saveDeletedId(STORAGE_KEYS.DELETED_PURCHASE_INVOICES, invoiceId);
-  if (invRefUpper) {
-    saveDeletedId(STORAGE_KEYS.DELETED_PURCHASE_INVOICES, invRefUpper);
-    saveDeletedId(STORAGE_KEYS.DELETED_STOCK_TRANSACTIONS, `ref:${invRefUpper}`);
-  }
+    // 5. Purge corresponding expense cash-out entries using exact token matching
+    const expenses = getExpenses();
+    const expIdsToDelete: string[] = [];
+    const linkedVoucherRefs = linkedPayments
+      .map((p) => p.payment_number || p.reference_no)
+      .filter(Boolean) as string[];
 
-  const filtered = invoices.filter((i) => i.id !== invoiceId);
-  setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, filtered);
+    const updatedExpenses = expenses.filter((exp: any) => {
+      const isDirectMatch =
+        exp.id === `exp-spay-${purchaseId}` ||
+        exp.purchase_id === purchaseId ||
+        exp.reference_id === purchaseId;
 
-  if (invRefUpper) {
-    const currentTxs = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
-    const remainingTxs = currentTxs.filter((tx) => {
-      const matchesRef = String(tx?.reference || "").trim().toUpperCase() === invRefUpper;
-      if (matchesRef && tx?.id) {
-        saveDeletedId(STORAGE_KEYS.DELETED_STOCK_TRANSACTIONS, String(tx.id));
+      const isLinkedPaymentMatch =
+        (exp.payment_id && linkedPaymentIds.has(exp.payment_id)) ||
+        (typeof exp.id === "string" && Array.from(linkedPaymentIds).some((pId) => exp.id === `exp-spay-${pId}`)) ||
+        (typeof exp.description === "string" && linkedVoucherRefs.some((ref) => matchesExactReferenceToken(exp.description, ref)));
+
+      const isVoucherMatch = Boolean(
+        invoice.invoice_number &&
+          typeof exp.description === "string" &&
+          matchesExactReferenceToken(exp.description, invoice.invoice_number),
+      );
+
+      if (isDirectMatch || isLinkedPaymentMatch || isVoucherMatch) {
+        if (exp.id) {
+          expIdsToDelete.push(String(exp.id));
+          saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, String(exp.id));
+        }
+        return false;
       }
-      return !matchesRef;
+      return true;
     });
-    if (remainingTxs.length !== currentTxs.length) {
-      setLocalData(STORAGE_KEYS.TRANSACTIONS, remainingTxs, null, true);
-    }
-  }
+    saveExpenses(updatedExpenses);
 
-  // 3. Revert inventory stock
-  if (Array.isArray(invoice.items) && invoice.items.length > 0) {
-    const whName = (invoice as any).warehouse || "Main Warehouse";
-    invoice.items.forEach((item) => {
-      const qty = Math.max(1, Math.round(Number(item.quantity) || 1));
-      adjustProductStock(item.product_id, -qty, whName);
-    });
-  }
-
-  // 4. Remove all payments directly linked to this invoice (matches UUID OR invoice_number)
-  const payments = getSupplierPayments();
-  const linkedPayments = payments.filter(
-    (p) =>
-      p.invoice_id === invoiceId ||
-      p.chalan_id === invoiceId ||
-      (invRefUpper &&
-        (String(p.invoice_id || "").trim().toUpperCase() === invRefUpper ||
-          String(p.chalan_id || "").trim().toUpperCase() === invRefUpper)),
-  );
-  const linkedPaymentIds = new Set(linkedPayments.map((p) => p.id));
-  if (linkedPayments.length > 0) {
-    linkedPayments.forEach((p) => {
-      saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, String(p.id));
-      const pRef = String(p.payment_number || p.reference_no || "").trim().toUpperCase();
-      if (pRef) {
-        saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, pRef);
-        saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, `sp-ref:${pRef}`);
+    if (!rpcHandledCascade) {
+      const validExpUuids = expIdsToDelete.filter(isValidUuid);
+      if (validExpUuids.length > 0) {
+        const { error: expDelErr } = await supabase
+          .from("expenses")
+          .delete()
+          .in("id", validExpUuids);
+        if (expDelErr && !isMissingTable(expDelErr)) {
+          console.warn("Linked procurement expense delete error:", expDelErr.message);
+        }
       }
-      saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, `exp-spay-${p.id}`);
+    }
+
+    // 6. Recalculate supplier balances
+    recalculateSupplierBalances();
+
+    logProcurementAudit({
+      action: "DELETE_INVOICE",
+      entity_type: "Invoice",
+      entity_id: invoice.id,
+      reference: invoice.invoice_number,
+      supplier_name: invoice.supplier_name,
+      user: "Admin",
+      details: `Deleted Purchase Chalan ${invoice.invoice_number} (৳${invoice.total_amount}). Purged linked cash outflow records.`,
+      amount: invoice.total_amount,
     });
 
-    const remainingPayments = payments.filter((p) => !linkedPaymentIds.has(p.id));
-    setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, remainingPayments);
-
-    const validLinkedPaymentUuids = Array.from(linkedPaymentIds).filter(isValidUuid);
-    if (validLinkedPaymentUuids.length > 0) {
-      await supabase
-        .from("supplier_payments")
-        .delete()
-        .in("id", validLinkedPaymentUuids)
-        .then(undefined, () => {});
-    }
+    dispatchGlobalStateUpdate({ type: "purchase_invoice_deleted", invoiceId });
+    return { success: true };
+  } finally {
+    clearDeleteInFlight("purchase_invoices", invoiceId);
   }
-
-  // 5. Purge corresponding expense cash-out entries using exact token matching (not loose substring!)
-  const expenses = getExpenses();
-  const expIdsToDelete: string[] = [];
-  const linkedVoucherRefs = linkedPayments
-    .map((p) => p.payment_number || p.reference_no)
-    .filter(Boolean) as string[];
-
-  const updatedExpenses = expenses.filter((exp: any) => {
-    const isDirectMatch =
-      exp.id === `exp-spay-${purchaseId}` ||
-      exp.purchase_id === purchaseId ||
-      exp.reference_id === purchaseId;
-
-    const isLinkedPaymentMatch =
-      (exp.payment_id && linkedPaymentIds.has(exp.payment_id)) ||
-      (typeof exp.id === "string" && Array.from(linkedPaymentIds).some((pId) => exp.id === `exp-spay-${pId}`)) ||
-      (typeof exp.description === "string" && linkedVoucherRefs.some((ref) => matchesExactReferenceToken(exp.description, ref)));
-
-    const isVoucherMatch = Boolean(
-      invoice.invoice_number &&
-        typeof exp.description === "string" &&
-        matchesExactReferenceToken(exp.description, invoice.invoice_number),
-    );
-
-    if (isDirectMatch || isLinkedPaymentMatch || isVoucherMatch) {
-      if (exp.id) {
-        expIdsToDelete.push(String(exp.id));
-        saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, String(exp.id));
-      }
-      return false;
-    }
-    return true;
-  });
-  saveExpenses(updatedExpenses);
-
-  const validExpUuids = expIdsToDelete.filter(isValidUuid);
-  if (validExpUuids.length > 0) {
-    await supabase
-      .from("expenses")
-      .delete()
-      .in("id", validExpUuids)
-      .then(undefined, () => {});
-  }
-
-  // 6. Recalculate supplier balances & persist to Supabase
-  recalculateSupplierBalances();
-
-  logProcurementAudit({
-    action: "DELETE_INVOICE",
-    entity_type: "Invoice",
-    entity_id: invoice.id,
-    reference: invoice.invoice_number,
-    supplier_name: invoice.supplier_name,
-    user: "Admin",
-    details: `Deleted Purchase Chalan ${invoice.invoice_number} (৳${invoice.total_amount}). Purged linked cash outflow records.`,
-    amount: invoice.total_amount,
-  });
-
-  dispatchGlobalStateUpdate({ type: "purchase_invoice_deleted", invoiceId });
-  return { success: true };
 }
 
 export const deletePurchase = deletePurchaseInvoice;
@@ -8428,7 +8759,8 @@ export const deletePurchase = deletePurchaseInvoice;
  */
 export function updateSupplierPayment(
   paymentId: string,
-  updates: Partial<SupplierPayment>
+  updates: Partial<SupplierPayment>,
+  options?: { skipPrimaryCloudUpdate?: boolean }
 ): SupplierPayment | null {
   const payments = getSupplierPayments();
   const index = payments.findIndex((p) => p.id === paymentId);
@@ -8447,30 +8779,35 @@ export function updateSupplierPayment(
     ...existing,
     ...updates,
     amount: updatedAmount,
+    _unsynced: !options?.skipPrimaryCloudUpdate,
+    is_offline: !options?.skipPrimaryCloudUpdate,
+    _modifiedAt: Date.now(),
   };
 
   payments[index] = updated;
   setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, payments);
 
-  // Direct Supabase update on supplier_payments table
-  try {
-    const cleanPayment = sanitizeSupplierPaymentPayload(updated, false);
-    if (isValidUuid(paymentId)) {
-      executeWithSchemaResilience("supplier_payments", cleanPayment, (p) =>
-        supabase.from("supplier_payments").update(p).eq("id", paymentId)
-      ).then(
-        ({ error }) => {
-          if (error) console.warn("Supabase supplier_payments update notice:", error.message);
-        },
-        (err) => console.warn("Supabase supplier_payments update notice:", err)
-      );
-    } else if (updated.payment_number) {
-      executeWithSchemaResilience("supplier_payments", cleanPayment, (p) =>
-        supabase.from("supplier_payments").update(p).eq("payment_number", updated.payment_number)
-      ).then(undefined, () => {});
+  // Direct Supabase update on supplier_payments table (skipped when caller already verified DB update)
+  if (!options?.skipPrimaryCloudUpdate) {
+    try {
+      const cleanPayment = sanitizeSupplierPaymentPayload(updated, false);
+      if (isValidUuid(paymentId)) {
+        executeWithSchemaResilience("supplier_payments", cleanPayment, (p) =>
+          supabase.from("supplier_payments").update(p).eq("id", paymentId)
+        ).then(
+          ({ error }) => {
+            if (error) console.warn("Supabase supplier_payments update notice:", error.message);
+          },
+          (err) => console.warn("Supabase supplier_payments update notice:", err)
+        );
+      } else if (updated.payment_number) {
+        executeWithSchemaResilience("supplier_payments", cleanPayment, (p) =>
+          supabase.from("supplier_payments").update(p).eq("payment_number", updated.payment_number)
+        ).then(undefined, () => {});
+      }
+    } catch (err) {
+      console.warn("Supabase supplier_payments update error:", err);
     }
-  } catch (err) {
-    console.warn("Supabase supplier_payments update error:", err);
   }
 
   // Recalculate allocations and balances
@@ -8539,188 +8876,192 @@ export async function deleteSupplierPayment(paymentId: string): Promise<{ succes
   const voucherUpper = voucherRef.toUpperCase();
 
   const isMissingTable = (err: any) =>
-    Boolean(
-      err &&
-        (err.code === "PGRST205" ||
-          err.code === "42P01" ||
-          String(err.message || "").toLowerCase().includes("schema cache") ||
-          String(err.message || "").toLowerCase().includes("does not exist")),
-    );
+    Boolean(err && (err.code === "PGRST205" || err.code === "42P01"));
 
-  // 1. Delete from Supabase first (verifying returned row count so silent 0-row RLS denials never corrupt cloud payables)
-  if (isValidUuid(paymentId)) {
-    const { data: deletedRows, error: spErr } = await supabase
-      .from("supplier_payments")
-      .delete()
-      .eq("id", paymentId)
-      .select("id");
-    if (spErr && !isMissingTable(spErr)) {
-      return { success: false, error: `Database delete failed: ${spErr.message}` };
-    }
-    if (!spErr && (!Array.isArray(deletedRows) || deletedRows.length === 0)) {
-      const { data: stillExists, error: chkErr } = await supabase
-        .from("supplier_payments")
-        .select("id")
-        .eq("id", paymentId)
-        .maybeSingle();
-      if (chkErr && !isMissingTable(chkErr)) {
-        return { success: false, error: `Could not verify payment deletion: ${chkErr.message}` };
-      }
-      if (stillExists) {
-        return {
-          success: false,
-          error: "Permission denied: Database blocked deletion of this supplier payment (0 rows deleted). Only Super Admin can delete supplier payments.",
-        };
+  let rpcHandledCascade = false;
+  markDeleteInFlight("supplier_payments", paymentId);
+  try {
+    // 1. Delete via atomic Postgres RPC first (falling back ONLY on RPC not found)
+    if (isValidUuid(paymentId)) {
+      const { error: rpcErr } = await supabase.rpc("delete_supplier_payment_atomic", {
+        p_payment_id: paymentId,
+      });
+      if (!rpcErr) {
+        rpcHandledCascade = true;
+      } else if (!isRpcMissingError(rpcErr)) {
+        return { success: false, error: rpcErr.message || "Database delete failed" };
       }
     }
-  } else if (payment.payment_number) {
-    const { data: deletedRows, error: spErr } = await supabase
-      .from("supplier_payments")
-      .delete()
-      .eq("payment_number", payment.payment_number)
-      .select("id");
-    if (spErr && !isMissingTable(spErr)) {
-      return { success: false, error: `Database delete failed: ${spErr.message}` };
-    }
-    if (!spErr && (!Array.isArray(deletedRows) || deletedRows.length === 0)) {
-      const { data: stillExists, error: chkErr } = await supabase
-        .from("supplier_payments")
-        .select("id")
-        .eq("payment_number", payment.payment_number)
-        .maybeSingle();
-      if (chkErr && !isMissingTable(chkErr)) {
-        return { success: false, error: `Could not verify payment deletion: ${chkErr.message}` };
-      }
-      if (stillExists) {
-        return {
-          success: false,
-          error: "Permission denied: Database blocked deletion of this supplier payment (0 rows deleted). Only Super Admin can delete supplier payments.",
-        };
-      }
-    }
-  }
 
-  if (isDebitNote && voucherRef) {
-    await supabase
-      .from("stock_transactions")
-      .delete()
-      .eq("reference", voucherRef)
-      .then(undefined, () => {});
-  }
-
-  // 2. Persist full tombstones so reconstructProcurementFromCloudData() never resurrects the deleted voucher
-  saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, paymentId);
-  if (voucherUpper) {
-    saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, voucherUpper);
-    saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, `sp-ref:${voucherUpper}`);
-    if (isDebitNote) {
-      saveDeletedId(STORAGE_KEYS.DELETED_STOCK_TRANSACTIONS, `ref:${voucherUpper}`);
-    }
-  }
-  const legacyExpId = `exp-spay-${paymentId}`;
-  saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, legacyExpId);
-
-  // Mark linked invoice(s) & decrement stale inv.paid_amount so CALC-10 fallback never resurrects this payment
-  const linkedInvRef = String(payment.invoice_id || payment.chalan_id || "").trim();
-  const rawInvoices = getLocalData<PurchaseInvoice[]>(STORAGE_KEYS.PURCHASE_INVOICES, []);
-  let invoicesTouched = false;
-  const adjustedInvoices = rawInvoices.map((inv) => {
-    const matchesLinked =
-      (linkedInvRef && (inv.id === linkedInvRef || inv.invoice_number === linkedInvRef)) ||
-      (payment.reference_no &&
-        payment.reference_no.trim() !== "" &&
-        (payment.reference_no.trim() === inv.invoice_number.trim() || payment.reference_no.trim() === inv.id));
-    if (matchesLinked) {
-      saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, `inv:${inv.id}`);
-      if (inv.invoice_number) {
-        saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, `inv:${inv.invoice_number.trim().toUpperCase()}`);
-      }
-      const nextPaid = Math.max(0, r2(Number(inv.paid_amount || 0) - Number(payment.amount || 0)));
-      const nextDue = Math.max(0, r2(Number(inv.total_amount || 0) - nextPaid));
-      invoicesTouched = true;
-      return {
-        ...inv,
-        paid_amount: nextPaid,
-        due_amount: nextDue,
-        status: (nextDue <= 0 && Number(inv.total_amount || 0) > 0 ? "Paid" : nextPaid > 0 ? "Partially Paid" : "Received") as InvoiceStatus,
-      };
-    }
-    return inv;
-  });
-  if (invoicesTouched) {
-    setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, adjustedInvoices, null, true);
-  } else {
-    // General FIFO payment deleted: mark all invoices for this supplier so stale paid_amount never resurrects
-    rawInvoices.forEach((inv) => {
-      if (inv.supplier_id === payment.supplier_id) {
-        saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, `inv:${inv.id}`);
-        if (inv.invoice_number) {
-          saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, `inv:${inv.invoice_number.trim().toUpperCase()}`);
+    if (!rpcHandledCascade) {
+      if (isValidUuid(paymentId)) {
+        const { data: deletedRows, error: spErr } = await supabase
+          .from("supplier_payments")
+          .delete()
+          .eq("id", paymentId)
+          .select("id");
+        if (spErr && !isMissingTable(spErr)) {
+          return { success: false, error: `Database delete failed: ${spErr.message}` };
+        }
+        if (!spErr && (!Array.isArray(deletedRows) || deletedRows.length === 0)) {
+          const { data: stillExists, error: chkErr } = await supabase
+            .from("supplier_payments")
+            .select("id")
+            .eq("id", paymentId)
+            .maybeSingle();
+          if (chkErr && !isMissingTable(chkErr)) {
+            return { success: false, error: `Could not verify payment deletion: ${chkErr.message}` };
+          }
+          if (stillExists) {
+            return {
+              success: false,
+              error: "Permission denied: Database blocked deletion of this supplier payment (0 rows deleted). Only Super Admin can delete supplier payments.",
+            };
+          }
+        }
+      } else if (payment.payment_number) {
+        const { data: deletedRows, error: spErr } = await supabase
+          .from("supplier_payments")
+          .delete()
+          .eq("payment_number", payment.payment_number)
+          .select("id");
+        if (spErr && !isMissingTable(spErr)) {
+          return { success: false, error: `Database delete failed: ${spErr.message}` };
+        }
+        if (!spErr && (!Array.isArray(deletedRows) || deletedRows.length === 0)) {
+          const { data: stillExists, error: chkErr } = await supabase
+            .from("supplier_payments")
+            .select("id")
+            .eq("payment_number", payment.payment_number)
+            .maybeSingle();
+          if (chkErr && !isMissingTable(chkErr)) {
+            return { success: false, error: `Could not verify payment deletion: ${chkErr.message}` };
+          }
+          if (stillExists) {
+            return {
+              success: false,
+              error: "Permission denied: Database blocked deletion of this supplier payment (0 rows deleted). Only Super Admin can delete supplier payments.",
+            };
+          }
         }
       }
-    });
-  }
 
-  // 3. Remove locally from supplier_payments, stock_transactions (debit notes), and expenses
-  const filtered = payments.filter((p) => p.id !== paymentId);
-  setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, filtered);
-
-  if (isDebitNote && voucherUpper) {
-    const currentTxs = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
-    const remainingTxs = currentTxs.filter((tx) => {
-      const isMatch = String(tx?.reference || "").trim().toUpperCase() === voucherUpper;
-      if (isMatch && tx?.id) {
-        saveDeletedId(STORAGE_KEYS.DELETED_STOCK_TRANSACTIONS, String(tx.id));
+      if (isDebitNote && voucherRef) {
+        const { error: dnTxErr } = await supabase
+          .from("stock_transactions")
+          .delete()
+          .eq("reference", voucherRef);
+        if (dnTxErr && !isMissingTable(dnTxErr)) {
+          console.warn("Debit note stock tx delete error:", dnTxErr.message);
+        }
       }
-      return !isMatch;
-    });
-    if (remainingTxs.length !== currentTxs.length) {
-      setLocalData(STORAGE_KEYS.TRANSACTIONS, remainingTxs, null, true);
     }
-  }
 
-  const exps = getExpenses();
-  const removedExpUuids: string[] = [];
-  const filteredExps = exps.filter((e) => {
-    const isMatch =
-      e.id === legacyExpId ||
-      Boolean(voucherRef && e.category === "Supplier Payment" && matchesExactReferenceToken(e.description, voucherRef));
-    if (isMatch) {
-      saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, String(e.id));
-      if (isValidUuid(e.id)) {
-        removedExpUuids.push(e.id);
+    // 2. Persist targeted tombstones (without flooding tombstone cap with unrelated invoices!)
+    saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, paymentId);
+    if (voucherUpper) {
+      saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, voucherUpper);
+      saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, `sp-ref:${voucherUpper}`);
+      if (isDebitNote) {
+        saveDeletedId(STORAGE_KEYS.DELETED_STOCK_TRANSACTIONS, `ref:${voucherUpper}`);
       }
-      return false;
     }
-    return true;
-  });
-  if (filteredExps.length !== exps.length) {
-    setLocalData(STORAGE_KEYS.EXPENSES, filteredExps);
-    if (removedExpUuids.length > 0) {
-      await supabase
-        .from("expenses")
-        .delete()
-        .in("id", removedExpUuids)
-        .then(undefined, () => {});
+    const legacyExpId = `exp-spay-${paymentId}`;
+    saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, legacyExpId);
+
+    const linkedInvRef = String(payment.invoice_id || payment.chalan_id || "").trim();
+    const rawInvoices = getLocalData<PurchaseInvoice[]>(STORAGE_KEYS.PURCHASE_INVOICES, []);
+    let invoicesTouched = false;
+    const adjustedInvoices = rawInvoices.map((inv) => {
+      const matchesLinked =
+        (linkedInvRef && (inv.id === linkedInvRef || inv.invoice_number === linkedInvRef)) ||
+        (payment.reference_no &&
+          payment.reference_no.trim() !== "" &&
+          (payment.reference_no.trim() === inv.invoice_number.trim() || payment.reference_no.trim() === inv.id));
+      if (matchesLinked) {
+        saveDeletedId(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS, `inv:${inv.id}`);
+        const nextPaid = Math.max(0, r2(Number(inv.paid_amount || 0) - Number(payment.amount || 0)));
+        const nextDue = Math.max(0, r2(Number(inv.total_amount || 0) - nextPaid));
+        invoicesTouched = true;
+        return {
+          ...inv,
+          paid_amount: nextPaid,
+          due_amount: nextDue,
+          status: (nextDue <= 0 && Number(inv.total_amount || 0) > 0 ? "Paid" : nextPaid > 0 ? "Partially Paid" : "Received") as InvoiceStatus,
+        };
+      }
+      return inv;
+    });
+    if (invoicesTouched) {
+      setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, adjustedInvoices, null, true, false);
     }
+
+    // 3. Remove locally from supplier_payments, stock_transactions (debit notes), and expenses
+    const filtered = payments.filter((p) => p.id !== paymentId);
+    setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, filtered);
+
+    if (isDebitNote && voucherUpper) {
+      const currentTxs = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
+      const remainingTxs = currentTxs.filter((tx) => {
+        const isMatch = String(tx?.reference || "").trim().toUpperCase() === voucherUpper;
+        if (isMatch && tx?.id) {
+          saveDeletedId(STORAGE_KEYS.DELETED_STOCK_TRANSACTIONS, String(tx.id));
+        }
+        return !isMatch;
+      });
+      if (remainingTxs.length !== currentTxs.length) {
+        setLocalData(STORAGE_KEYS.TRANSACTIONS, remainingTxs, null, true, false);
+      }
+    }
+
+    const exps = getExpenses();
+    const removedExpUuids: string[] = [];
+    const filteredExps = exps.filter((e) => {
+      const isMatch =
+        e.id === legacyExpId ||
+        Boolean(voucherRef && e.category === "Supplier Payment" && matchesExactReferenceToken(e.description, voucherRef)) ||
+        Boolean(e.notes && String(e.notes).includes(`[SPAY_ID:${paymentId}]`));
+      if (isMatch) {
+        saveDeletedId(STORAGE_KEYS.DELETED_EXPENSES, String(e.id));
+        if (isValidUuid(e.id)) {
+          removedExpUuids.push(e.id);
+        }
+        return false;
+      }
+      return true;
+    });
+    if (filteredExps.length !== exps.length) {
+      setLocalData(STORAGE_KEYS.EXPENSES, filteredExps);
+      if (!rpcHandledCascade && removedExpUuids.length > 0) {
+        const { error: expErr } = await supabase
+          .from("expenses")
+          .delete()
+          .in("id", removedExpUuids);
+        if (expErr && !isMissingTable(expErr)) {
+          console.warn("Linked supplier payment expense delete error:", expErr.message);
+        }
+      }
+    }
+
+    // 4. Recalculate allocations and supplier balances
+    recalculateSupplierBalances();
+
+    logProcurementAudit({
+      action: isDebitNote ? "DELETE_DEBIT_NOTE" : "DELETE_PAYMENT",
+      entity_type: isDebitNote ? "Debit Note" : "Payment",
+      entity_id: payment.id,
+      reference: voucherRef,
+      supplier_name: payment.supplier_name,
+      user: "Admin",
+      details: `Deleted ${isDebitNote ? "Debit Note" : "Payment Voucher"} ${voucherRef} (৳${payment.amount}).`,
+      amount: payment.amount,
+    });
+
+    dispatchGlobalStateUpdate({ type: "supplier_payment_deleted", paymentId });
+    return { success: true };
+  } finally {
+    clearDeleteInFlight("supplier_payments", paymentId);
   }
-
-  // 4. Recalculate allocations and supplier balances (syncs back to Supabase)
-  recalculateSupplierBalances();
-
-  logProcurementAudit({
-    action: isDebitNote ? "DELETE_DEBIT_NOTE" : "DELETE_PAYMENT",
-    entity_type: isDebitNote ? "Debit Note" : "Payment",
-    entity_id: payment.id,
-    reference: voucherRef,
-    supplier_name: payment.supplier_name,
-    user: "Admin",
-    details: `Deleted ${isDebitNote ? "Debit Note" : "Payment Voucher"} ${voucherRef} (৳${payment.amount}).`,
-    amount: payment.amount,
-  });
-
-  dispatchGlobalStateUpdate({ type: "supplier_payment_deleted", paymentId });
-  return { success: true };
 }
 
 /**

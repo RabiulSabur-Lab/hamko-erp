@@ -56,10 +56,9 @@ export function isProtectedAuthStorageKey(key: string): boolean {
 export function isProtectedBusinessStorageKey(key: string): boolean {
   if (!key) return false;
   return (
-    key.startsWith("sales_erp_local_") &&
-    !key.includes("_notifications") &&
-    !key.includes("_deleted_") &&
-    !key.includes("dismissed_")
+    (key.startsWith("sales_erp_local_") && !key.includes("_notifications") && !key.includes("dismissed_")) ||
+    key.includes("_deleted_") ||
+    key === "sales_erp_procurement_audit_logs"
   );
 }
 
@@ -221,12 +220,12 @@ export function cleanupLocalStorage(): StorageCleanupReport {
           }
         }
 
-        // Bound tombstone sets to 200 items max
+        // Bound tombstone sets generously to 1,000 items max with PERMANENT TTL so deleted rows never resurrect
         if (key.includes("_deleted_") || key.includes("dismissed_notifications")) {
           const list = isStorageEnvelope(parsed) ? parsed.data : parsed;
-          if (Array.isArray(list) && list.length > 200) {
-            const trimmed = list.slice(list.length - 200);
-            setItemWithTTL(key, trimmed, TTL.LONG);
+          if (Array.isArray(list) && list.length > 1000) {
+            const trimmed = list.slice(list.length - 1000);
+            setItemWithTTL(key, trimmed, TTL.PERMANENT);
             report.trimmedKeys.push(key);
           }
         }
@@ -269,29 +268,37 @@ export function emergencyStoragePrune(): void {
           }
         }
 
-        // Heavily prune tombstone sets to 50 items in an emergency
+        // Never slash tombstones down to 50/1-day TTL (causes deleted-record resurrection); cap safely at 500 PERMANENT
         if (key.includes("_deleted_")) {
           const list = isStorageEnvelope(parsed) ? parsed.data : parsed;
-          if (Array.isArray(list) && list.length > 50) {
-            setItemWithTTL(key, list.slice(list.length - 50), TTL.SHORT);
+          if (Array.isArray(list) && list.length > 500) {
+            setItemWithTTL(key, list.slice(list.length - 500), TTL.PERMANENT);
           }
           continue;
         }
 
-        // Trim bulky non-catalog historical lists on constrained mobile WebViews so auth tokens & unsynced offline records always survive
+        // Trim ONLY non-ledger bulky caches (notifications, audit logs, stock tx history) — NEVER truncate orders/collections
+        // which are required for lifetime customer balance computation, and always preserve all pending/offline records.
         if (
           key === "sales_erp_local_notifications" ||
           key === "sales_erp_notifications" ||
           key === "sales_erp_procurement_audit_logs" ||
-          key === "sales_erp_local_transactions" ||
-          key === "sales_erp_local_collections" ||
-          key === "sales_erp_local_orders"
+          key === "sales_erp_local_transactions"
         ) {
           const list = isStorageEnvelope(parsed) ? parsed.data : parsed;
-          const cap = key.includes("orders") ? 250 : key.includes("collections") ? 400 : 100;
+          const cap = key.includes("transactions") ? 200 : 100;
           if (Array.isArray(list) && list.length > cap) {
-            const unsynced = list.filter((item: any) => item && (item._unsynced === true || item.is_offline === true));
-            const synced = list.filter((item: any) => !item || (item._unsynced !== true && item.is_offline !== true));
+            const uuidRx = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+            const isUnsyncedItem = (item: any) =>
+              Boolean(
+                item &&
+                  (item._unsynced === true ||
+                    item.is_offline === true ||
+                    item._isPending === true ||
+                    (item.id && !uuidRx.test(String(item.id)))),
+              );
+            const unsynced = list.filter(isUnsyncedItem);
+            const synced = list.filter((item: any) => !isUnsyncedItem(item));
             const trimmed = [...unsynced, ...synced.slice(0, Math.max(20, cap - unsynced.length))];
             window.localStorage.setItem(
               key,

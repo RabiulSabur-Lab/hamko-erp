@@ -74,6 +74,8 @@ import {
   isSettlementDiscountExpense,
   getEffectiveSettlementDiscount,
   isPendingOfflineRecord,
+  isRpcMissingError,
+  isDeleteInFlight,
 } from "@/utils/localStore";
 import { normalizePaymentMethod, triggerGlobalLiveSync, clearCloudPullThrottle } from "@/utils/cloudSync";
 import { CustomerLedgerModal } from "@/components/CustomerLedgerModal";
@@ -244,6 +246,8 @@ export function AccountsPage() {
   const [dialogType, setDialogType] = useState<"collection" | "expense">("collection");
   const [form, setForm] = useState<any>({});
   const [saving, setSaving] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const loadVersionRef = useRef(0);
 
   // Tab-level date range filter states
   const [colStartDate, setColStartDate] = useState("");
@@ -342,7 +346,7 @@ export function AccountsPage() {
   const mountedRef = useRef(true);
 
   const loadAccountsData = useCallback(async (isManual = false) => {
-    mountedRef.current = true;
+    const myVersion = ++loadVersionRef.current;
     if (isManual) {
       setLoading(true);
     }
@@ -378,7 +382,7 @@ export function AccountsPage() {
         ]),
         timeoutPromise,
       ]);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
 
       const activeProfile = profileRef.current;
       // Build enriched user lookup map from database query, officers list, and collections
@@ -428,13 +432,18 @@ export function AccountsPage() {
       const deletedColIds = getDeletedIds(STORAGE_KEYS.DELETED_COLLECTIONS);
       let remoteCols: Collection[] | null = null;
 
-      if (!colRes.error && Array.isArray(colRes.data) && colRes.data.length > 0) {
-        remoteCols = (colRes.data as Collection[]).filter((c: any) => !deletedColIds.has(c.id));
-      } else {
+      if (!colRes.error && Array.isArray(colRes.data)) {
+        remoteCols = (colRes.data as Collection[]).filter(
+          (c: any) => !deletedColIds.has(c.id) && !isDeleteInFlight("collections", c.id)
+        );
+      } else if (colRes.error) {
         try {
           const fallbackRes = await supabase.from("collections").select("*").order("collection_date", { ascending: false });
+          if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
           if (!fallbackRes.error && Array.isArray(fallbackRes.data)) {
-            remoteCols = (fallbackRes.data as Collection[]).filter((c: any) => !deletedColIds.has(c.id));
+            remoteCols = (fallbackRes.data as Collection[]).filter(
+              (c: any) => !deletedColIds.has(c.id) && !isDeleteInFlight("collections", c.id)
+            );
           }
         } catch (fbErr) {
           console.warn("Fallback collections fetch notice:", fbErr);
@@ -444,12 +453,16 @@ export function AccountsPage() {
       const deletedCustIds = getDeletedIds(STORAGE_KEYS.DELETED_CUSTOMERS);
       const deletedOrdIds = getDeletedIds(STORAGE_KEYS.DELETED_ORDERS);
       const allCustomers: Customer[] = (!cRes.error && Array.isArray(cRes.data))
-        ? (cRes.data as Customer[]).filter((c: any) => !deletedCustIds.has(String(c.id)))
+        ? (cRes.data as Customer[]).filter(
+            (c: any) => !deletedCustIds.has(String(c.id)) && !isDeleteInFlight("customers", c.id)
+          )
         : [];
 
       let allOrders: Order[] = [];
       if (!oRes.error && Array.isArray(oRes.data)) {
-        allOrders = (oRes.data as unknown as Order[]).filter((o: any) => !deletedOrdIds.has(String(o.id)));
+        allOrders = (oRes.data as unknown as Order[]).filter(
+          (o: any) => !deletedOrdIds.has(String(o.id)) && !isDeleteInFlight("orders", o.id)
+        );
       }
 
       if (remoteCols !== null) {
@@ -479,8 +492,12 @@ export function AccountsPage() {
 
       const deletedExpIds = getDeletedIds(STORAGE_KEYS.DELETED_EXPENSES);
       if (!expRes.error && Array.isArray(expRes.data)) {
+        // Pure silent in-memory merge during reads (NEVER fire Supabase upserts or broadcasts from a read!)
         const finalExps = syncSupplierPaymentsToExpenses(
-          (expRes.data as Expense[]).filter((e: any) => !deletedExpIds.has(String(e.id)))
+          (expRes.data as Expense[]).filter(
+            (e: any) => !deletedExpIds.has(String(e.id)) && !isDeleteInFlight("expenses", e.id)
+          ),
+          { silent: true, skipCloudWrite: true }
         );
         setExpenses(finalExps);
       }
@@ -496,18 +513,18 @@ export function AccountsPage() {
         toast.success(lang === "bn" ? "অ্যাকাউন্টস ডাটা সফলভাবে সিন্ক হয়েছে" : "Accounts data synchronized with cloud");
       }
     } catch (err: any) {
+      if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
       console.warn("Accounts fetch notice:", err);
       setIsOfflineMode(true);
       if (isManual) {
         toast.error(err?.message || "Error synchronizing accounts data. Showing cached state.");
       }
     } finally {
-      if (mountedRef.current) setLoading(false);
+      if (mountedRef.current && myVersion === loadVersionRef.current) setLoading(false);
     }
-  }, [lang]);
+  }, [lang, isManagerOrAdmin]);
 
   useAutoSync(() => {
-    mountedRef.current = true;
     void loadAccountsData(false);
   });
 
@@ -532,11 +549,11 @@ export function AccountsPage() {
       if (realtimeTimer) clearTimeout(realtimeTimer);
       realtimeTimer = setTimeout(() => {
         if (mountedRef.current) void loadAccountsData();
-      }, 400);
+      }, 450);
     };
 
     const accChannel = supabase
-      .channel("accounts-page-realtime")
+      .channel(`accounts-page-realtime-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
       .on("postgres_changes", { event: "*", schema: "public", table: "collections" }, scheduleAccountsReload)
       .on("postgres_changes", { event: "*", schema: "public", table: "expenses" }, scheduleAccountsReload)
       .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, scheduleAccountsReload)
@@ -549,7 +566,13 @@ export function AccountsPage() {
       if (realtimeTimer) clearTimeout(realtimeTimer);
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
-      supabase.removeChannel(accChannel);
+      try {
+        if (accChannel && supabase?.removeChannel) {
+          supabase.removeChannel(accChannel);
+        }
+      } catch {
+        // ignore channel cleanup error
+      }
     };
   }, [loadAccountsData]);
 
@@ -820,36 +843,25 @@ export function AccountsPage() {
         let rpcHandledBalances = false;
         let lastDbError: string | null = null;
 
-        try {
-          const { data: rpcData, error: rpcError } = await supabase.rpc("record_collection", {
-            p_collection_number: colNum,
-            p_customer_id: form.customer_id,
-            p_order_id: form.order_id || null,
-            p_amount: amt,
-            p_payment_method: normalizedMethod,
-            p_collection_date: normalizedColIso.slice(0, 10),
-            p_collected_by: profile?.id || user?.id || null,
-            p_notes: finalNotes || form.notes?.trim() || "",
-          });
-          const resolvedRpcId = rpcData?.collection?.id || rpcData?.id;
-          if (!rpcError && resolvedRpcId) {
-            savedId = String(resolvedRpcId);
-            rpcHandledBalances = true;
-          } else if (rpcError) {
-            lastDbError = rpcError.message;
-            const code = String(rpcError.code || "");
-            if (code === "42501" || code === "22023" || code === "P0002") {
-              toast.error(`Collection rejected: ${rpcError.message}`);
-              return;
-            }
-            console.warn("RPC record_collection notice, falling back to direct table insert:", rpcError.message);
-          }
-        } catch (rpcEx: any) {
-          lastDbError = rpcEx?.message || "RPC error";
-          console.warn("RPC record_collection exception, falling back to direct table insert:", rpcEx);
-        }
-
-        if (!savedId) {
+        const { data: rpcData, error: rpcError } = await supabase.rpc("record_collection", {
+          p_collection_number: colNum,
+          p_customer_id: form.customer_id,
+          p_order_id: form.order_id || null,
+          p_amount: amt,
+          p_payment_method: normalizedMethod,
+          p_collection_date: normalizedColIso.slice(0, 10),
+          p_collected_by: profile?.id || user?.id || null,
+          p_notes: finalNotes || form.notes?.trim() || "",
+        });
+        const resolvedRpcId = (rpcData as any)?.collection?.id || (rpcData as any)?.id;
+        if (!rpcError && resolvedRpcId) {
+          savedId = String(resolvedRpcId);
+          rpcHandledBalances = true;
+        } else if (rpcError && !isRpcMissingError(rpcError)) {
+          // NEVER fall back on network/timeout/permission errors (prevents duplicate inserts!)
+          toast.error(`Collection rejected: ${rpcError.message}`);
+          return;
+        } else if (rpcError && isRpcMissingError(rpcError)) {
           const cleanCol = sanitizeCollectionPayload(collectionPayload, true);
           const { data, error: insertError } = await executeWithSchemaResilience("collections", cleanCol, (p) =>
             supabase.from("collections").insert(p).select().single(),
@@ -908,11 +920,12 @@ export function AccountsPage() {
           is_offline: false,
         };
 
-        const nextCollectionsList = deduplicateCollections([newCollection, ...getCollections().filter((c) => c.id !== savedId)]);
-        saveCollections(nextCollectionsList);
+        const nextCollectionsList = deduplicateCollections([newCollection, ...collections.filter((c) => c.id !== savedId)]);
+        saveCollections(deduplicateCollections([newCollection, ...getCollections().filter((c) => c.id !== savedId)]));
         setCollections(nextCollectionsList);
 
         // 3. Recalculate customer balance using the CONFIRMED post-save collections list & sync to Supabase
+        const secondaryErrors: string[] = [];
         if (form.customer_id) {
           const res = updateCustomerBalance(form.customer_id, orders, nextCollectionsList);
           const updatedCustDue = res.currentDue;
@@ -929,7 +942,8 @@ export function AccountsPage() {
               current_due: updatedCustDue,
               due_status: updatedCustStatus,
             });
-            await supabase.from("customers").update(cleanCust).eq("id", customer.id);
+            const { error: custErr } = await supabase.from("customers").update(cleanCust).eq("id", customer.id);
+            if (custErr) secondaryErrors.push(`customer due sync: ${custErr.message}`);
           }
         }
 
@@ -954,13 +968,17 @@ export function AccountsPage() {
               due_amount: newDue,
               payment_status: newStatus,
             });
-            await supabase.from("orders").update(cleanOrd).eq("id", order.id);
+            const { error: ordErr } = await supabase.from("orders").update(cleanOrd).eq("id", order.id);
+            if (ordErr) secondaryErrors.push(`order balance sync: ${ordErr.message}`);
           }
         }
 
-        toast.success(t("created"));
+        if (secondaryErrors.length > 0) {
+          toast.warning(`Collection recorded, but balance sync reported an issue (${secondaryErrors.join("; ")}).`);
+        } else {
+          toast.success(t("created"));
+        }
         setDialogOpen(false);
-        window.dispatchEvent(new Event("sales_erp_storage_update"));
         dispatchGlobalStateUpdate({ customerId: form.customer_id, type: "collection_created" });
       } catch (e: any) { toast.error(e.message); } finally { setSaving(false); }
     } else {
@@ -1014,6 +1032,7 @@ export function AccountsPage() {
   }
 
   const handleDeleteCollection = async (id: string) => {
+    if (deletingId) return;
     const target = collections.find((c) => String(c.id) === String(id)) || getCollections().find((c) => String(c.id) === String(id));
 
     if (target && !canModifyCollection(target)) {
@@ -1037,112 +1056,133 @@ export function AccountsPage() {
       return;
     }
 
-    // 1. Verify deletion in Supabase FIRST before mutating local state or parent order totals
-    const delRes = await deleteCollectionVerified(id, collections);
-    if (!delRes.success) {
-      toast.error(delRes.error || "Failed to delete collection from database.");
-      return;
-    }
-
-    const updatedCollections = delRes.collections;
-    setCollections([...updatedCollections]);
-
-    // 2. Synchronously compute and persist parent order paid/due reversal (fixes React 18 batching race)
-    let updatedOrdersSnapshot: Order[] | undefined = undefined;
-    if (target?.order_id) {
-      let baseOrder: Partial<Order> | null =
-        orders.find((ord) => String(ord.id) === String(target.order_id)) ||
-        getOrders().find((ord) => String(ord.id) === String(target.order_id)) ||
-        null;
-
-      // Prefer live DB parent order totals when online so concurrent payments are respected
-      try {
-        const { data: liveOrd, error: liveErr } = await supabase
-          .from("orders")
-          .select("id, total_amount, paid_amount, due_amount, status")
-          .eq("id", target.order_id)
-          .maybeSingle();
-        if (!liveErr && liveOrd) {
-          baseOrder = { ...(baseOrder || {}), ...(liveOrd as any) };
-        }
-      } catch {
-        // Fallback to local snapshot when offline
+    setDeletingId(id);
+    try {
+      // 1. Verify deletion in Supabase FIRST (atomic delete_collection_atomic RPC when deployed)
+      const delRes = await deleteCollectionVerified(id, collections);
+      if (!delRes.success) {
+        toast.error(delRes.error || "Failed to delete collection from database.");
+        return;
       }
 
-      if (baseOrder) {
-        const orderTotal = Number(baseOrder.total_amount || 0);
-        const currentPaid = Number(baseOrder.paid_amount || 0);
-        const targetCredit = r2(Number(target.amount || 0) + getEffectiveSettlementDiscount(target));
-        const nextOrderPaid = Math.max(0, r2(currentPaid - targetCredit));
-        const nextOrderDue = Math.max(0, r2(orderTotal - nextOrderPaid));
-        const nextOrderStatus: "Unpaid" | "Partial" | "Paid" =
-          nextOrderPaid <= 0 ? "Unpaid" : nextOrderDue <= 0 ? "Paid" : "Partial";
-        const nowIso = new Date().toISOString();
-        const nowTs = Date.now();
+      const updatedCollections = delRes.collections;
+      setCollections([...updatedCollections]);
+      const rpcHandledBalances = Boolean((delRes as any).rpcHandledBalances);
 
-        const { error: ordUpdateErr } = await supabase
-          .from("orders")
-          .update({
-            paid_amount: nextOrderPaid,
-            due_amount: nextOrderDue,
-            payment_status: nextOrderStatus,
-            updated_at: nowIso,
-          })
-          .eq("id", target.order_id);
+      // 2. Synchronously compute and persist parent order paid/due reversal
+      let updatedOrdersSnapshot: Order[] | undefined = undefined;
+      let orderSyncFailed = false;
+      if (target?.order_id) {
+        let baseOrder: Partial<Order> | null =
+          orders.find((ord) => String(ord.id) === String(target.order_id)) ||
+          getOrders().find((ord) => String(ord.id) === String(target.order_id)) ||
+          null;
 
-        if (ordUpdateErr) {
-          console.error("Supabase order paid/due revert error:", ordUpdateErr.message);
-          toast.error(`Collection deleted, but parent order balance sync failed: ${ordUpdateErr.message}`);
+        try {
+          const { data: liveOrd, error: liveErr } = await supabase
+            .from("orders")
+            .select("id, total_amount, paid_amount, due_amount, payment_status, status")
+            .eq("id", target.order_id)
+            .maybeSingle();
+          if (!liveErr && liveOrd) {
+            baseOrder = { ...(baseOrder || {}), ...(liveOrd as any) };
+          }
+        } catch {
+          // Fallback to local snapshot when offline
         }
 
-        const currentOrdersList = getOrders();
-        updatedOrdersSnapshot = currentOrdersList.map((ord) =>
-          String(ord.id) === String(target.order_id)
-            ? {
-                ...ord,
+        if (baseOrder) {
+          const orderTotal = Number(baseOrder.total_amount || 0);
+          const currentPaid = Number(baseOrder.paid_amount || 0);
+          const targetCredit = r2(Number(target.amount || 0) + getEffectiveSettlementDiscount(target));
+          // When RPC already reversed paid/due in DB, `liveOrd` reflects the authoritative post-delete paid/due
+          const nextOrderPaid = rpcHandledBalances ? Math.max(0, r2(currentPaid)) : Math.max(0, r2(currentPaid - targetCredit));
+          const nextOrderDue = rpcHandledBalances
+            ? Math.max(0, r2(Number(baseOrder.due_amount ?? Math.max(0, orderTotal - nextOrderPaid))))
+            : Math.max(0, r2(orderTotal - nextOrderPaid));
+          const nextOrderStatus: "Unpaid" | "Partial" | "Paid" =
+            nextOrderPaid <= 0 ? "Unpaid" : nextOrderDue <= 0 ? "Paid" : "Partial";
+          const nowIso = new Date().toISOString();
+          const nowTs = Date.now();
+
+          if (!rpcHandledBalances) {
+            const { error: ordUpdateErr } = await supabase
+              .from("orders")
+              .update({
                 paid_amount: nextOrderPaid,
                 due_amount: nextOrderDue,
-                payment_status: nextOrderStatus as any,
+                payment_status: nextOrderStatus,
                 updated_at: nowIso,
-                _modifiedAt: nowTs,
-              }
-            : ord
-        );
-        saveOrders(updatedOrdersSnapshot);
-        setOrders((prev) =>
-          prev.map((ord) =>
-            String(ord.id) === String(target.order_id)
-              ? {
-                  ...ord,
-                  paid_amount: nextOrderPaid,
-                  due_amount: nextOrderDue,
-                  payment_status: nextOrderStatus as any,
-                  updated_at: nowIso,
-                  _modifiedAt: nowTs,
-                }
-              : ord
+              })
+              .eq("id", target.order_id);
+
+            if (ordUpdateErr) {
+              orderSyncFailed = true;
+              console.error("Supabase order paid/due revert error:", ordUpdateErr.message);
+              toast.error(`Collection deleted, but parent order balance sync failed: ${ordUpdateErr.message}. Refreshing authoritative data...`);
+              void loadAccountsData(false);
+            }
+          }
+
+          if (!orderSyncFailed) {
+            const currentOrdersList = getOrders();
+            updatedOrdersSnapshot = currentOrdersList.map((ord) =>
+              String(ord.id) === String(target.order_id)
+                ? {
+                    ...ord,
+                    paid_amount: nextOrderPaid,
+                    due_amount: nextOrderDue,
+                    payment_status: nextOrderStatus as any,
+                    updated_at: nowIso,
+                    _modifiedAt: nowTs,
+                  }
+                : ord
+            );
+            saveOrders(updatedOrdersSnapshot);
+            setOrders((prev) =>
+              prev.map((ord) =>
+                String(ord.id) === String(target.order_id)
+                  ? {
+                      ...ord,
+                      paid_amount: nextOrderPaid,
+                      due_amount: nextOrderDue,
+                      payment_status: nextOrderStatus as any,
+                      updated_at: nowIso,
+                      _modifiedAt: nowTs,
+                    }
+                  : ord
+              )
+            );
+          }
+        }
+      }
+
+      // 3. Recalculate & persist customer ledger ONCE with confirmed state
+      if (target?.customer_id && !orderSyncFailed) {
+        const recalc = recalculateCustomerLedger(target.customer_id, updatedOrdersSnapshot, updatedCollections, { persist: true });
+        setCustomers((prev) =>
+          prev.map((c) =>
+            String(c.id) === String(target.customer_id)
+              ? { ...c, current_due: recalc.currentDue, due_status: recalc.dueStatus as any }
+              : c
           )
         );
       }
+      if (!orderSyncFailed) {
+        toast.success(t("deleted"));
+      }
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to delete collection.");
+      void loadAccountsData(false);
+    } finally {
+      setDeletingId(null);
     }
-
-    // 3. Recalculate & persist customer ledger ONCE with confirmed state
-    if (target?.customer_id) {
-      const recalc = recalculateCustomerLedger(target.customer_id, updatedOrdersSnapshot, updatedCollections, { persist: true });
-      setCustomers((prev) =>
-        prev.map((c) =>
-          String(c.id) === String(target.customer_id)
-            ? { ...c, current_due: recalc.currentDue, due_status: recalc.dueStatus as any }
-            : c
-        )
-      );
-    }
-    toast.success(t("deleted"));
   };
 
   const removeCollection = (c: Collection) => handleDeleteCollection(c.id);
 
   const handleDeleteExpense = async (id: string) => {
+    if (deletingId) return;
     if (!isManagerOrAdmin) {
       toast.error("Permission denied: Only Administrators, Managers, or Accountants can delete expenses.");
       return;
@@ -1150,13 +1190,20 @@ export function AccountsPage() {
     if (!window.confirm(t("confirmDelete") || "Are you sure you want to delete this expense?")) {
       return;
     }
-    const delRes = await deleteExpenseVerified(id, expenses);
-    if (!delRes.success) {
-      toast.error(delRes.error || "Failed to delete expense from database.");
-      return;
+    setDeletingId(id);
+    try {
+      const delRes = await deleteExpenseVerified(id, expenses);
+      if (!delRes.success) {
+        toast.error(delRes.error || "Failed to delete expense from database.");
+        return;
+      }
+      setExpenses([...delRes.expenses]);
+      toast.success(t("deleted"));
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to delete expense.");
+    } finally {
+      setDeletingId(null);
     }
-    setExpenses([...delRes.expenses]);
-    toast.success(t("deleted"));
   };
 
   const removeExpense = (e: Expense) => handleDeleteExpense(e.id);

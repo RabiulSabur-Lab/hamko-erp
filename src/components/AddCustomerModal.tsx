@@ -641,21 +641,75 @@ export function AddCustomerModal({
           finalStatus
         );
 
-        const updatedRecord: Customer = {
+        // Compute authoritative current due BEFORE mutating local caches (respecting opening_balance delta)
+        const recomputedLedger = getCustomerLedgerDetails(customerId, undefined, undefined, { persist: false });
+        const openingDelta = r2(Number(payload.opening_balance ?? 0) - Number(customer.opening_balance ?? 0));
+        const baseBalance = Number(
+          (recomputedLedger as any).closingBalance ??
+            (recomputedLedger as any).balance ??
+            recomputedLedger.currentDue ??
+            payload.current_due ??
+            0
+        );
+        const authoritativeCurrentDue = Math.max(0, r2(baseBalance + openingDelta));
+        const authoritativeDueStatus: "Clear" | "Partial" | "Overdue" =
+          authoritativeCurrentDue > 0 ? "Partial" : "Clear";
+
+        // 1. Authoritative Supabase persistence FIRST (with .select("id") to catch silent 0-row RLS denials)
+        const validCustType = ["Dealer", "Retailer", "Wholesale"].includes(String(payload.customer_type || ""))
+          ? String(payload.customer_type)
+          : "Retailer";
+        const nowIso = new Date().toISOString();
+
+        const supabasePayload: Record<string, any> = {
+          name: outletName,
+          customer_type: validCustType,
+          contact_person: payload.contact_person || null,
+          phone: payload.phone || null,
+          address: payload.address || null,
+          city: finalArea || null,
+          trade_license_number: payload.trade_license_number || null,
+          opening_balance: Number(payload.opening_balance ?? 0),
+          current_due: authoritativeCurrentDue,
+          due_status: authoritativeDueStatus,
+          notes: combinedNotes,
+          latitude: payload.latitude ?? null,
+          longitude: payload.longitude ?? null,
+          is_active: finalIsActive,
+          updated_at: nowIso,
+        };
+
+        const cleanPayload = sanitizeCustomerPayload(supabasePayload);
+        const res = await executeWithSchemaResilience("customers", cleanPayload, (p) =>
+          supabase.from("customers").update(p).eq("id", customer.id).select("id"),
+        );
+
+        if (res.error) {
+          toast.error("Failed to update outlet in database: " + res.error.message);
+          return;
+        }
+        if (!Array.isArray(res.data) || res.data.length === 0) {
+          toast.error("Update blocked by database permissions or outlet no longer exists (0 rows updated).");
+          return;
+        }
+
+        // 2. Confirmed in Supabase: persist synced customer + silently cascade to local caches
+        const finalRecord: Customer = {
           ...customer,
           ...payload,
+          current_due: authoritativeCurrentDue,
+          due_status: authoritativeDueStatus,
           status: finalStatus,
           is_active: finalIsActive,
-          updated_at: new Date().toISOString(),
-          _unsynced: true,
+          updated_at: nowIso,
+          _unsynced: false,
           _modifiedAt: Date.now(),
-          is_offline: true,
+          is_offline: false,
         } as Customer;
 
-        // 1. Optimistic Local Store update (skipCloudSync avoids racing an unencoded upsert before our awaited update)
-        saveCustomer(updatedRecord, { skipCloudSync: true });
+        saveCustomer(finalRecord, { skipCloudSync: true });
 
-        // 2. Cascade update to orders (STORAGE_KEYS.ORDERS)
+        // Cascade update to cached orders (silent so only one global update fires at the end)
         const allOrders = getOrders();
         let ordersChanged = false;
         const cascadedOrders = allOrders.map((o: any) => {
@@ -683,10 +737,10 @@ export function AddCustomerModal({
           return o;
         });
         if (ordersChanged) {
-          setLocalData(STORAGE_KEYS.ORDERS, cascadedOrders);
+          setLocalData(STORAGE_KEYS.ORDERS, cascadedOrders, null, true, false);
         }
 
-        // 3. Cascade update to collections (STORAGE_KEYS.COLLECTIONS)
+        // Cascade update to cached collections
         const allCols = getCollections();
         let colsChanged = false;
         const cascadedCols = allCols.map((col: any) => {
@@ -710,10 +764,10 @@ export function AddCustomerModal({
           return col;
         });
         if (colsChanged) {
-          setLocalData(STORAGE_KEYS.COLLECTIONS, cascadedCols);
+          setLocalData(STORAGE_KEYS.COLLECTIONS, cascadedCols, null, true, false);
         }
 
-        // 4. Cascade update to route plans
+        // Cascade update to cached route plans & await cloud route_plan sync
         const allRoutes = getLocalData<any>(STORAGE_KEYS.ROUTE_PLAN);
         if (Array.isArray(allRoutes) && allRoutes.length > 0) {
           let routesChanged = false;
@@ -732,77 +786,21 @@ export function AddCustomerModal({
             return r;
           });
           if (routesChanged) {
-            setLocalData(STORAGE_KEYS.ROUTE_PLAN, cascadedRoutes);
-            void supabase.from("route_plan").upsert({
-              customer_id: customerId,
-              notes: `${outletName} (${finalArea || ""})`,
-            }, { onConflict: "customer_id" });
-          }
-        }
-
-        // Recalculate customer ledger to ensure due reflects opening balance + orders - collections (CRUD-05: never overwrite with stale form due)
-        const recomputedLedger = getCustomerLedgerDetails(customerId, undefined, undefined, { persist: true });
-        const authoritativeCurrentDue = r2(Number(recomputedLedger.currentDue ?? payload.current_due ?? 0));
-        const authoritativeDueStatus: "Clear" | "Partial" | "Overdue" =
-          authoritativeCurrentDue > 0 ? "Partial" : "Clear";
-
-        // 5. Remote Supabase persistence BEFORE invoking onSaved/loadData so cloud sync never races with stale notes
-        let finalRecord: Customer = {
-          ...updatedRecord,
-          current_due: authoritativeCurrentDue,
-          due_status: authoritativeDueStatus,
-        };
-        try {
-          const validCustType = ["Dealer", "Retailer", "Wholesale"].includes(String(payload.customer_type || ""))
-            ? String(payload.customer_type)
-            : "Retailer";
-
-          // Standard Supabase customers table columns (is_active is boolean; notes holds metadata tags incl. Security Cheque)
-          const supabasePayload: Record<string, any> = {
-            name: outletName,
-            customer_type: validCustType,
-            contact_person: payload.contact_person || null,
-            phone: payload.phone || null,
-            address: payload.address || null,
-            city: finalArea || null,
-            trade_license_number: payload.trade_license_number || null,
-            opening_balance: Number(payload.opening_balance ?? 0),
-            current_due: authoritativeCurrentDue,
-            due_status: authoritativeDueStatus,
-            notes: combinedNotes,
-            latitude: payload.latitude ?? null,
-            longitude: payload.longitude ?? null,
-            is_active: finalIsActive,
-            updated_at: new Date().toISOString(),
-          };
-
-          const cleanPayload = sanitizeCustomerPayload(supabasePayload);
-          const res = await executeWithSchemaResilience("customers", cleanPayload, (p) =>
-            supabase.from("customers").update(p).eq("id", customer.id),
-          );
-
-          if (res.error) {
-            console.warn("Failed to update customer remotely (retained locally with unsynced protection):", res.error.message);
-            saveCustomer({ id: customer.id, is_offline: true, _unsynced: true, _modifiedAt: Date.now() }, { skipCloudSync: true });
-            toast.warning("Saved locally (cloud sync retry pending): " + res.error.message);
-          } else {
-            finalRecord = {
-              ...updatedRecord,
-              is_offline: false,
-              _unsynced: false,
-              _modifiedAt: Date.now(),
-            };
-            saveCustomer(
-              { id: customer.id, is_offline: false, _unsynced: false, _modifiedAt: Date.now() },
-              { skipCloudSync: true },
+            setLocalData(STORAGE_KEYS.ROUTE_PLAN, cascadedRoutes, null, true, false);
+            const { error: routeErr } = await supabase.from("route_plan").upsert(
+              {
+                customer_id: customerId,
+                notes: `${outletName} (${finalArea || ""})`,
+              },
+              { onConflict: "customer_id" }
             );
-            toast.success(t("updated") || "Outlet updated successfully");
+            if (routeErr) {
+              console.warn("Non-critical route_plan metadata sync notice:", routeErr.message);
+            }
           }
-        } catch (err: any) {
-          saveCustomer({ id: customer.id, is_offline: true, _unsynced: true, _modifiedAt: Date.now() }, { skipCloudSync: true });
-          toast.warning("Saved locally (offline): " + (err?.message || "Will sync when back online"));
         }
 
+        toast.success(t("updated") || "Outlet updated successfully");
         dispatchGlobalStateUpdate({ customerId, type: "customer_updated" });
         onSaved?.(finalRecord);
         onClose();
@@ -891,7 +889,6 @@ export function AddCustomerModal({
         } as Customer;
 
         saveCustomer(newRecord, { skipCloudSync: true });
-        window.dispatchEvent(new CustomEvent("sales_erp_storage_update", { detail: { customer: newRecord } }));
         dispatchGlobalStateUpdate({ customerId: remoteCustomer.id, type: "customer_created" });
         toast.success(t("created") || "Outlet created successfully");
         onSaved?.(newRecord);

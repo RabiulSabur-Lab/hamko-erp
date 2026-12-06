@@ -79,6 +79,7 @@ export function EveningHandoverModal({
   const targetOfficerName = String(profile?.full_name || "").toLowerCase().trim();
 
   const [dbPendingHandovers, setDbPendingHandovers] = useState<HandoverRecord[]>([]);
+  const [remoteHandoversLoaded, setRemoteHandoversLoaded] = useState(false);
 
   // 1. Gather all un-handed-over collections from today (Asia/Dhaka +06:00) strictly isolated to the target officer
   //    CALC-19: Also cross-check all PENDING_VERIFICATION / VERIFIED handovers' collection_ids so zero collections are double-counted
@@ -171,6 +172,7 @@ export function EveningHandoverModal({
   useEffect(() => {
     if (!open) {
       setDbPendingHandovers([]);
+      setRemoteHandoversLoaded(false);
       return;
     }
     let isMounted = true;
@@ -185,11 +187,16 @@ export function EveningHandoverModal({
       : null;
 
     if (scopedQuery) {
-      void scopedQuery.then(({ data, error }) => {
-        if (!error && Array.isArray(data) && isMounted) {
-          setDbPendingHandovers(data as HandoverRecord[]);
-        }
-      });
+      Promise.resolve(scopedQuery)
+        .then(({ data, error }) => {
+          if (!isMounted) return;
+          if (!error && Array.isArray(data)) {
+            setDbPendingHandovers(data as HandoverRecord[]);
+            setRemoteHandoversLoaded(true);
+            setLocalData(STORAGE_KEYS.HANDOVERS, data as HandoverRecord[], null, true, false);
+          }
+        })
+        .catch(() => {});
     }
     return () => {
       isMounted = false;
@@ -200,10 +207,11 @@ export function EveningHandoverModal({
   const pendingHandovers: HandoverRecord[] = useMemo(() => {
     if (!canVerifyHandover) return [];
     const pendingRemote = dbPendingHandovers.filter((h) => h.status === "PENDING_VERIFICATION");
+    if (remoteHandoversLoaded) return pendingRemote;
     if (pendingRemote.length > 0) return pendingRemote;
     const records = getLocalData<HandoverRecord[]>(STORAGE_KEYS.HANDOVERS, []);
     return records.filter((h) => h.status === "PENDING_VERIFICATION");
-  }, [dbPendingHandovers, open, generatedSlip, canVerifyHandover]);
+  }, [dbPendingHandovers, remoteHandoversLoaded, open, generatedSlip, canVerifyHandover]);
 
   // Generate a clean 4-digit PIN using crypto RNG when available
   function generate4DigitPin(): string {
@@ -267,14 +275,10 @@ export function EveningHandoverModal({
         collection_ids: newHandover.collection_ids,
       });
 
-      const isHandoverTableCacheNotice =
-        hoErr &&
-        (hoErr.code === "PGRST205" ||
-          hoErr.code === "42P01" ||
-          String(hoErr.message || "").toLowerCase().includes("schema cache") ||
-          String(hoErr.message || "").toLowerCase().includes("does not exist"));
+      const isMissingHandoverTable =
+        hoErr && (hoErr.code === "PGRST205" || hoErr.code === "42P01");
 
-      if (hoErr && !isHandoverTableCacheNotice) {
+      if (hoErr && !isMissingHandoverTable) {
         toast.error(`Database handover record error: ${hoErr.message}`);
         return;
       }
@@ -305,6 +309,8 @@ export function EveningHandoverModal({
         setDbPendingHandovers((prev) => [newHandover, ...prev]);
       }
       toast.success("Day-end closing completed! Handover slip & PIN generated.");
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to generate handover slip");
     } finally {
       setSubmittingSlip(false);
     }
@@ -645,7 +651,7 @@ export function EveningHandoverModal({
                         bodyPrintClass: "printing-handover",
                         orientation: "portrait",
                         title: `Cash Handover Slip ${generatedSlip.handover_number}`,
-                      })
+                      }).catch((err: any) => toast.error(err?.message || "Failed to print handover slip"))
                     }
                     className="gap-1.5 text-xs"
                   >

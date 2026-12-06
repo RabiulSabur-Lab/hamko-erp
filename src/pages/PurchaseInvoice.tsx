@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -14,15 +14,17 @@ import { firstPositivePrice } from "@/utils/productUtils";
 import { useRouter } from "@/router";
 import { toast } from "sonner";
 import { supabase } from "@/lib/supabase";
-import { generateUuid } from "@/lib/payloadSanitizer";
+import { generateUuid, sanitizeSupplierPayload, executeWithSchemaResilience } from "@/lib/payloadSanitizer";
 import {
   getSuppliers,
   saveSupplier,
   savePurchaseInvoice,
   getProducts,
+  getDeletedIds,
   setLocalData,
   STORAGE_KEYS,
   r2,
+  isRpcMissingError,
   type Supplier,
   type Product,
   type PurchaseInvoiceItem,
@@ -78,6 +80,8 @@ export function PurchaseInvoice() {
   const [newSupplierName, setNewSupplierName] = useState<string>("");
   const [newSupplierPhone, setNewSupplierPhone] = useState<string>("");
   const [newSupplierAddress, setNewSupplierAddress] = useState<string>("");
+  const [creatingSupplier, setCreatingSupplier] = useState<boolean>(false);
+  const fetchVersionRef = useRef(0);
 
   // Line Items State
   const [items, setItems] = useState<PurchaseItemRow[]>([
@@ -91,41 +95,54 @@ export function PurchaseInvoice() {
 
   useEffect(() => {
     let mounted = true;
+    let storageTimer: ReturnType<typeof setTimeout> | null = null;
 
     const fetchLive = async () => {
+      const myVersion = ++fetchVersionRef.current;
       try {
         const [supRes, prodRes] = await Promise.all([
           supabase.from("suppliers").select("*").order("name"),
           supabase.from("products").select("*").order("name"),
         ]);
-        if (!mounted) return;
-        if (supRes.data && Array.isArray(supRes.data) && supRes.data.length > 0) {
-          setSuppliers(supRes.data as Supplier[]);
-          const hamko = (supRes.data as Supplier[]).find((s) => s.name.toLowerCase().includes("hamko")) || supRes.data[0];
+        if (!mounted || myVersion !== fetchVersionRef.current) return;
+        const deletedSupIds = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIERS);
+        const deletedProdIds = getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS);
+
+        if (!supRes.error && Array.isArray(supRes.data)) {
+          const filteredSups = (supRes.data as Supplier[]).filter((s) => !deletedSupIds.has(String(s.id)));
+          setSuppliers(filteredSups.length > 0 ? filteredSups : getSuppliers());
+          const hamko = filteredSups.find((s) => s.name.toLowerCase().includes("hamko")) || filteredSups[0];
           if (hamko) {
             setSupplierId((prev) => prev || hamko.id);
           }
         } else {
           setSuppliers(getSuppliers());
         }
-        if (prodRes.data && Array.isArray(prodRes.data) && prodRes.data.length > 0) {
-          setProducts(prodRes.data as Product[]);
+        if (!prodRes.error && Array.isArray(prodRes.data)) {
+          const filteredProds = (prodRes.data as Product[]).filter(
+            (p) => !deletedProdIds.has(String(p.id)) && p.is_active !== false
+          );
+          setProducts(filteredProds);
         } else {
           setProducts(getProducts());
         }
       } catch {
-        if (mounted) {
+        if (mounted && myVersion === fetchVersionRef.current) {
           setSuppliers(getSuppliers());
           setProducts(getProducts());
         }
       }
     };
 
-    fetchLive();
+    void fetchLive();
 
     const handleStorage = () => {
-      if (!mounted) return;
-      fetchLive();
+      if (storageTimer) clearTimeout(storageTimer);
+      storageTimer = setTimeout(() => {
+        if (!mounted) return;
+        setSuppliers(getSuppliers());
+        setProducts(getProducts());
+      }, 450);
     };
 
     window.addEventListener("storage", handleStorage);
@@ -133,6 +150,7 @@ export function PurchaseInvoice() {
 
     return () => {
       mounted = false;
+      if (storageTimer) clearTimeout(storageTimer);
       window.removeEventListener("storage", handleStorage);
       window.removeEventListener("sales_erp_storage_update", handleStorage);
     };
@@ -235,26 +253,62 @@ export function PurchaseInvoice() {
     return r2(Math.max(0, totalAmount - immediatePaid));
   }, [totalAmount, immediatePaid]);
 
-  // Handle Quick Add Supplier
-  function handleCreateSupplier(e: React.FormEvent) {
+  // Handle Quick Add Supplier (await authoritative Supabase insert FIRST)
+  async function handleCreateSupplier(e: React.FormEvent) {
     e.preventDefault();
-    if (!newSupplierName.trim()) {
+    if (creatingSupplier) return;
+    const trimmedName = newSupplierName.trim();
+    if (!trimmedName) {
       toast.error("Supplier name is required");
       return;
     }
-    const created = saveSupplier({
-      name: newSupplierName.trim(),
-      phone: newSupplierPhone.trim() || null,
-      address: newSupplierAddress.trim() || null,
-    });
-    const refreshed = getSuppliers();
-    setSuppliers(refreshed);
-    setSupplierId(created.id);
-    setAddSupplierModal(false);
-    setNewSupplierName("");
-    setNewSupplierPhone("");
-    setNewSupplierAddress("");
-    toast.success(`Supplier "${created.name}" created and selected`);
+    setCreatingSupplier(true);
+    try {
+      const supId = generateUuid();
+      const nowIso = new Date().toISOString();
+      const cleanSup = sanitizeSupplierPayload(
+        {
+          id: supId,
+          name: trimmedName,
+          phone: newSupplierPhone.trim() || null,
+          address: newSupplierAddress.trim() || null,
+          opening_balance: 0,
+          current_payable: 0,
+          created_at: nowIso,
+          updated_at: nowIso,
+        },
+        true
+      );
+      const { data: savedRow, error: supErr } = await executeWithSchemaResilience("suppliers", cleanSup, (p) =>
+        supabase.from("suppliers").insert(p).select().single()
+      );
+      if (supErr || !savedRow) {
+        toast.error(`Failed to create supplier in database: ${supErr?.message || "Database confirmation failed"}`);
+        return;
+      }
+
+      const created = saveSupplier(
+        {
+          id: (savedRow as any).id || supId,
+          name: trimmedName,
+          phone: newSupplierPhone.trim() || null,
+          address: newSupplierAddress.trim() || null,
+        },
+        { skipCloudSync: true, synced: true }
+      );
+      const refreshed = getSuppliers();
+      setSuppliers(refreshed);
+      setSupplierId(created.id);
+      setAddSupplierModal(false);
+      setNewSupplierName("");
+      setNewSupplierPhone("");
+      setNewSupplierAddress("");
+      toast.success(`Supplier "${created.name}" created and selected`);
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to create supplier");
+    } finally {
+      setCreatingSupplier(false);
+    }
   }
 
   // Handle Save Purchase Invoice
@@ -325,7 +379,7 @@ export function PurchaseInvoice() {
       const computedPaid = r2(Math.min(computedTotal, Math.max(0, Number(paidAmount) || 0)));
       const computedDue = r2(Math.max(0, computedTotal - computedPaid));
 
-      // 1. Direct Supabase insertion into purchase_invoices (strictly surface FK/constraint errors — never swallow 23503!)
+      // 1. Prefer atomic Postgres RPC (inserts invoice + multi-WH stock in + stock_transactions + immediate payment + expense + supplier payable in 1 tx)
       const cleanChalan = {
         id: invoiceId,
         invoice_number: invoiceNumber.trim(),
@@ -339,45 +393,62 @@ export function PurchaseInvoice() {
         paid_amount: computedPaid,
         due_amount: computedDue,
         payment_status: computedDue <= 0 && computedTotal > 0 ? "paid" : computedPaid > 0 ? "partial" : "unpaid",
-        items: lineItems,
+        items: lineItems.map((li) => ({ ...li, unit_cost: li.purchase_rate })),
         notes: notes.trim() || null,
       };
 
-      const { error: piErr } = await supabase.from("purchase_invoices").insert(cleanChalan);
-      const isTableCacheNotice =
-        piErr &&
-        (piErr.code === "PGRST205" ||
-          piErr.code === "42P01" ||
-          String(piErr.message || "").toLowerCase().includes("schema cache") ||
-          String(piErr.message || "").toLowerCase().includes("does not exist"));
+      let confirmedInvoiceId = invoiceId;
+      let serverPayment: any = null;
+      let rpcHandled = false;
 
-      if (piErr && !isTableCacheNotice) {
-        toast.error(`Database procurement chalan error: ${piErr.message}`);
+      const { data: rpcData, error: rpcErr } = await supabase.rpc("create_purchase_invoice_atomic", {
+        p_invoice: cleanChalan,
+      });
+
+      if (!rpcErr && rpcData) {
+        rpcHandled = true;
+        confirmedInvoiceId = String((rpcData as any)?.invoice?.id || invoiceId);
+        serverPayment = (rpcData as any)?.payment || null;
+      } else if (rpcErr && !isRpcMissingError(rpcErr)) {
+        toast.error(`Database procurement chalan error: ${rpcErr.message}`);
         return;
+      } else {
+        const { error: piErr } = await supabase.from("purchase_invoices").insert(cleanChalan);
+        const isMissingTable = piErr && (piErr.code === "PGRST205" || piErr.code === "42P01");
+        if (piErr && !isMissingTable) {
+          toast.error(`Database procurement chalan error: ${piErr.message}`);
+          return;
+        }
       }
 
-      // 2. Save purchase invoice chalan and record ledger/audit trail locally
-      savePurchaseInvoice({
-        id: invoiceId,
-        invoice_number: invoiceNumber.trim(),
-        supplier_id: selectedSupplier.id,
-        supplier_name: selectedSupplier.name,
-        invoice_date: invoiceDate,
-        warehouse: warehouse.trim() || "Main Warehouse",
-        total_amount: totalAmount,
-        paid_amount: immediatePaid,
-        due_amount: netPayableAdded,
-        status: netPayableAdded <= 0 ? "Paid" : immediatePaid > 0 ? "Partial" : "Received",
-        notes: notes.trim() || null,
-        items: lineItems,
-      });
+      // 2. Mirror confirmed purchase invoice chalan and ledger/audit trail locally
+      savePurchaseInvoice(
+        {
+          id: confirmedInvoiceId,
+          invoice_number: invoiceNumber.trim(),
+          supplier_id: selectedSupplier.id,
+          supplier_name: selectedSupplier.name,
+          invoice_date: invoiceDate,
+          warehouse: warehouse.trim() || "Main Warehouse",
+          total_amount: computedTotal,
+          paid_amount: computedPaid,
+          due_amount: computedDue,
+          status: computedDue <= 0 ? "Paid" : computedPaid > 0 ? "Partial" : "Received",
+          notes: notes.trim() || null,
+          items: lineItems,
+        },
+        {
+          skipCloudSync: rpcHandled,
+          synced: true,
+          serverPayment,
+        }
+      );
 
       // 3. Refresh local products state from single source of truth
       setProducts(getProducts());
-      window.dispatchEvent(new Event("sales_erp_storage_update"));
 
       toast.success(
-        `Procurement Chalan ${invoiceNumber} saved! Inventory stock increased by ${totalQuantity} pcs and ${formatBDT(netPayableAdded)} added to ${selectedSupplier.name} payable.`
+        `Procurement Chalan ${invoiceNumber} saved! Inventory stock increased by ${totalQuantity} pcs and ${formatBDT(computedDue)} added to ${selectedSupplier.name} payable.`
       );
 
       navigate(`/procurement?supplier=${selectedSupplier.id}`);

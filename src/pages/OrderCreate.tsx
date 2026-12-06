@@ -24,6 +24,7 @@ import {
   type Order,
   type Collection,
 } from "@/lib/supabase";
+import { fetchAllPaginated } from "@/lib/supabaseQuery";
 import {
   STORAGE_KEYS,
   getLocalData,
@@ -47,6 +48,7 @@ import {
   getDeletedIds,
   mergeAndEnrichCustomers,
   reconcileProductsWithRemote,
+  isRpcMissingError,
 } from "@/utils/localStore";
 import { normalizePaymentMethod } from "@/utils/cloudSync";
 import {
@@ -291,61 +293,108 @@ export function OrderCreate() {
     },
   ]);
 
+  const fetchVersionRef = useRef(0);
+  const [ledgerRevision, setLedgerRevision] = useState(0);
+
   useEffect(() => {
-    let timeoutId: any;
+    let storageTimer: ReturnType<typeof setTimeout> | null = null;
+    let realtimeTimer: ReturnType<typeof setTimeout> | null = null;
     let isMounted = true;
 
-    // Live Supabase fetch
+    // Live paginated Supabase fetch with stale-fetch guard
     async function fetchLive() {
+      const myVersion = ++fetchVersionRef.current;
       try {
         const [cRes, pRes, catRes] = await Promise.all([
-          supabase.from("customers").select(SUPABASE_TABLE_SELECTS.customers).order("name", { ascending: true }).limit(2000),
-          supabase.from("products").select(SUPABASE_TABLE_SELECTS.productsFull).order("name", { ascending: true }).limit(2000),
+          fetchAllPaginated<Customer>(
+            (from, to) =>
+              supabase
+                .from("customers")
+                .select(SUPABASE_TABLE_SELECTS.customers)
+                .order("name", { ascending: true })
+                .range(from, to) as unknown as PromiseLike<{ data: Customer[] | null; error: any }>,
+            { label: "OrderCreate customers" }
+          ),
+          fetchAllPaginated<Product>(
+            (from, to) =>
+              supabase
+                .from("products")
+                .select(SUPABASE_TABLE_SELECTS.productsFull)
+                .order("name", { ascending: true })
+                .range(from, to) as unknown as PromiseLike<{ data: Product[] | null; error: any }>,
+            { label: "OrderCreate products" }
+          ),
           supabase.from("categories").select("id, name").order("name", { ascending: true }).limit(500),
         ]);
-        if (!isMounted) return;
-        if (!catRes.error && Array.isArray(catRes.data) && catRes.data.length > 0) {
-          setCategories(catRes.data as Array<{ id: string; name: string }>);
+        if (!isMounted || myVersion !== fetchVersionRef.current) return;
+
+        const deletedCatIds = getDeletedIds(STORAGE_KEYS.DELETED_CATEGORIES);
+        if (!catRes.error && Array.isArray(catRes.data)) {
+          setCategories(
+            (catRes.data as Array<{ id: string; name: string }>).filter(
+              (cat) => !deletedCatIds.has(String(cat.id)) && !deletedCatIds.has(String(cat.name || "").trim().toLowerCase())
+            )
+          );
         }
-        if (!cRes.error && Array.isArray(cRes.data) && cRes.data.length > 0) {
-          setCustomers((cRes.data as Customer[]).filter((c) => c.is_active !== false && c.status !== "Inactive"));
+
+        const deletedCustIds = getDeletedIds(STORAGE_KEYS.DELETED_CUSTOMERS);
+        if (!cRes.error && Array.isArray(cRes.data)) {
+          setCustomers(
+            cRes.data.filter((c) => !deletedCustIds.has(c.id) && c.is_active !== false && c.status !== "Inactive")
+          );
         } else if (cRes.error) {
-          // Fallback query if joined/extended columns encounter schema issues
-          const fbCust = await supabase.from("customers").select("*").order("name", { ascending: true }).limit(2000);
-          if (!fbCust.error && Array.isArray(fbCust.data) && isMounted) {
-            setCustomers((fbCust.data as Customer[]).filter((c) => c.is_active !== false && c.status !== "Inactive"));
+          const fbCust = await fetchAllPaginated<Customer>(
+            (from, to) =>
+              supabase.from("customers").select("*").order("name", { ascending: true }).range(from, to) as unknown as PromiseLike<{
+                data: Customer[] | null;
+                error: any;
+              }>,
+            { label: "OrderCreate customers fallback" }
+          );
+          if (!fbCust.error && Array.isArray(fbCust.data) && isMounted && myVersion === fetchVersionRef.current) {
+            setCustomers(
+              fbCust.data.filter((c) => !deletedCustIds.has(c.id) && c.is_active !== false && c.status !== "Inactive")
+            );
           }
         }
 
         const deletedProdIds = getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS);
-        if (!pRes.error && Array.isArray(pRes.data) && pRes.data.length > 0) {
-          setProducts(filterActiveProducts(pRes.data as Product[], deletedProdIds));
+        if (!pRes.error && Array.isArray(pRes.data)) {
+          setProducts(filterActiveProducts(pRes.data, deletedProdIds));
         } else if (pRes.error) {
-          const fbProd = await supabase.from("products").select("*").order("name", { ascending: true }).limit(2000);
-          if (!fbProd.error && Array.isArray(fbProd.data) && isMounted) {
-            setProducts(filterActiveProducts(fbProd.data as Product[], deletedProdIds));
+          const fbProd = await fetchAllPaginated<Product>(
+            (from, to) =>
+              supabase.from("products").select("*").order("name", { ascending: true }).range(from, to) as unknown as PromiseLike<{
+                data: Product[] | null;
+                error: any;
+              }>,
+            { label: "OrderCreate products fallback" }
+          );
+          if (!fbProd.error && Array.isArray(fbProd.data) && isMounted && myVersion === fetchVersionRef.current) {
+            setProducts(filterActiveProducts(fbProd.data, deletedProdIds));
           }
         }
       } catch (err) {
         console.warn("OrderCreate live fetch notice:", err);
       }
     }
-    fetchLive();
+    void fetchLive();
+
+    const scheduleRealtimeFetch = () => {
+      if (realtimeTimer) clearTimeout(realtimeTimer);
+      realtimeTimer = setTimeout(() => {
+        if (isMounted) void fetchLive();
+      }, 450);
+    };
 
     let orderCreateChannel: any = null;
     try {
       if (supabase?.channel) {
         orderCreateChannel = supabase
-          .channel("order-create-realtime")
-          .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, () => {
-            if (isMounted) fetchLive();
-          })
-          .on("postgres_changes", { event: "*", schema: "public", table: "products" }, () => {
-            if (isMounted) fetchLive();
-          })
-          .on("postgres_changes", { event: "*", schema: "public", table: "categories" }, () => {
-            if (isMounted) fetchLive();
-          })
+          .channel(`order-create-realtime-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
+          .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, scheduleRealtimeFetch)
+          .on("postgres_changes", { event: "*", schema: "public", table: "products" }, scheduleRealtimeFetch)
+          .on("postgres_changes", { event: "*", schema: "public", table: "categories" }, scheduleRealtimeFetch)
           .subscribe();
       }
     } catch (e) {
@@ -353,32 +402,33 @@ export function OrderCreate() {
     }
 
     const handleLocalCatalogSync = (e: Event) => {
-      const detailKey = (e as CustomEvent)?.detail?.key;
-      if (
-        detailKey &&
-        detailKey !== STORAGE_KEYS.PRODUCTS &&
-        detailKey !== STORAGE_KEYS.DELETED_PRODUCTS &&
-        detailKey !== STORAGE_KEYS.CATEGORIES
-      ) {
-        return;
-      }
-      clearTimeout(timeoutId);
-      timeoutId = setTimeout(() => {
+      if (storageTimer) clearTimeout(storageTimer);
+      storageTimer = setTimeout(() => {
         if (!isMounted) return;
-        const deletedProdIds = getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS);
-        const latestProducts = filterActiveProducts(getProducts(), deletedProdIds);
-        if (latestProducts.length > 0) setProducts(latestProducts);
-        const latestCats = getLocalData<Array<{ id: string; name: string }>>(STORAGE_KEYS.CATEGORIES, []);
-        if (latestCats.length > 0) setCategories(latestCats);
-      }, 120);
+        setLedgerRevision((r) => r + 1);
+        const detailKey = (e as CustomEvent)?.detail?.key;
+        if (
+          !detailKey ||
+          detailKey === STORAGE_KEYS.PRODUCTS ||
+          detailKey === STORAGE_KEYS.DELETED_PRODUCTS ||
+          detailKey === STORAGE_KEYS.CATEGORIES
+        ) {
+          const deletedProdIds = getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS);
+          setProducts(filterActiveProducts(getProducts(), deletedProdIds));
+          setCategories(getLocalData<Array<{ id: string; name: string }>>(STORAGE_KEYS.CATEGORIES, []));
+        }
+      }, 400);
     };
     window.addEventListener("sales_erp_storage_update", handleLocalCatalogSync);
+    window.addEventListener("customer_ledger_updated", handleLocalCatalogSync);
     window.addEventListener("storage", handleLocalCatalogSync);
 
     return () => {
       isMounted = false;
-      clearTimeout(timeoutId);
+      if (storageTimer) clearTimeout(storageTimer);
+      if (realtimeTimer) clearTimeout(realtimeTimer);
       window.removeEventListener("sales_erp_storage_update", handleLocalCatalogSync);
+      window.removeEventListener("customer_ledger_updated", handleLocalCatalogSync);
       window.removeEventListener("storage", handleLocalCatalogSync);
       try {
         if (orderCreateChannel && supabase?.removeChannel) {
@@ -399,20 +449,6 @@ export function OrderCreate() {
   const selectedCustomer = useMemo(() => {
     return (customers || []).find((c) => c?.id === customerId);
   }, [customers, customerId]);
-
-  // Track live ledger/storage mutations so customer balance is never stale
-  const [ledgerRevision, setLedgerRevision] = useState(0);
-  useEffect(() => {
-    const bump = () => setLedgerRevision((r) => r + 1);
-    window.addEventListener("sales_erp_storage_update", bump);
-    window.addEventListener("customer_ledger_updated", bump);
-    window.addEventListener("storage", bump);
-    return () => {
-      window.removeEventListener("sales_erp_storage_update", bump);
-      window.removeEventListener("customer_ledger_updated", bump);
-      window.removeEventListener("storage", bump);
-    };
-  }, []);
 
   // Fetch customer's live signed running balance from unified master ledger helper
   const customerBalance = useMemo(() => {
@@ -1116,40 +1152,32 @@ export function OrderCreate() {
           }
         : null;
 
-      try {
-        const { data: rpcOrderData, error: rpcOrderErr } = await supabase.rpc("create_order_with_items", {
-          p_order: {
-            ...cleanOrderPayload,
-            order_date: normalizedOrderIso.slice(0, 10),
-          },
-          p_items: cleanItemsPayload,
-          p_collection: rpcCollectionArg,
-        });
+      let collectionPersisted = false;
+      const { data: rpcOrderData, error: rpcOrderErr } = await supabase.rpc("create_order_with_items", {
+        p_order: {
+          ...cleanOrderPayload,
+          order_date: normalizedOrderIso.slice(0, 10),
+        },
+        p_items: cleanItemsPayload,
+        p_collection: rpcCollectionArg,
+      });
 
-        if (!rpcOrderErr && rpcOrderData?.order?.id) {
-          atomicRpcSucceeded = true;
-          persistedOrderId = String(rpcOrderData.order.id);
-          newOrderRecord.id = persistedOrderId;
-          newOrderRecord.order_items = sanitizedItems.map((it) => ({ ...it, order_id: persistedOrderId }));
-          newOrderRecord.items = Array.from(newOrderRecord.order_items);
-          if (rpcOrderData?.collection?.id) {
-            persistedColId = String(rpcOrderData.collection.id);
-          }
-        } else if (rpcOrderErr) {
-          const code = String(rpcOrderErr.code || "");
-          const msg = String(rpcOrderErr.message || "");
-          const isMissingRpc =
-            code === "PGRST202" ||
-            code === "42883" ||
-            msg.toLowerCase().includes("could not find the function") ||
-            msg.toLowerCase().includes("does not exist");
-          if (!isMissingRpc) {
-            toast.error(`Server order creation failed: ${msg}`);
-            return;
-          }
+      if (!rpcOrderErr && rpcOrderData?.order?.id) {
+        atomicRpcSucceeded = true;
+        persistedOrderId = String(rpcOrderData.order.id);
+        newOrderRecord.id = persistedOrderId;
+        newOrderRecord.order_items = sanitizedItems.map((it) => ({ ...it, order_id: persistedOrderId }));
+        newOrderRecord.items = Array.from(newOrderRecord.order_items);
+        if (rpcOrderData?.collection?.id) {
+          persistedColId = String(rpcOrderData.collection.id);
+          collectionPersisted = true;
+        } else if (finalAdditionalCash > 0) {
+          collectionPersisted = true;
         }
-      } catch (rpcEx: any) {
-        console.warn("create_order_with_items RPC notice, attempting fallback:", rpcEx?.message || rpcEx);
+      } else if (rpcOrderErr && !isRpcMissingError(rpcOrderErr)) {
+        // NEVER fall back on network/timeout/permission errors (prevents duplicate orders!)
+        toast.error(`Server order creation failed: ${rpcOrderErr.message}`);
+        return;
       }
 
       if (!atomicRpcSucceeded) {
@@ -1198,6 +1226,8 @@ export function OrderCreate() {
           const { error: colErr } = await supabase.from("collections").insert(cleanColPayload);
           if (colErr) {
             toast.error(`Order saved, but collection recording failed: ${colErr.message}`);
+          } else {
+            collectionPersisted = true;
           }
         }
       }
@@ -1206,11 +1236,12 @@ export function OrderCreate() {
 
       // 4. Update local storage caches FIRST so master ledger recalculation includes the new order & collection
       const existingOrders = getOrders();
-      const updatedOrdersList = [newOrderRecord, ...existingOrders.filter((o) => o.id !== persistedOrderId && o.id !== orderId)];
+      const syncedOrderRecord = { ...newOrderRecord, _unsynced: false, is_offline: false };
+      const updatedOrdersList = [syncedOrderRecord, ...existingOrders.filter((o) => o.id !== persistedOrderId && o.id !== orderId)];
       saveOrders(updatedOrdersList);
 
       let updatedCollectionsList = getCollections();
-      if (finalAdditionalCash > 0) {
+      if (finalAdditionalCash > 0 && collectionPersisted) {
         const newCollection: Collection = {
           id: colId,
           collection_number: colNumber,
@@ -1230,6 +1261,8 @@ export function OrderCreate() {
           remaining_due: r2(signedPreviousBalance + (finalOrderStatus === "Draft" ? 0 : finalTotal) - finalAdditionalCash),
           previousDue: r2(signedPreviousBalance + (finalOrderStatus === "Draft" ? 0 : finalTotal)),
           remainingDue: r2(signedPreviousBalance + (finalOrderStatus === "Draft" ? 0 : finalTotal) - finalAdditionalCash),
+          _unsynced: false,
+          is_offline: false,
         };
         updatedCollectionsList = deduplicateCollections([newCollection, ...updatedCollectionsList]);
         saveCollections(updatedCollectionsList);
@@ -1249,13 +1282,16 @@ export function OrderCreate() {
           current_due: nextDue,
           due_status: nextDueStatus,
         });
-        await supabase
+        const { error: custErr } = await supabase
           .from("customers")
           .update({
             ...cleanCustUpdate,
             updated_at: new Date().toISOString(),
           })
           .eq("id", customerId);
+        if (custErr) {
+          console.warn("OrderCreate fallback customer balance sync notice:", custErr.message);
+        }
       }
 
       // 6. Stock reduction + audit stock_transactions log if created directly as Delivered (skip duplicate remote writes when RPC succeeded)
@@ -1283,16 +1319,15 @@ export function OrderCreate() {
         const existingTx = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
         setLocalData(STORAGE_KEYS.TRANSACTIONS, [...newTxs, ...(Array.isArray(existingTx) ? existingTx : [])]);
         if (!atomicRpcSucceeded) {
-          const dbTxRows = newTxs.map(({ product: _p, ...tx }) => tx);
-          await supabase.from("stock_transactions").insert(dbTxRows).then(undefined, (err) => {
-            console.warn("Supabase delivered order stock_transactions insert notice:", err);
-          });
+          const dbTxRows = newTxs.map(({ product: _p, ...tx }) => sanitizeStockTxPayload(tx, true));
+          const { error: txErr } = await supabase.from("stock_transactions").insert(dbTxRows);
+          if (txErr) {
+            console.warn("Supabase delivered order stock_transactions insert notice:", txErr.message);
+          }
         }
       }
 
       dispatchGlobalStateUpdate({ customerId, type: "order_created" });
-      window.dispatchEvent(new Event("sales_erp_storage_update"));
-      window.dispatchEvent(new Event("storage"));
       toast.success(`Order ${orderNumber} created successfully!`);
       navigate("/orders");
     } catch (e: any) {

@@ -15,6 +15,7 @@ import {
   getSupplierPayments,
   saveSupplierDebitNote,
   matchesSupplierRecord,
+  isRpcMissingError,
   type Supplier,
   type PurchaseInvoice,
   r2,
@@ -79,6 +80,7 @@ export function DebitNoteModal({
       isDirtyRef.current = false;
       return;
     }
+    let mounted = true;
     if (!prevOpenRef.current && open) {
       prevOpenRef.current = true;
       isDirtyRef.current = false;
@@ -86,10 +88,13 @@ export function DebitNoteModal({
       const refreshed = getSuppliers();
       setSuppliers(refreshed);
       if (refreshed.length <= 1) {
-        void pullFreshCloudStateToLocalStore({ force: true, silent: true }).then(() => {
-          const fresh = getSuppliers();
-          setSuppliers(fresh);
-        });
+        void pullFreshCloudStateToLocalStore({ force: true, silent: true })
+          .then(() => {
+            if (!mounted) return;
+            const fresh = getSuppliers();
+            setSuppliers(fresh);
+          })
+          .catch(() => {});
       }
       const hamko = refreshed.find((s) => s.name && s.name.toLowerCase().includes("hamko")) || refreshed[0];
       const targetSupId = defaultSupplierId || hamko?.id || "";
@@ -117,6 +122,9 @@ export function DebitNoteModal({
       setNotes("");
       setReturnDate(new Date().toISOString().slice(0, 10));
     }
+    return () => {
+      mounted = false;
+    };
   }, [open, defaultSupplierId, defaultInvoiceId]);
 
   // When supplier changes, update invoice list
@@ -159,7 +167,7 @@ export function DebitNoteModal({
       const combinedNotes = /\[DEBIT_NOTE\]/i.test(baseNotes) ? baseNotes : `[DEBIT_NOTE] ${baseNotes}`;
 
       const paymentId = generateUuid();
-      let { error: dnErr } = await supabase.from("supplier_payments").insert({
+      const dnPayload = {
         id: paymentId,
         payment_number: finalDnNumber,
         reference_no: finalDnNumber,
@@ -174,52 +182,49 @@ export function DebitNoteModal({
         chalan_id: selectedInvoiceId || null,
         payment_date: returnDate,
         notes: combinedNotes,
+      };
+
+      // 1. Prefer atomic Postgres RPC (inserts debit note + recalculates supplier payable & invoice allocations in 1 tx)
+      let confirmedId = paymentId;
+      let rpcHandled = false;
+      const { data: rpcData, error: rpcErr } = await supabase.rpc("record_supplier_payment_atomic", {
+        p_payment: dnPayload,
       });
 
-      // Fallback if DB CHECK constraint restricts payment_method to cash/bank/cheque
-      if (dnErr && (dnErr.code === "23514" || String(dnErr.message || "").toLowerCase().includes("check constraint"))) {
-        const retryRes = await supabase.from("supplier_payments").insert({
-          id: paymentId,
-          payment_number: finalDnNumber,
-          reference_no: finalDnNumber,
+      if (!rpcErr && rpcData) {
+        rpcHandled = true;
+        confirmedId = String((rpcData as any)?.payment?.id || paymentId);
+      } else if (rpcErr && !isRpcMissingError(rpcErr)) {
+        toast.error(`Database Debit Note error: ${rpcErr.message}`);
+        return;
+      } else {
+        let { error: dnErr } = await supabase.from("supplier_payments").insert(dnPayload);
+        // Fallback if DB CHECK constraint restricts payment_method to cash/bank/cheque
+        if (dnErr && (dnErr.code === "23514" || String(dnErr.message || "").toLowerCase().includes("check constraint"))) {
+          const retryRes = await supabase.from("supplier_payments").insert({ ...dnPayload, payment_method: "cash" });
+          dnErr = retryRes.error;
+        }
+        const isMissingTable = dnErr && (dnErr.code === "PGRST205" || dnErr.code === "42P01");
+        if (dnErr && !isMissingTable) {
+          toast.error(`Database Debit Note error: ${dnErr.message}`);
+          return;
+        }
+      }
+
+      saveSupplierDebitNote(
+        {
+          id: confirmedId,
           supplier_id: selectedSupplier.id,
           supplier_name: selectedSupplier.name,
           amount: returnAmount,
-          payment_method: "cash",
-          payment_type: "Debit Note",
-          payment_mode: "Debit Note",
-          reason: reasonCategory,
-          invoice_id: selectedInvoiceId || null,
-          chalan_id: selectedInvoiceId || null,
+          reference_no: finalDnNumber,
           payment_date: returnDate,
+          reason: reasonCategory,
           notes: combinedNotes,
-        });
-        dnErr = retryRes.error;
-      }
-
-      const isTableCacheNotice =
-        dnErr &&
-        (dnErr.code === "PGRST205" ||
-          dnErr.code === "42P01" ||
-          String(dnErr.message || "").toLowerCase().includes("schema cache") ||
-          String(dnErr.message || "").toLowerCase().includes("does not exist"));
-
-      if (dnErr && !isTableCacheNotice) {
-        toast.error(`Database Debit Note error: ${dnErr.message}`);
-        return;
-      }
-
-      saveSupplierDebitNote({
-        id: paymentId,
-        supplier_id: selectedSupplier.id,
-        supplier_name: selectedSupplier.name,
-        amount: returnAmount,
-        reference_no: finalDnNumber,
-        payment_date: returnDate,
-        reason: reasonCategory,
-        notes: combinedNotes,
-        invoice_id: selectedInvoiceId || undefined,
-      });
+          invoice_id: selectedInvoiceId || undefined,
+        },
+        { skipCloudSync: rpcHandled, synced: true }
+      );
 
       toast.success(
         `Debit Note ${finalDnNumber} of ${formatBDT(returnAmount)} recorded. Amount deducted from ${selectedSupplier.name} payable.`

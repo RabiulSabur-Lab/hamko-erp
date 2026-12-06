@@ -1,4 +1,4 @@
-import { createClient, type SupportedStorage } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient, type SupportedStorage } from "@supabase/supabase-js";
 import { Capacitor } from "@capacitor/core";
 import { Filesystem, Directory, Encoding } from "@capacitor/filesystem";
 import { emergencyStoragePrune } from "./storageManager";
@@ -454,9 +454,10 @@ function createResilientFetch(defaultTimeoutMs = 12000): typeof fetch {
   };
 }
 
-function initSupabase() {
+function initSupabase(): SupabaseClient {
+  let createdClient: SupabaseClient | null = null;
   try {
-    return createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    createdClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
       auth: {
         persistSession: true,
         autoRefreshToken: true,
@@ -472,14 +473,27 @@ function initSupabase() {
         params: {
           eventsPerSecond: 20,
         },
-        accessToken: async () => {
-          return getFreshCachedAccessToken() || null;
+        accessToken: async (): Promise<string | null> => {
+          const fresh = getFreshCachedAccessToken();
+          if (fresh) return fresh;
+          try {
+            if (!createdClient) return null;
+            const { data } = await createdClient.auth.getSession();
+            const tok = data?.session?.access_token ?? null;
+            if (tok) {
+              syncCachedAccessToken(tok, data?.session?.expires_at ?? null);
+            }
+            return tok;
+          } catch {
+            return null;
+          }
         },
       },
     });
+    return createdClient;
   } catch (err) {
     console.error("Failed to initialize Supabase client with custom lock, falling back with persistent storage:", err);
-    return createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    createdClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
       auth: {
         persistSession: true,
         autoRefreshToken: true,
@@ -488,21 +502,20 @@ function initSupabase() {
         storage: capacitorAuthStorage,
       },
     });
+    return createdClient;
   }
 }
 
-export const supabase = initSupabase();
+export const supabase: SupabaseClient = initSupabase();
 
 // Keep in-memory Authorization token & Realtime socket auth synchronized, and manage mobile WebView auto-refresh
 if (typeof window !== "undefined") {
   supabase.auth.onAuthStateChange((_event, session) => {
     syncCachedAccessToken(session?.access_token ?? null, session?.expires_at ?? null);
     if (session?.access_token && supabase?.realtime?.setAuth) {
-      try {
-        supabase.realtime.setAuth(session.access_token);
-      } catch {
+      Promise.resolve(supabase.realtime.setAuth(session.access_token)).catch(() => {
         // ignore if socket not yet connected
-      }
+      });
     }
   });
 
@@ -592,6 +605,9 @@ export interface DbCustomerRow {
   is_active?: boolean;
   created_at?: string;
   updated_at?: string;
+  _unsynced?: boolean;
+  is_offline?: boolean;
+  _modifiedAt?: number;
 }
 
 export interface DbProductRow {
@@ -758,6 +774,9 @@ export interface Area {
   code_prefix?: string;
   created_at?: string;
   updated_at?: string;
+  _unsynced?: boolean;
+  is_offline?: boolean;
+  _modifiedAt?: number;
 }
 
 export interface Category {
@@ -927,6 +946,9 @@ export interface Supplier {
   notes?: string | null;
   created_at?: string;
   updated_at?: string;
+  _unsynced?: boolean;
+  is_offline?: boolean;
+  _modifiedAt?: number;
 }
 
 export interface PurchaseInvoiceItem {

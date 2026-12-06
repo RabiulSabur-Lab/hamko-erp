@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { supabase } from "@/lib/supabase";
 import { useRouter } from "@/router";
 import { useTheme } from "@/lib/theme";
@@ -25,126 +25,146 @@ export function ResetPassword() {
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [isSuccess, setIsSuccess] = useState(false);
+  const timersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
 
   useEffect(() => {
     let isMounted = true;
     let authSubscription: { unsubscribe: () => void } | null = null;
 
     async function verifyRecoveryToken() {
-      // Check URL search and hash for recovery tokens
-      const hashStr = typeof window !== "undefined" ? window.location.hash : "";
-      const searchStr = typeof window !== "undefined" ? window.location.search : "";
+      try {
+        // Check URL search and hash for recovery tokens
+        const hashStr = typeof window !== "undefined" ? window.location.hash : "";
+        const searchStr = typeof window !== "undefined" ? window.location.search : "";
 
-      const accessToken = query.access_token || "";
-      const refreshToken = query.refresh_token || "";
-      const code = query.code || "";
-      const isRecoveryType = query.type === "recovery" || hashStr.includes("type=recovery");
+        const accessToken = query.access_token || "";
+        const refreshToken = query.refresh_token || "";
+        const code = query.code || "";
+        const isRecoveryType = query.type === "recovery" || hashStr.includes("type=recovery");
 
-      const hasUrlToken = Boolean(
-        accessToken ||
-        code ||
-        isRecoveryType ||
-        hashStr.includes("access_token") ||
-        searchStr.includes("code=")
-      );
+        const hasUrlToken = Boolean(
+          accessToken ||
+          code ||
+          isRecoveryType ||
+          hashStr.includes("access_token") ||
+          searchStr.includes("code=")
+        );
 
-      // If absolutely no recovery token in URL and no session exists, reject immediately
-      if (!hasUrlToken) {
-        const { data } = await supabase.auth.getSession();
-        if (!data.session) {
+        // If absolutely no recovery token in URL and no session exists, reject immediately
+        if (!hasUrlToken) {
+          const { data } = await supabase.auth.getSession();
+          if (!data.session) {
+            if (isMounted) {
+              toast.error("Access denied. Please click the password reset link sent to your email inbox.");
+              navigate("/login");
+            }
+            return;
+          }
+        }
+
+        // Handle PKCE code exchange
+        if (code) {
+          try {
+            const { data, error } = await supabase.auth.exchangeCodeForSession(code);
+            if (!error && data.session) {
+              if (isMounted) {
+                setTokenVerified(true);
+                setUserEmail(data.session.user?.email || null);
+                setVerifyingSession(false);
+              }
+              return;
+            }
+          } catch (err) {
+            console.warn("Notice exchanging recovery code:", err);
+          }
+        }
+
+        // Handle implicit hash tokens
+        if (accessToken && refreshToken) {
+          try {
+            const { data, error } = await supabase.auth.setSession({
+              access_token: accessToken,
+              refresh_token: refreshToken,
+            });
+            if (!error && data.session) {
+              if (isMounted) {
+                setTokenVerified(true);
+                setUserEmail(data.session.user?.email || null);
+                setVerifyingSession(false);
+              }
+              return;
+            }
+          } catch (err) {
+            console.warn("Notice setting recovery session from token:", err);
+          }
+        }
+
+        // Check current session
+        const { data: currentSession } = await supabase.auth.getSession();
+        if (currentSession.session) {
           if (isMounted) {
-            toast.error("Access denied. Please click the password reset link sent to your email inbox.");
-            navigate("/login");
+            setTokenVerified(true);
+            setUserEmail(currentSession.session.user?.email || null);
+            setVerifyingSession(false);
           }
           return;
         }
-      }
 
-      // Handle PKCE code exchange
-      if (code) {
-        try {
-          const { data, error } = await supabase.auth.exchangeCodeForSession(code);
-          if (!error && data.session) {
+        // Listen for Supabase PASSWORD_RECOVERY event
+        const { data: listener } = supabase.auth.onAuthStateChange((event, session) => {
+          if ((event === "PASSWORD_RECOVERY" || event === "SIGNED_IN") && session) {
             if (isMounted) {
               setTokenVerified(true);
-              setUserEmail(data.session.user?.email || null);
+              setUserEmail(session.user?.email || null);
               setVerifyingSession(false);
             }
-            return;
           }
-        } catch (err) {
-          console.warn("Notice exchanging recovery code:", err);
-        }
-      }
+        });
+        authSubscription = listener.subscription;
 
-      // Handle implicit hash tokens
-      if (accessToken && refreshToken) {
-        try {
-          const { data, error } = await supabase.auth.setSession({
-            access_token: accessToken,
-            refresh_token: refreshToken,
-          });
-          if (!error && data.session) {
-            if (isMounted) {
+        // Allow a brief grace period for Supabase auth state reconciliation before redirecting
+        const graceTimer = setTimeout(async () => {
+          if (!isMounted) return;
+          try {
+            const { data: finalCheck } = await supabase.auth.getSession();
+            if (!isMounted) return;
+            if (finalCheck.session) {
               setTokenVerified(true);
-              setUserEmail(data.session.user?.email || null);
+              setUserEmail(finalCheck.session.user?.email || null);
               setVerifyingSession(false);
+            } else {
+              toast.error("Your password reset link is invalid or has expired. Please request a new link.");
+              navigate("/login");
             }
-            return;
+          } catch {
+            if (isMounted) {
+              toast.error("Unable to verify password reset session. Please request a new link.");
+              navigate("/login");
+            }
           }
-        } catch (err) {
-          console.warn("Notice setting recovery session from token:", err);
-        }
-      }
-
-      // Check current session
-      const { data: currentSession } = await supabase.auth.getSession();
-      if (currentSession.session) {
+        }, 1500);
+        timersRef.current.push(graceTimer);
+      } catch (err) {
+        console.warn("Recovery token verification error:", err);
         if (isMounted) {
-          setTokenVerified(true);
-          setUserEmail(currentSession.session.user?.email || null);
           setVerifyingSession(false);
         }
-        return;
       }
-
-      // Listen for Supabase PASSWORD_RECOVERY event
-      const { data: listener } = supabase.auth.onAuthStateChange((event, session) => {
-        if ((event === "PASSWORD_RECOVERY" || event === "SIGNED_IN") && session) {
-          if (isMounted) {
-            setTokenVerified(true);
-            setUserEmail(session.user?.email || null);
-            setVerifyingSession(false);
-          }
-        }
-      });
-      authSubscription = listener.subscription;
-
-      // Allow a brief grace period for Supabase auth state reconciliation before redirecting
-      setTimeout(async () => {
-        if (!isMounted) return;
-        const { data: finalCheck } = await supabase.auth.getSession();
-        if (finalCheck.session) {
-          setTokenVerified(true);
-          setUserEmail(finalCheck.session.user?.email || null);
-          setVerifyingSession(false);
-        } else {
-          toast.error("Your password reset link is invalid or has expired. Please request a new link.");
-          navigate("/login");
-        }
-      }, 1500);
     }
 
-    verifyRecoveryToken();
+    void verifyRecoveryToken();
 
     return () => {
       isMounted = false;
       authSubscription?.unsubscribe();
+      timersRef.current.forEach((tid) => clearTimeout(tid));
+      timersRef.current = [];
     };
   }, [query, navigate]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
 
     if (!password || password.length < 6) {
       toast.error("Password must be at least 6 characters long.");
@@ -176,9 +196,10 @@ export function ResetPassword() {
       setIsSuccess(true);
       toast.success("Password updated successfully! Please sign in with your new credentials.");
 
-      setTimeout(() => {
+      const navTimer = setTimeout(() => {
         navigate("/login");
       }, 1500);
+      timersRef.current.push(navTimer);
     } catch (err: any) {
       console.error("Password reset error:", err);
       toast.error(err?.message || "Failed to update password. Please try again.");

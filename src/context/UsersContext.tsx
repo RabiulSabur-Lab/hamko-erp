@@ -67,10 +67,15 @@ export function UsersProvider({ children }: { children: ReactNode }) {
     }
   }, [userId, profile?.id, profile?.full_name, profile?.email, profile?.role_name]);
 
-  // Master fetch function with stable identity (uses refs to avoid effect re-trigger loops)
+  // Master fetch function with stable identity (uses refs + trailing rerun so concurrent triggers are never dropped)
+  const pendingRefreshRef = useRef(false);
   const refreshUsers = useCallback(async () => {
     const currentSess = sessionRef.current;
-    if (!currentSess || isRefreshingRef.current) return;
+    if (!currentSess) return;
+    if (isRefreshingRef.current) {
+      pendingRefreshRef.current = true;
+      return;
+    }
     isRefreshingRef.current = true;
 
     try {
@@ -126,6 +131,12 @@ export function UsersProvider({ children }: { children: ReactNode }) {
     } finally {
       setLoading(false);
       isRefreshingRef.current = false;
+      if (pendingRefreshRef.current) {
+        pendingRefreshRef.current = false;
+        setTimeout(() => {
+          void refreshUsers();
+        }, 300);
+      }
     }
   }, []);
 
@@ -148,10 +159,11 @@ export function UsersProvider({ children }: { children: ReactNode }) {
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         const refreshedMap = buildUserLookupMap(profileRef.current);
-        setUsersMap((prev) => ({ ...prev, ...refreshedMap }));
+        // Replace map cleanly instead of shallow-merging prev so remotely deleted users are purged from usersMap
+        setUsersMap(refreshedMap);
         setUsers(getStoredUsers());
         setSalesOfficers(getLocalSalesOfficers());
-      }, 250);
+      }, 400);
     };
 
     const handleCustomUpdate = (e: Event) => {

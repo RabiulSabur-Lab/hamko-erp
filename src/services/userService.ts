@@ -10,6 +10,7 @@ import {
   removeDeletedId,
   broadcastCrossTabSync,
   isRemoteAuthoritative,
+  isPendingOfflineRecord,
 } from "@/utils/localStore";
 import { TTL } from "@/lib/storageManager";
 
@@ -611,18 +612,30 @@ export function getStoredUsers(): ManagedUser[] {
  */
 export function saveStoredUsers(users: ManagedUser[], silent = false): void {
   const byId = new Map<string, ManagedUser>();
-  const seenEmails = new Set<string>();
+  const emailToId = new Map<string, string>();
 
   for (const raw of users) {
     const normalized = normalizeManagedUserRecord(raw);
     if (!normalized) continue;
-    if (byId.has(normalized.id)) continue;
-    if (normalized.email && seenEmails.has(normalized.email)) continue;
+    // Prefer newer / updated entries when deduplicating rather than keeping stale first entries
+    if (normalized.email && emailToId.has(normalized.email)) {
+      const existingId = emailToId.get(normalized.email)!;
+      if (existingId !== normalized.id) {
+        const prev = byId.get(existingId);
+        const prevTs = prev?.updated_at ? Date.parse(prev.updated_at) : 0;
+        const nextTs = normalized.updated_at ? Date.parse(normalized.updated_at) : 0;
+        if (nextTs >= prevTs) {
+          byId.delete(existingId);
+        } else {
+          continue;
+        }
+      }
+    }
     byId.set(normalized.id, normalized);
-    if (normalized.email) seenEmails.add(normalized.email);
+    if (normalized.email) emailToId.set(normalized.email, normalized.id);
   }
 
-  setLocalData(STORAGE_KEYS.USERS, Array.from(byId.values()), TTL.PERMANENT, silent);
+  setLocalData(STORAGE_KEYS.USERS, Array.from(byId.values()), TTL.PERMANENT, silent, !silent);
 }
 
 /**
@@ -884,9 +897,14 @@ export function mergeAndEnrichUsers(
     }
   });
 
-  // Preserve local users that weren't in remote (e.g. newly created or offline)
+  // Authoritative server reconciliation: when Supabase returned users, ONLY keep local-only users
+  // that are genuinely pending offline creation. Never resurrect synced users deleted on another device!
+  const hasAuthoritativeRemote = remoteUsers.length > 0;
   currentLocal.forEach((lu) => {
     if (isDeleted(lu.id, lu.email)) {
+      return;
+    }
+    if (hasAuthoritativeRemote && !isPendingOfflineRecord(lu)) {
       return;
     }
     const resolvedLocalId = normalizeUserId(lu.id, lu.email);
@@ -1053,8 +1071,7 @@ export async function updateManagedUser(
     }
   }
 
-  // 2. Update Local Storage Persistence immediately (guarantees zero UI lag & sync protection)
-  const currentList = getStoredUsers();
+  // 2. Persist to Supabase `public.users` FIRST before mutating localStorage (no phantom unconfirmed edits!)
   const updatedUser: ManagedUser = {
     ...editingUser,
     id: targetId,
@@ -1066,10 +1083,18 @@ export async function updateManagedUser(
     is_active: updates.is_active,
     updated_at: now,
     _modifiedAt: Date.now(),
-    _unsynced: true,
-    is_offline: true,
+    _unsynced: false,
+    is_offline: false,
   };
 
+  const syncRes = await syncUserRecordToSupabase(updatedUser, false);
+  if (!syncRes.synced) {
+    const errMsg = syncRes.error?.message || "Failed to update user in cloud database (check RLS / permissions).";
+    throw new Error(errMsg);
+  }
+
+  // 3. Confirmed in Supabase — now update local cache cleanly
+  const currentList = getStoredUsers();
   let found = false;
   const updatedList = currentList.map((u) => {
     if (
@@ -1087,23 +1112,7 @@ export async function updateManagedUser(
     updatedList.unshift(updatedUser);
   }
 
-  saveStoredUsers(updatedList);
-
-  // 3. Dual-Write to Supabase `users` table via sanitized schema-resilient executor
-  const syncRes = await syncUserRecordToSupabase(updatedUser, false);
-  if (syncRes.synced) {
-    updatedUser._unsynced = false;
-    updatedUser.is_offline = false;
-    const syncedList = getStoredUsers().map((u) =>
-      u.id === updatedUser.id || u.email.toLowerCase() === updatedUser.email.toLowerCase()
-        ? { ...u, ...updatedUser, _unsynced: false, is_offline: false }
-        : u,
-    );
-    saveStoredUsers(syncedList, true);
-  } else if (syncRes.error) {
-    console.warn("Supabase users update notice (local cache protected):", syncRes.error?.message || syncRes.error);
-  }
-
+  saveStoredUsers(updatedList, true);
   broadcastUserDirectoryMutation("user_updated", updatedUser.id, updatedUser);
 
   return { success: true, user: updatedUser, warning, credentialsUpdated };
@@ -1287,11 +1296,18 @@ export async function createManagedUser(formData: {
     created_at: now,
     updated_at: now,
     _modifiedAt: Date.now(),
-    _unsynced: true,
-    is_offline: true,
+    _unsynced: false,
+    is_offline: false,
   };
 
-  // 2. Synchronize local auth credentials & local users cache IMMEDIATELY (before table upsert)
+  // 2. Persist into Supabase `users` table FIRST before updating local cache (prevents phantom users on RLS/DB errors)
+  const syncRes = await syncUserRecordToSupabase(newUser, true);
+  if (!syncRes.synced) {
+    const errMsg = syncRes.error?.message || "Failed to save new user in cloud database.";
+    throw new Error(errMsg);
+  }
+
+  // 3. Confirmed in Supabase — now update local directory & broadcast once
   syncAuthCredential({
     id: newUserId,
     email,
@@ -1307,22 +1323,7 @@ export async function createManagedUser(formData: {
     newUser,
     ...currentList.filter((u) => u.id !== newUserId && u.email.toLowerCase() !== email),
   ];
-  saveStoredUsers(updatedList);
-
-  // 3. Sanitized Dual-Write into Supabase `users` table via executeWithSchemaResilience
-  const syncRes = await syncUserRecordToSupabase(newUser, true);
-  if (syncRes.synced) {
-    newUser._unsynced = false;
-    newUser.is_offline = false;
-    const postSyncList = getStoredUsers().map((u) =>
-      u.id === newUser.id || u.email.toLowerCase() === email
-        ? { ...u, ...newUser, _unsynced: false, is_offline: false }
-        : u,
-    );
-    saveStoredUsers(postSyncList, true);
-  } else if (syncRes.error) {
-    console.info("Notice inserting into users table (local record protected):", syncRes.error?.message || syncRes.error);
-  }
+  saveStoredUsers(updatedList, true);
 
   // 4. Broadcast global sync events across all active contexts and tabs
   broadcastUserDirectoryMutation("user_created", newUser.id, newUser);

@@ -136,12 +136,15 @@ async function executeTimedQuery<T>(
  * Schedules non-critical localStorage persistence during browser idle time
  * so synchronous JSON.stringify never blocks Dashboard paint or interactions.
  */
-function scheduleIdleTask(cb: () => void): void {
-  if (typeof window === "undefined") return;
+function scheduleIdleTask(cb: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  let cancelled = false;
   const ric = (window as any).requestIdleCallback;
+  const cic = (window as any).cancelIdleCallback;
   if (typeof ric === "function") {
-    ric(
+    const idleId = ric(
       () => {
+        if (cancelled) return;
         try {
           cb();
         } catch (e) {
@@ -150,15 +153,29 @@ function scheduleIdleTask(cb: () => void): void {
       },
       { timeout: 1500 },
     );
-  } else {
-    setTimeout(() => {
-      try {
-        cb();
-      } catch (e) {
-        console.warn("[Dashboard] Deferred cache write warning:", e);
+    return () => {
+      cancelled = true;
+      if (typeof cic === "function") {
+        try {
+          cic(idleId);
+        } catch {
+          // ignore
+        }
       }
-    }, 200);
+    };
   }
+  const timerId = setTimeout(() => {
+    if (cancelled) return;
+    try {
+      cb();
+    } catch (e) {
+      console.warn("[Dashboard] Deferred cache write warning:", e);
+    }
+  }, 200);
+  return () => {
+    cancelled = true;
+    clearTimeout(timerId);
+  };
 }
 
 function computePreviousMetrics(
@@ -235,6 +252,9 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
 
   const mountedRef = useRef<boolean>(true);
   const inFlightRef = useRef<Promise<void> | null>(null);
+  const fetchVersionRef = useRef<number>(0);
+  const pendingFollowupRef = useRef<{ isManual: boolean } | null>(null);
+  const cancelIdleTaskRef = useRef<(() => void) | null>(null);
   const lastAutoFetchAtRef = useRef<number>(0);
   const initialFetchedForUserRef = useRef<string | null>(null);
 
@@ -242,6 +262,10 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
   const fetchFromSupabase = useCallback(
     async (isManual = false): Promise<void> => {
       if (inFlightRef.current) {
+        // Queue a trailing refresh if a manual/authenticated/realtime request arrives while an earlier fetch is active
+        pendingFollowupRef.current = {
+          isManual: Boolean(isManual || pendingFollowupRef.current?.isManual),
+        };
         return inFlightRef.current;
       }
 
@@ -250,6 +274,7 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
         return;
       }
       lastAutoFetchAtRef.current = nowMs;
+      const myVersion = ++fetchVersionRef.current;
 
       if (isManual) {
         initialFetchedForUserRef.current = null;
@@ -303,6 +328,7 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
           };
 
           // 2. Paginated cloud queries (CALC-14: cleanly fetches beyond PostgREST's 1,000-row cap)
+          // Only fall back to reduced column selects on genuine schema/relationship errors (never on timeouts or empty tables!)
           const fetchProductsSafe = async (): Promise<SafeQueryResult<Product>> => {
             const fullRes = await fetchAllPaginated<Product>(
               (from, to) =>
@@ -313,7 +339,7 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
                   .range(from, to) as unknown as PromiseLike<{ data: Product[] | null; error: any }>,
               { label: "Dashboard products", timeoutMs: 12000 },
             );
-            if (!fullRes.error && Array.isArray(fullRes.data) && fullRes.data.length > 0) return fullRes;
+            if (!fullRes.error || !isSchemaOrRelationErr(fullRes.error)) return fullRes;
 
             const coreRes = await fetchAllPaginated<Product>(
               (from, to) =>
@@ -324,7 +350,7 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
                   .range(from, to) as unknown as PromiseLike<{ data: Product[] | null; error: any }>,
               { label: "Dashboard products fallback", timeoutMs: 12000 },
             );
-            if (!coreRes.error && Array.isArray(coreRes.data) && coreRes.data.length > 0) return coreRes;
+            if (!coreRes.error || !isSchemaOrRelationErr(coreRes.error)) return coreRes;
 
             return fetchAllPaginated<Product>(
               (from, to) =>
@@ -347,7 +373,7 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
                   .range(from, to) as unknown as PromiseLike<{ data: Order[] | null; error: any }>,
               { label: "Dashboard orders", timeoutMs: 12000 },
             );
-            if (!fullRes.error && Array.isArray(fullRes.data) && fullRes.data.length > 0) return fullRes;
+            if (!fullRes.error || !isSchemaOrRelationErr(fullRes.error)) return fullRes;
 
             const coreRes = await fetchAllPaginated<Order>(
               (from, to) =>
@@ -358,7 +384,7 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
                   .range(from, to) as unknown as PromiseLike<{ data: Order[] | null; error: any }>,
               { label: "Dashboard orders fallback", timeoutMs: 12000 },
             );
-            if (!coreRes.error && Array.isArray(coreRes.data) && coreRes.data.length > 0) return coreRes;
+            if (!coreRes.error || !isSchemaOrRelationErr(coreRes.error)) return coreRes;
 
             return fetchAllPaginated<Order>(
               (from, to) =>
@@ -394,11 +420,11 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
             fetchProductsSafe(),
           ]);
 
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || fetchVersionRef.current !== myVersion) return;
 
           // Yield to browser frame before CPU data merging so scrolling/clicks stay responsive
           await yieldToMain();
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || fetchVersionRef.current !== myVersion) return;
 
           const failedResources: string[] = [];
           let firstError: unknown = null;
@@ -408,30 +434,33 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
             if (!firstError) firstError = err;
           };
 
-          // ── Orders (Cloud-Authoritative with Self-Deletion Guardrail) ───────
+          // ── Orders (Cloud-Authoritative + Tombstone Filtered) ───────────────
+          const deletedOrderIds = getDeletedIds(STORAGE_KEYS.DELETED_ORDERS);
           let resolvedOrders: Order[] | null = null;
           if (!oRes.error && Array.isArray(oRes.data)) {
-            resolvedOrders = oRes.data as Order[];
+            resolvedOrders = (oRes.data as Order[]).filter((o) => o && !deletedOrderIds.has(String(o.id)));
           } else {
             recordFailure("orders", oRes.error);
           }
 
-          // ── Collections (Cloud-Authoritative with Self-Deletion Guardrail) ──
+          // ── Collections (Cloud-Authoritative + Tombstone Filtered) ──────────
+          const deletedColIds = getDeletedIds(STORAGE_KEYS.DELETED_COLLECTIONS);
           let resolvedCollections: Collection[] | null = null;
           if (!colRes.error && Array.isArray(colRes.data)) {
-            resolvedCollections = colRes.data as Collection[];
+            resolvedCollections = (colRes.data as Collection[]).filter((c) => c && !deletedColIds.has(String(c.id)));
           } else {
             recordFailure("collections", colRes.error);
           }
 
           // Yield again before customer enrichment & state commit
           await yieldToMain();
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || fetchVersionRef.current !== myVersion) return;
 
-          // ── Customers (Cloud-Authoritative with Self-Deletion Guardrail) ────
+          // ── Customers (Cloud-Authoritative + Tombstone Filtered) ────────────
+          const deletedCustIds = getDeletedIds(STORAGE_KEYS.DELETED_CUSTOMERS);
           let resolvedCustomers: Customer[] | null = null;
           if (!custRes.error && Array.isArray(custRes.data)) {
-            resolvedCustomers = custRes.data as Customer[];
+            resolvedCustomers = (custRes.data as Customer[]).filter((c) => c && !deletedCustIds.has(String(c.id)));
           } else {
             recordFailure("customers", custRes.error);
           }
@@ -457,37 +486,40 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
             prevWeekEnd,
           );
 
-          // Commit ONLY slices that succeeded (guarding against wiping populated UI to [] on partial/transient failures)
+          // Commit ONLY slices that succeeded (only guard empty [] when unauthenticated!)
           startTransition(() => {
-            if (!mountedRef.current) return;
+            if (!mountedRef.current || fetchVersionRef.current !== myVersion) return;
             if (resolvedOrders !== null) {
-              setOrders((prev) => (resolvedOrders!.length === 0 && prev.length >= 3 && !activeSession ? prev : resolvedOrders!));
+              setOrders((prev) => (resolvedOrders!.length === 0 && prev.length > 0 && !activeSession ? prev : resolvedOrders!));
             }
             if (resolvedCollections !== null) {
-              setCollections((prev) => (resolvedCollections!.length === 0 && prev.length >= 3 && !activeSession ? prev : resolvedCollections!));
+              setCollections((prev) => (resolvedCollections!.length === 0 && prev.length > 0 && !activeSession ? prev : resolvedCollections!));
             }
             if (resolvedCustomers !== null) {
-              setCustomers((prev) => (resolvedCustomers!.length === 0 && prev.length >= 3 && !activeSession ? prev : resolvedCustomers!));
+              setCustomers((prev) => (resolvedCustomers!.length === 0 && prev.length > 0 && !activeSession ? prev : resolvedCustomers!));
             }
             if (resolvedProducts !== null) {
-              setProducts((prev) => (resolvedProducts!.length === 0 && prev.length >= 3 ? prev : resolvedProducts!));
+              setProducts((prev) => (resolvedProducts!.length === 0 && prev.length > 0 && !activeSession ? prev : resolvedProducts!));
             }
             setPrevMetrics(computedPrev);
           });
 
-          // Warm persistent localStore in browser idle time WITHOUT truncating lifetime orders/collections (CALC-14)
-          scheduleIdleTask(() => {
-            if (resolvedOrders && resolvedOrders.length > 0) {
-              reconcileOrdersWithRemote(resolvedOrders as any, { persist: true });
+          // Warm persistent localStore silently (silent: true prevents read-triggered storage/broadcast storms)
+          // Cancel any stale prior idle task and double-check fetchVersionRef before writing
+          cancelIdleTaskRef.current?.();
+          cancelIdleTaskRef.current = scheduleIdleTask(() => {
+            if (!mountedRef.current || fetchVersionRef.current !== myVersion || !activeSession) return;
+            if (resolvedOrders !== null) {
+              reconcileOrdersWithRemote(resolvedOrders as any, { persist: true, silent: true });
             }
-            if (resolvedCollections && resolvedCollections.length > 0) {
-              reconcileCollectionsWithRemote(resolvedCollections as any, { persist: true });
+            if (resolvedCollections !== null) {
+              reconcileCollectionsWithRemote(resolvedCollections as any, { persist: true, silent: true });
             }
-            if (resolvedCustomers && resolvedCustomers.length > 0) {
-              mergeAndEnrichCustomers(resolvedCustomers as any, { persist: true });
+            if (resolvedCustomers !== null) {
+              mergeAndEnrichCustomers(resolvedCustomers as any, { persist: true, silent: true });
             }
-            if (resolvedProducts && resolvedProducts.length > 0) {
-              reconcileProductsWithRemote(resolvedProducts as any, { persist: true });
+            if (resolvedProducts !== null) {
+              reconcileProductsWithRemote(resolvedProducts as any, { persist: true, silent: true });
             }
           });
 
@@ -538,6 +570,14 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
           if (mountedRef.current) {
             setLoading(false);
             setRefreshing(false);
+            const pending = pendingFollowupRef.current;
+            if (pending) {
+              pendingFollowupRef.current = null;
+              lastAutoFetchAtRef.current = 0;
+              setTimeout(() => {
+                if (mountedRef.current) void fetchFromSupabase(pending.isManual);
+              }, 250);
+            }
           }
         }
       })();
@@ -560,39 +600,50 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
 
     return () => {
       mountedRef.current = false;
+      cancelIdleTaskRef.current?.();
+      cancelIdleTaskRef.current = null;
       clearTimeout(watchdog);
     };
   }, []);
 
-  // Initial cloud fetch from Supabase SSOT
+  // Initial cloud fetch from Supabase SSOT (re-triggers cleanly if auth userId resolves mid-flight)
   useEffect(() => {
     if (authLoading) return;
     const targetKey = userId ?? "__public__";
     if (initialFetchedForUserRef.current === targetKey) return;
 
-    lastAutoFetchAtRef.current = 0; // Allow initial fetch immediately
-    void fetchFromSupabase(false)
-      .then(() => {
-        if (mountedRef.current) {
-          initialFetchedForUserRef.current = targetKey;
-        }
-      })
-      .catch(() => {
-        initialFetchedForUserRef.current = null;
-      });
+    const runForUser = async () => {
+      lastAutoFetchAtRef.current = 0;
+      if (inFlightRef.current) {
+        await inFlightRef.current.catch(() => {});
+        if (!mountedRef.current) return;
+        lastAutoFetchAtRef.current = 0;
+      }
+      await fetchFromSupabase(false);
+      if (mountedRef.current) {
+        initialFetchedForUserRef.current = targetKey;
+      }
+    };
+
+    void runForUser().catch(() => {
+      initialFetchedForUserRef.current = null;
+    });
   }, [authLoading, userId, fetchFromSupabase]);
 
-  // Single multiplexed Realtime channel for instant zero-lag dashboard invalidation
+  // Single multiplexed Realtime channel (500ms debounce + trailing refresh if busy)
   useEffect(() => {
     let debounceTimer: ReturnType<typeof setTimeout> | undefined;
     const scheduleSync = () => {
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
-        if (mountedRef.current && !inFlightRef.current) {
-          lastAutoFetchAtRef.current = 0;
-          void fetchFromSupabase(false);
+        if (!mountedRef.current) return;
+        if (inFlightRef.current) {
+          pendingFollowupRef.current = { isManual: false };
+          return;
         }
-      }, 2000);
+        lastAutoFetchAtRef.current = 0;
+        void fetchFromSupabase(false);
+      }, 500);
     };
 
     let channel: any = null;

@@ -142,22 +142,27 @@ export function NewOrderModal({
     setLocalProducts(current);
     setLocalCategories(cachedCats);
     if (current.length === 0) {
-      void pullFreshCloudStateToLocalStore({ force: true, silent: true }).then(() => {
-        if (!isMounted) return;
-        setLocalProducts(getProducts());
-        setLocalCategories(getLocalData<Array<{ id: string; name: string }>>(STORAGE_KEYS.CATEGORIES, []));
-      });
+      void pullFreshCloudStateToLocalStore({ force: true, silent: true })
+        .then(() => {
+          if (!isMounted) return;
+          setLocalProducts(getProducts());
+          setLocalCategories(getLocalData<Array<{ id: string; name: string }>>(STORAGE_KEYS.CATEGORIES, []));
+        })
+        .catch(() => {});
     } else if (cachedCats.length === 0) {
-      void supabase
-        .from("categories")
-        .select("id, name")
-        .order("name", { ascending: true })
-        .limit(500)
+      Promise.resolve(
+        supabase
+          .from("categories")
+          .select("id, name")
+          .order("name", { ascending: true })
+          .limit(500)
+      )
         .then(({ data, error }) => {
           if (isMounted && !error && Array.isArray(data) && data.length > 0) {
             setLocalCategories(data as Array<{ id: string; name: string }>);
           }
-        }, () => {});
+        })
+        .catch(() => {});
     }
 
     let timeoutId: any;
@@ -732,7 +737,7 @@ export function NewOrderModal({
     };
   }, [paymentStatusType, paidAmount, total, appliedAdvance, remainingAfterAdvance]);
 
-  function handleFormSubmit() {
+  async function handleFormSubmit() {
     if (saving) return;
     if (!customerId) {
       toast.error(t("selectCustomer") || "Please select a customer");
@@ -884,27 +889,33 @@ export function NewOrderModal({
         ? "Partial"
         : "Unpaid";
 
-    isDirtyRef.current = false;
-    onSave({
-      customer_id: customerId,
-      status: finalOrderStatus,
-      order_date: orderDate?.trim() ? parseDhakaDateTimeToIso(orderDate.trim()) : new Date().toISOString(),
-      delivery_date: deliveryDate?.trim() ? deliveryDate.trim() : null,
-      notes: sanitizeFormulaInput(notes),
-      discount: finalDiscount,
-      subtotal: finalSubtotal,
-      total: finalTotal,
-      payment_status: finalDbPaymentStatus,
-      paymentStatus: paymentStatusType,
-      paid_amount: finalPaid,
-      paidAmount: finalPaid,
-      due_amount: finalDue,
-      dueAmount: finalDue,
-      payment_method: paymentMethod,
-      items: sanitizedItems,
-      advance_applied: finalAppliedAdvance,
-      additional_paid: finalAdditionalCash,
-    });
+    try {
+      await Promise.resolve(
+        onSave({
+          customer_id: customerId,
+          status: finalOrderStatus,
+          order_date: orderDate?.trim() ? parseDhakaDateTimeToIso(orderDate.trim()) : new Date().toISOString(),
+          delivery_date: deliveryDate?.trim() ? deliveryDate.trim() : null,
+          notes: sanitizeFormulaInput(notes),
+          discount: finalDiscount,
+          subtotal: finalSubtotal,
+          total: finalTotal,
+          payment_status: finalDbPaymentStatus,
+          paymentStatus: paymentStatusType,
+          paid_amount: finalPaid,
+          paidAmount: finalPaid,
+          due_amount: finalDue,
+          dueAmount: finalDue,
+          payment_method: paymentMethod,
+          items: sanitizedItems,
+          advance_applied: finalAppliedAdvance,
+          additional_paid: finalAdditionalCash,
+        })
+      );
+      isDirtyRef.current = false;
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to save order");
+    }
   }
 
   return (

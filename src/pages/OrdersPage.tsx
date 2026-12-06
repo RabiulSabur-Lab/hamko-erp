@@ -93,9 +93,12 @@ import {
   voidOrderCollections,
   voidOrderCollectionsVerified,
   isOfflineOnlyRecord,
+  isRpcMissingError,
+  isDeleteInFlight,
+  saveDeletedId,
 } from "@/utils/localStore";
 import { resolveOrderProduct, sanitizeFormulaInput, formatTierLabel } from "@/utils/productUtils";
-import { triggerGlobalLiveSync, clearCloudPullThrottle } from "@/utils/cloudSync";
+import { triggerGlobalLiveSync, clearCloudPullThrottle, normalizePaymentMethod } from "@/utils/cloudSync";
 
 const statuses = ["Draft", "Pending", "Approved", "Delivered", "Cancelled"] as const;
 
@@ -291,6 +294,9 @@ export function OrdersPage() {
     paidAmount: number;
   } | null>(null);
   const [orderToDelete, setOrderToDelete] = useState<Order | null>(null);
+  const [deletingOrderId, setDeletingOrderId] = useState<string | null>(null);
+  const loadVersionRef = useRef(0);
+  const updatingStatusIdsRef = useRef<Set<string>>(new Set());
 
   // Globally accessible User Lookup Map in state, populated synchronously on mount
   const [usersMap, setUsersMap] = useState<Record<string, UserLookupInfo>>(() => buildUserLookupMap(profile));
@@ -354,12 +360,11 @@ export function OrdersPage() {
 
   // Anti-stale data: auto re-fetch on window focus, visibility change, and mobile app resume
   useAutoSync(() => {
-    isMountedRef.current = true;
     void load(false);
   });
 
   async function load(isManual = false) {
-    isMountedRef.current = true;
+    const myVersion = ++loadVersionRef.current;
     if (isManual) {
       setLoading(true);
     }
@@ -392,16 +397,17 @@ export function OrdersPage() {
         ]),
         timeoutPromise,
       ]);
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || myVersion !== loadVersionRef.current) return;
 
-      let resolvedOrderData: any[] | null = !oRes.error && Array.isArray(oRes.data) && oRes.data.length > 0 ? oRes.data : null;
-      if (!resolvedOrderData) {
+      let resolvedOrderData: any[] | null = !oRes.error && Array.isArray(oRes.data) ? oRes.data : null;
+      if (oRes.error) {
         console.warn("Orders primary join query notice, attempting fallback queries:", oRes?.error?.message);
         const fallbackRes = await supabase
           .from("orders")
           .select("*, order_items(*), customer:customers(name, current_due, phone)")
           .order("order_date", { ascending: false });
-        if (!fallbackRes.error && Array.isArray(fallbackRes.data) && fallbackRes.data.length > 0) {
+        if (!isMountedRef.current || myVersion !== loadVersionRef.current) return;
+        if (!fallbackRes.error && Array.isArray(fallbackRes.data)) {
           resolvedOrderData = fallbackRes.data;
         } else {
           // Robust flat query fallbacks: eliminate PostgREST relationship dependency
@@ -409,6 +415,7 @@ export function OrdersPage() {
             .from("orders")
             .select("*, order_items(*)")
             .order("order_date", { ascending: false });
+          if (!isMountedRef.current || myVersion !== loadVersionRef.current) return;
           if (!flatRes.error && Array.isArray(flatRes.data)) {
             resolvedOrderData = flatRes.data;
           } else {
@@ -416,6 +423,7 @@ export function OrdersPage() {
               .from("orders")
               .select("*")
               .order("order_date", { ascending: false });
+            if (!isMountedRef.current || myVersion !== loadVersionRef.current) return;
             if (!bareRes.error && Array.isArray(bareRes.data)) {
               resolvedOrderData = bareRes.data;
             }
@@ -469,7 +477,9 @@ export function OrdersPage() {
 
       if (resolvedOrderData) {
         const deletedIds = getDeletedIds(STORAGE_KEYS.DELETED_ORDERS);
-        const rawOrders = (resolvedOrderData as Order[]).filter((o: any) => !deletedIds.has(o.id));
+        const rawOrders = (resolvedOrderData as Order[]).filter(
+          (o: any) => !deletedIds.has(o.id) && !isDeleteInFlight("orders", o.id)
+        );
         // Clean duplicate line items defensively and fix any inflated totals
         const remoteOrders = rawOrders.map((ord) => {
           const rawItems = ord.order_items || (ord as any).items;
@@ -564,13 +574,16 @@ export function OrdersPage() {
         setProducts(pRes.data as Product[]);
       }
     } catch (err: any) {
+      if (!isMountedRef.current || myVersion !== loadVersionRef.current) return;
       console.warn("Orders fetch notice:", err);
       setIsOfflineMode(true);
       if (isManual) {
         toast.error(err?.message || "Network error loading orders. Showing cached data.");
       }
     } finally {
-      setLoading(false);
+      if (isMountedRef.current && myVersion === loadVersionRef.current) {
+        setLoading(false);
+      }
     }
   }
 
@@ -596,11 +609,11 @@ export function OrdersPage() {
       if (realtimeReloadTimer) clearTimeout(realtimeReloadTimer);
       realtimeReloadTimer = setTimeout(() => {
         if (isMounted) void load();
-      }, 400);
+      }, 450);
     };
 
     const ordChannel = supabase
-      .channel("orders-page-realtime")
+      .channel(`orders-page-realtime-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
       .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, scheduleOrdersReload)
       .on("postgres_changes", { event: "*", schema: "public", table: "order_items" }, scheduleOrdersReload)
       .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, scheduleOrdersReload)
@@ -651,7 +664,7 @@ export function OrdersPage() {
       bodyPrintClass: "printing-invoice",
       orientation: "portrait",
       title: `Order Invoice ${viewing?.order_number || ""}`,
-    });
+    }).catch((err: any) => toast.error(err?.message || "Failed to print invoice"));
   }
 
   function openEdit(o: Order) {
@@ -872,42 +885,34 @@ export function OrdersPage() {
 
         // 1. Atomic Postgres Transaction via `update_order_with_items` RPC (prevents line-item loss on mid-flight error!)
         let atomicEditRpcSucceeded = false;
-        try {
-          const { data: rpcEditData, error: rpcEditErr } = await supabase.rpc("update_order_with_items", {
-            p_order_id: editingOrder.id,
-            p_order: {
-              ...cleanOrderUpdate,
-              order_date: String(cleanOrderUpdate.order_date || "").slice(0, 10) || undefined,
-            },
-            p_items: dbItemsPayload,
-          });
-          if (!rpcEditErr && rpcEditData?.order?.id) {
-            atomicEditRpcSucceeded = true;
-          } else if (rpcEditErr) {
-            const code = String(rpcEditErr.code || "");
-            const msg = String(rpcEditErr.message || "");
-            const isMissingRpc =
-              code === "PGRST202" ||
-              code === "42883" ||
-              msg.toLowerCase().includes("could not find the function") ||
-              msg.toLowerCase().includes("does not exist");
-            if (!isMissingRpc) {
-              toast.error(`Order update failed: ${msg}`);
-              return;
-            }
-          }
-        } catch (rpcEx: any) {
-          console.warn("update_order_with_items RPC notice, attempting fallback:", rpcEx?.message || rpcEx);
+        const { data: rpcEditData, error: rpcEditErr } = await supabase.rpc("update_order_with_items", {
+          p_order_id: editingOrder.id,
+          p_order: {
+            ...cleanOrderUpdate,
+            order_date: String(cleanOrderUpdate.order_date || "").slice(0, 10) || undefined,
+          },
+          p_items: dbItemsPayload,
+        });
+        if (!rpcEditErr && rpcEditData?.order?.id) {
+          atomicEditRpcSucceeded = true;
+        } else if (rpcEditErr && !isRpcMissingError(rpcEditErr)) {
+          toast.error(`Order update failed: ${rpcEditErr.message}`);
+          return;
         }
 
         if (!atomicEditRpcSucceeded) {
-          const { error: orderUpdateErr } = await supabase
+          const { data: updOrderRows, error: orderUpdateErr } = await supabase
             .from("orders")
             .update(cleanOrderUpdate)
-            .eq("id", editingOrder.id);
+            .eq("id", editingOrder.id)
+            .select("id");
 
           if (orderUpdateErr) {
             toast.error(`Order update failed: ${orderUpdateErr.message}`);
+            return;
+          }
+          if (!Array.isArray(updOrderRows) || updOrderRows.length === 0) {
+            toast.error("Order update rejected by database permissions or order no longer exists (0 rows updated).");
             return;
           }
 
@@ -1093,10 +1098,13 @@ export function OrdersPage() {
           if (editTxs.length > 0) {
             const existingTx = getLocalData<StockTransaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
             setLocalData(STORAGE_KEYS.TRANSACTIONS, [...editTxs, ...(Array.isArray(existingTx) ? existingTx : [])]);
-            const dbEditTxs = editTxs.map((tx) => sanitizeStockTxPayload({ ...tx, product: undefined }, true));
-            await supabase.from("stock_transactions").insert(dbEditTxs).then(undefined, (err) => {
-              console.warn("Supabase edit order stock_transactions insert notice:", err);
-            });
+            if (!atomicEditRpcSucceeded) {
+              const dbEditTxs = editTxs.map((tx) => sanitizeStockTxPayload({ ...tx, product: undefined }, true));
+              const { error: txErr } = await supabase.from("stock_transactions").insert(dbEditTxs);
+              if (txErr) {
+                console.warn("Supabase edit order stock_transactions insert notice:", txErr.message);
+              }
+            }
           }
           setProducts(getProducts());
         }
@@ -1207,14 +1215,15 @@ export function OrdersPage() {
         const isDraftWithPayment = (orderFormData.status === "Draft") && additionalCash > 0;
         const effectiveStatus = isDraftWithPayment ? "Pending" : (orderFormData.status || "Pending");
 
-        // 1. Direct Supabase Order Insertion
+        // 1. Atomic Postgres Transaction via `create_order_with_items` RPC FIRST (order + items + stock + collection + customer due)
+        const normalizedOrderIso = orderFormData.order_date || new Date().toISOString();
         const dbOrderPayload = sanitizeOrderPayload({
           id: realOrderId,
           order_number: orderNumber,
           customer_id: orderFormData.customer_id,
           sales_rep_id: repId,
           status: effectiveStatus,
-          order_date: orderFormData.order_date || new Date().toISOString(),
+          order_date: normalizedOrderIso,
           delivery_date: formattedDeliveryDate,
           subtotal: r2(Number(orderFormData.subtotal || 0)),
           discount: r2(Number(orderFormData.discount || 0)),
@@ -1225,13 +1234,6 @@ export function OrdersPage() {
           notes: sanitizeFormulaInput(orderFormData.notes) || null,
         }, true);
 
-        const { error: orderErr } = await supabase.from("orders").insert(dbOrderPayload);
-        if (orderErr) {
-          toast.error(`Order creation failed on server: ${orderErr.message}`);
-          return;
-        }
-
-        // 2. Direct Supabase Order Items Insertion (with product_name/sku_code/purchase_cost snapshot & pre-migration fallback)
         const cleanItemsList = orderFormData.items.map((it: any) => {
           const prodInfo = resolveOrderProduct(it.product, it.product_id, Array.isArray(products) ? products : [], {
             product_name: it.product_name,
@@ -1261,47 +1263,118 @@ export function OrdersPage() {
           };
         });
 
-        if (cleanItemsList.length > 0) {
-          const dbItemsPayload = cleanItemsList.map((it) =>
-            sanitizeOrderItemPayload({
-              id: it.id,
-              order_id: realOrderId,
-              product_id: it.product_id,
-              product_name: it.product_name || it.product?.name || null,
-              sku_code: it.sku_code || it.product?.sku_code || null,
-              purchase_cost: it.purchase_cost ?? null,
-              quantity: it.quantity,
-              unit_price: it.unit_price,
-              discount: it.discount,
-              subtotal: it.subtotal,
-              price_tier: it.price_tier || "DP",
-            }, true)
-          );
-          let { error: itemsErr } = await supabase.from("order_items").insert(dbItemsPayload);
-          if (
-            itemsErr &&
-            (itemsErr.code === "PGRST204" ||
-              String(itemsErr.message || "").includes("product_name") ||
-              String(itemsErr.message || "").includes("sku_code") ||
-              String(itemsErr.message || "").includes("purchase_cost"))
-          ) {
-            const legacyItemsPayload = dbItemsPayload.map(
-              ({ product_name: _pn, sku_code: _sk, purchase_cost: _pc, ...rest }) => rest
-            );
-            const retryRes = await supabase.from("order_items").insert(legacyItemsPayload);
-            itemsErr = retryRes.error;
+        const dbItemsPayload = cleanItemsList.map((it) =>
+          sanitizeOrderItemPayload({
+            id: it.id,
+            order_id: realOrderId,
+            product_id: it.product_id,
+            product_name: it.product_name || it.product?.name || null,
+            sku_code: it.sku_code || it.product?.sku_code || null,
+            purchase_cost: it.purchase_cost ?? null,
+            quantity: it.quantity,
+            unit_price: it.unit_price,
+            discount: it.discount,
+            subtotal: it.subtotal,
+            price_tier: it.price_tier || "DP",
+          }, true)
+        );
+
+        const colNumber = generateCollectionNumber(getCollections());
+        let persistedOrderId = realOrderId;
+        let persistedColId = generateUuid();
+        let atomicCreateRpcSucceeded = false;
+        let collectionPersisted = false;
+
+        const rpcCollectionArg = additionalCash > 0
+          ? {
+              collection_number: colNumber,
+              amount: additionalCash,
+              payment_method: normalizePaymentMethod(orderFormData.payment_method || "Cash"),
+              collection_date: String(normalizedOrderIso).slice(0, 10),
+              notes: `Order ${orderNumber} payment (${payStatus})`,
+            }
+          : null;
+
+        const { data: rpcCreateData, error: rpcCreateErr } = await supabase.rpc("create_order_with_items", {
+          p_order: {
+            ...dbOrderPayload,
+            order_date: String(normalizedOrderIso).slice(0, 10),
+          },
+          p_items: dbItemsPayload,
+          p_collection: rpcCollectionArg,
+        });
+
+        if (!rpcCreateErr && rpcCreateData?.order?.id) {
+          atomicCreateRpcSucceeded = true;
+          persistedOrderId = String(rpcCreateData.order.id);
+          if (rpcCreateData?.collection?.id) {
+            persistedColId = String(rpcCreateData.collection.id);
+            collectionPersisted = true;
+          } else if (additionalCash > 0) {
+            collectionPersisted = true;
           }
-          if (itemsErr) {
-            toast.error(`Order items insertion error: ${itemsErr.message}`);
+        } else if (rpcCreateErr && !isRpcMissingError(rpcCreateErr)) {
+          toast.error(`Order creation failed on server: ${rpcCreateErr.message}`);
+          return;
+        }
+
+        if (!atomicCreateRpcSucceeded) {
+          const { error: orderErr } = await supabase.from("orders").insert(dbOrderPayload);
+          if (orderErr) {
+            toast.error(`Order creation failed on server: ${orderErr.message}`);
             return;
+          }
+
+          if (dbItemsPayload.length > 0) {
+            let { error: itemsErr } = await supabase.from("order_items").insert(dbItemsPayload);
+            if (
+              itemsErr &&
+              (itemsErr.code === "PGRST204" ||
+                String(itemsErr.message || "").includes("product_name") ||
+                String(itemsErr.message || "").includes("sku_code") ||
+                String(itemsErr.message || "").includes("purchase_cost"))
+            ) {
+              const legacyItemsPayload = dbItemsPayload.map(
+                ({ product_name: _pn, sku_code: _sk, purchase_cost: _pc, ...rest }) => rest
+              );
+              const retryRes = await supabase.from("order_items").insert(legacyItemsPayload);
+              itemsErr = retryRes.error;
+            }
+            if (itemsErr) {
+              // Roll back orphaned order header if line items failed to save
+              await supabase.from("orders").delete().eq("id", realOrderId);
+              toast.error(`Order items insertion error: ${itemsErr.message}`);
+              return;
+            }
+          }
+
+          if (additionalCash > 0) {
+            const colCreatedIso = new Date().toISOString();
+            const cleanColPayload = sanitizeCollectionPayload({
+              id: persistedColId,
+              collection_number: colNumber,
+              customer_id: orderFormData.customer_id,
+              order_id: persistedOrderId,
+              amount: additionalCash,
+              payment_method: orderFormData.payment_method || "Cash",
+              collection_date: normalizedOrderIso,
+              collected_by: repId,
+              notes: `Order ${orderNumber} payment (${payStatus})`,
+              created_at: colCreatedIso,
+            }, true);
+
+            const { error: colErr } = await supabase.from("collections").insert(cleanColPayload);
+            if (colErr) {
+              toast.warning(`Order created, but upfront payment collection failed to save: ${colErr.message}`);
+            } else {
+              collectionPersisted = true;
+            }
           }
         }
 
-        // 3. Record linked collection if cash was received
+        // 3. Build confirmed linked collection only if persisted on server
         let createdOrderCollection: Collection | null = null;
-        if (additionalCash > 0) {
-          const colNumber = generateCollectionNumber(getCollections());
-          const colId = generateUuid();
+        if (additionalCash > 0 && collectionPersisted) {
           const colCreatedIso = new Date().toISOString();
           const preOrderBal = orderFormData.customer_id
             ? getCustomerCurrentBalance(orderFormData.customer_id).balance
@@ -1309,32 +1382,14 @@ export function OrdersPage() {
           const prevBeforePay = r2(preOrderBal + (effectiveStatus === "Draft" ? 0 : total));
           const remAfterPay = r2(prevBeforePay - additionalCash);
 
-          const cleanColPayload = sanitizeCollectionPayload({
-            id: colId,
-            collection_number: colNumber,
-            customer_id: orderFormData.customer_id,
-            order_id: realOrderId,
-            amount: additionalCash,
-            payment_method: orderFormData.payment_method || "Cash",
-            collection_date: orderFormData.order_date || colCreatedIso,
-            collected_by: repId,
-            notes: `Order ${orderNumber} payment (${payStatus})`,
-            created_at: colCreatedIso,
-          }, true);
-
-          const { error: colErr } = await supabase.from("collections").insert(cleanColPayload);
-          if (colErr) {
-            console.warn("Notice inserting collection to Supabase:", colErr.message);
-          }
-
           createdOrderCollection = {
-            id: colId,
+            id: persistedColId,
             collection_number: colNumber,
             customer_id: orderFormData.customer_id,
-            order_id: realOrderId,
+            order_id: persistedOrderId,
             amount: additionalCash,
             payment_method: (orderFormData.payment_method as any) || "Cash",
-            collection_date: orderFormData.order_date || colCreatedIso,
+            collection_date: normalizedOrderIso,
             collected_by: repId,
             collector_name: currentOfficerName,
             collected_by_name: currentOfficerName,
@@ -1346,17 +1401,19 @@ export function OrdersPage() {
             remaining_due: remAfterPay,
             previousDue: prevBeforePay,
             remainingDue: remAfterPay,
+            _unsynced: false,
+            is_offline: false,
           };
         }
 
-        // 4. Stock reduction + audit stock_transactions log if created directly as Delivered (CALC-15)
+        // 4. Stock reduction + audit stock_transactions log if created directly as Delivered (skip remote writes when atomic RPC handled them)
         if (effectiveStatus === "Delivered") {
           const perProductQty = new Map<string, number>();
           cleanItemsList.forEach((it) => {
             perProductQty.set(it.product_id, (perProductQty.get(it.product_id) || 0) + it.quantity);
           });
           perProductQty.forEach((qty, pid) => {
-            if (qty > 0) adjustProductStock(pid, -qty, "Main Warehouse");
+            if (qty > 0) adjustProductStock(pid, -qty, "Main Warehouse", { skipRemoteProductUpdate: atomicCreateRpcSucceeded });
           });
           const nowTxIso = new Date().toISOString();
           const deliveredTxs: StockTransaction[] = cleanItemsList.map((it) => ({
@@ -1374,23 +1431,27 @@ export function OrdersPage() {
           }));
           const existingTx = getLocalData<StockTransaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
           setLocalData(STORAGE_KEYS.TRANSACTIONS, [...deliveredTxs, ...(Array.isArray(existingTx) ? existingTx : [])]);
-          const dbDeliveredTxs = deliveredTxs.map((tx) => sanitizeStockTxPayload({ ...tx, product: undefined }, true));
-          await supabase.from("stock_transactions").insert(dbDeliveredTxs).then(undefined, (err) => {
-            console.warn("Supabase delivered order stock_transactions insert notice:", err);
-          });
+          if (!atomicCreateRpcSucceeded) {
+            const dbDeliveredTxs = deliveredTxs.map((tx) => sanitizeStockTxPayload({ ...tx, product: undefined }, true));
+            const { error: txErr } = await supabase.from("stock_transactions").insert(dbDeliveredTxs);
+            if (txErr) {
+              console.warn("Supabase delivered order stock_transactions insert notice:", txErr.message);
+            }
+          }
           setProducts(getProducts());
         }
 
         // 5. Update local state & storage FIRST so ledger recalculation includes the new order & collection
+        const syncedItemsList = cleanItemsList.map((it) => ({ ...it, order_id: persistedOrderId }));
         const newOrderRecord: Order = {
-          id: realOrderId,
+          id: persistedOrderId,
           order_number: orderNumber,
           customer_id: orderFormData.customer_id,
           sales_rep_id: repId || null,
           sales_rep_name: currentOfficerName,
           created_by_name: currentOfficerName,
           sales_rep: profile ? ({ id: profile.id, full_name: profile.full_name, email: profile.email } as any) : undefined,
-          order_date: orderFormData.order_date || new Date().toISOString(),
+          order_date: normalizedOrderIso,
           delivery_date: formattedDeliveryDate,
           status: effectiveStatus as any,
           subtotal: r2(Number(orderFormData.subtotal || 0)),
@@ -1403,15 +1464,17 @@ export function OrdersPage() {
           payment_status: dbPayStatus,
           paymentStatus: payStatus,
           notes: sanitizeFormulaInput(orderFormData.notes) || null,
-          created_at: orderFormData.order_date || new Date().toISOString(),
+          created_at: normalizedOrderIso,
           updated_at: new Date().toISOString(),
           customer: customer || undefined,
-          order_items: cleanItemsList,
+          order_items: syncedItemsList,
+          _unsynced: false,
+          is_offline: false,
         };
 
-        setOrders((prev) => [newOrderRecord, ...prev]);
+        setOrders((prev) => [newOrderRecord, ...prev.filter((o) => o.id !== persistedOrderId && o.id !== realOrderId)]);
         const currentOrders = getOrders();
-        const nextStoredOrders = [newOrderRecord, ...currentOrders.filter((o) => o.id !== realOrderId)];
+        const nextStoredOrders = [newOrderRecord, ...currentOrders.filter((o) => o.id !== persistedOrderId && o.id !== realOrderId)];
         saveOrders(nextStoredOrders);
 
         let nextStoredCols = getCollections();
@@ -1420,7 +1483,7 @@ export function OrdersPage() {
           saveCollections(nextStoredCols);
         }
 
-        // 6. Recalculate master customer ledger using the new order & collection and persist to Supabase
+        // 6. Recalculate master customer ledger (skip redundant remote UPDATE when atomic RPC already recalculated)
         if (orderFormData.customer_id) {
           const ledgerRes = recalculateCustomerLedger(
             orderFormData.customer_id,
@@ -1428,14 +1491,19 @@ export function OrdersPage() {
             nextStoredCols,
             { persist: true }
           );
-          await supabase
-            .from("customers")
-            .update({
-              current_due: ledgerRes.currentDue,
-              due_status: ledgerRes.dueStatus,
-              updated_at: new Date().toISOString(),
-            })
-            .eq("id", orderFormData.customer_id);
+          if (!atomicCreateRpcSucceeded) {
+            const { error: custErr } = await supabase
+              .from("customers")
+              .update({
+                current_due: ledgerRes.currentDue,
+                due_status: ledgerRes.dueStatus,
+                updated_at: new Date().toISOString(),
+              })
+              .eq("id", orderFormData.customer_id);
+            if (custErr) {
+              console.warn("Supabase customer balance sync notice:", custErr.message);
+            }
+          }
         }
 
         dispatchGlobalStateUpdate({ customerId: orderFormData.customer_id, type: "order_created" });
@@ -1458,222 +1526,267 @@ export function OrdersPage() {
       return;
     }
 
-    const currentOrders = getOrders();
-    const orderItemsList = (o.order_items && o.order_items.length > 0)
-      ? o.order_items
-      : ((o as any).items && (o as any).items.length > 0)
-        ? (o as any).items
-        : (currentOrders.find((it) => it.id === o.id)?.order_items || []);
+    // Per-order in-flight lock prevents double stock deduction/restoration from rapid clicks
+    if (updatingStatusIdsRef.current.has(o.id)) return;
+    updatingStatusIdsRef.current.add(o.id);
 
-    const isNowDelivered = status === "Delivered";
-    const wasDelivered = oldStatus === "Delivered";
+    try {
+      const currentOrders = getOrders();
+      const orderItemsList = (o.order_items && o.order_items.length > 0)
+        ? o.order_items
+        : ((o as any).items && (o as any).items.length > 0)
+          ? (o as any).items
+          : (currentOrders.find((it) => it.id === o.id)?.order_items || []);
 
-    // 1. Strict stock validation BEFORE any state, DB, stock, or collection mutation
-    // Aggregate required quantities per product_id so duplicate line items cannot bypass stock checks
-    const isEnforcingStock = ["Pending", "Approved", "Delivered"].includes(status);
-    if (
-      orderItemsList.length > 0 &&
-      isEnforcingStock &&
-      (oldStatus === "Draft" || oldStatus === "Cancelled" || isNowDelivered)
-    ) {
-      const freshProds = getProducts();
-      const requiredByProduct = new Map<string, { qty: number; fallbackName: string }>();
-      for (const it of orderItemsList as any[]) {
-        const pid = String(it.product_id || "").trim();
-        const q = Number(it.quantity) || 0;
-        if (!pid || q <= 0) continue;
-        const prevEntry = requiredByProduct.get(pid);
-        requiredByProduct.set(pid, {
-          qty: (prevEntry?.qty || 0) + q,
-          fallbackName: prevEntry?.fallbackName || it.product_name || it.product?.name || "Product",
+      const isNowDelivered = status === "Delivered";
+      const wasDelivered = oldStatus === "Delivered";
+
+      // 1. Strict stock validation BEFORE any state, DB, stock, or collection mutation
+      const isEnforcingStock = ["Pending", "Approved", "Delivered"].includes(status);
+      if (
+        orderItemsList.length > 0 &&
+        isEnforcingStock &&
+        (oldStatus === "Draft" || oldStatus === "Cancelled" || isNowDelivered)
+      ) {
+        const freshProds = getProducts();
+        const requiredByProduct = new Map<string, { qty: number; fallbackName: string }>();
+        for (const it of orderItemsList as any[]) {
+          const pid = String(it.product_id || "").trim();
+          const q = Number(it.quantity) || 0;
+          if (!pid || q <= 0) continue;
+          const prevEntry = requiredByProduct.get(pid);
+          requiredByProduct.set(pid, {
+            qty: (prevEntry?.qty || 0) + q,
+            fallbackName: prevEntry?.fallbackName || it.product_name || it.product?.name || "Product",
+          });
+        }
+
+        const reservedMap = getProductReservedStockMap(currentOrders, o.id);
+        for (const [pid, req] of requiredByProduct.entries()) {
+          const prod = freshProds.find((p: Product) => String(p.id) === pid);
+          const prodName = prod?.name || req.fallbackName;
+          const curStock = Math.max(0, Number(prod?.stock_quantity ?? (prod as any)?.stock ?? 0));
+          const otherReserved = reservedMap.get(pid) || 0;
+          const availStock = Math.max(0, curStock - otherReserved);
+          if (availStock <= 0 || req.qty > availStock) {
+            toast.error(
+              `Insufficient available stock for ${prodName} (need ${req.qty}, available ${availStock}${
+                otherReserved > 0 ? `, ${otherReserved} reserved by other orders` : ""
+              })`
+            );
+            return;
+          }
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const nowTs = Date.now();
+      const isOfflineOnly = !isValidUuid(o.id) || isOfflineOnlyRecord(o);
+      let rpcHandledAll = false;
+      let rpcVoidedIds: string[] = [];
+
+      // 2. Confirm order status transition in Supabase FIRST (prefer atomic Postgres RPC)
+      if (!isOfflineOnly) {
+        const { data: rpcData, error: rpcErr } = await supabase.rpc("transition_order_status_atomic", {
+          p_order_id: o.id,
+          p_new_status: status,
         });
-      }
 
-      const reservedMap = getProductReservedStockMap(currentOrders, o.id);
-      for (const [pid, req] of requiredByProduct.entries()) {
-        const prod = freshProds.find((p: Product) => String(p.id) === pid);
-        const prodName = prod?.name || req.fallbackName;
-        const curStock = Math.max(0, Number(prod?.stock_quantity ?? (prod as any)?.stock ?? 0));
-        const otherReserved = reservedMap.get(pid) || 0;
-        const availStock = Math.max(0, curStock - otherReserved);
-        if (availStock <= 0 || req.qty > availStock) {
-          toast.error(
-            `Insufficient available stock for ${prodName} (need ${req.qty}, available ${availStock}${
-              otherReserved > 0 ? `, ${otherReserved} reserved by other orders` : ""
-            })`
-          );
+        if (!rpcErr && rpcData) {
+          rpcHandledAll = true;
+          rpcVoidedIds = Array.isArray((rpcData as any)?.voided_collection_ids)
+            ? (rpcData as any).voided_collection_ids.map(String)
+            : [];
+        } else if (rpcErr && !isRpcMissingError(rpcErr)) {
+          toast.error(`Database order status update failed: ${rpcErr.message}`);
+          void load(false);
           return;
+        } else {
+          // Fallback ONLY when atomic RPC is not yet deployed on this DB
+          const dbPatch: Record<string, any> = { status, updated_at: nowIso };
+          if (status === "Cancelled" && oldStatus !== "Cancelled") {
+            dbPatch.paid_amount = 0;
+            dbPatch.due_amount = 0;
+            dbPatch.payment_status = "Unpaid";
+          } else if (oldStatus === "Cancelled" && status !== "Cancelled") {
+            const totalAmt = Math.max(0, Number(o.total_amount || 0));
+            dbPatch.paid_amount = 0;
+            dbPatch.due_amount = totalAmt;
+            dbPatch.payment_status = totalAmt > 0 ? "Unpaid" : "Paid";
+          }
+          const { data: updatedRows, error } = await supabase
+            .from("orders")
+            .update(dbPatch)
+            .eq("id", o.id)
+            .select("id");
+
+          if (error) {
+            toast.error(`Database order status update failed: ${error.message}`);
+            void load(false);
+            return;
+          }
+          if (!updatedRows || updatedRows.length === 0) {
+            toast.error("Database rejected the order status update (permission denied or order no longer exists).");
+            void load(false);
+            return;
+          }
         }
       }
-    }
 
-    const nowIso = new Date().toISOString();
-    const nowTs = Date.now();
-    const isOfflineOnly = !isValidUuid(o.id) || isOfflineOnlyRecord(o);
-
-    // 2. Confirm order status transition in Supabase FIRST before mutating local state, stock, or collections
-    if (!isOfflineOnly) {
-      try {
-        const dbPatch: Record<string, any> = { status, updated_at: nowIso };
+      // 3. Apply confirmed local order mutation
+      const applyOrderPatch = (item: Order): Order => {
+        if (item.id !== o.id) return item;
+        const patch: any = { ...item, status, updated_at: nowIso, _modifiedAt: nowTs, _unsynced: false, is_offline: false };
         if (status === "Cancelled" && oldStatus !== "Cancelled") {
-          dbPatch.paid_amount = 0;
-          dbPatch.due_amount = 0;
-          dbPatch.payment_status = "Unpaid";
+          patch.paid_amount = 0;
+          patch.due_amount = 0;
+          patch.payment_status = "Unpaid";
         } else if (oldStatus === "Cancelled" && status !== "Cancelled") {
-          const totalAmt = Math.max(0, Number(o.total_amount || 0));
-          dbPatch.paid_amount = 0;
-          dbPatch.due_amount = totalAmt;
-          dbPatch.payment_status = totalAmt > 0 ? "Unpaid" : "Paid";
+          const totalAmt = Math.max(0, Number(item.total_amount || 0));
+          patch.paid_amount = 0;
+          patch.due_amount = totalAmt;
+          patch.payment_status = totalAmt > 0 ? "Unpaid" : "Paid";
         }
-        const { data: updatedRows, error } = await supabase
-          .from("orders")
-          .update(dbPatch)
-          .eq("id", o.id)
-          .select("id");
+        return patch;
+      };
 
-        if (error) {
-          console.error("Supabase order status update error:", error.message);
-          toast.error(`Database order status update failed: ${error.message}`);
-          return;
-        }
-        if (!updatedRows || updatedRows.length === 0) {
-          toast.error("Database rejected the order status update (permission denied or order no longer exists).");
-          return;
-        }
-      } catch (err: any) {
-        console.error("Supabase order update exception:", err);
-        toast.error(`Order status update failed: ${err?.message || "Server error"}`);
-        return;
-      }
-    }
+      const nextOrders = currentOrders.map(applyOrderPatch);
+      saveOrders(nextOrders);
+      setOrders((prev) => prev.map(applyOrderPatch));
 
-    // 3. Apply confirmed local order mutation
-    const applyOrderPatch = (item: Order): Order => {
-      if (item.id !== o.id) return item;
-      const patch: any = { ...item, status, updated_at: nowIso, _modifiedAt: nowTs };
+      // 4. Void linked collections locally (and in DB only if atomic RPC did not handle them)
+      let activeCols = getCollections();
       if (status === "Cancelled" && oldStatus !== "Cancelled") {
-        patch.paid_amount = 0;
-        patch.due_amount = 0;
-        patch.payment_status = "Unpaid";
-      } else if (oldStatus === "Cancelled" && status !== "Cancelled") {
-        const totalAmt = Math.max(0, Number(item.total_amount || 0));
-        patch.paid_amount = 0;
-        patch.due_amount = totalAmt;
-        patch.payment_status = totalAmt > 0 ? "Unpaid" : "Paid";
-      }
-      return patch;
-    };
-
-    const nextOrders = currentOrders.map(applyOrderPatch);
-    saveOrders(nextOrders);
-    setOrders((prev) => prev.map(applyOrderPatch));
-
-    // 4. Void linked collections atomically on cancellation (verified in DB)
-    let activeCols = getCollections();
-    if (status === "Cancelled" && oldStatus !== "Cancelled") {
-      const voidRes = await voidOrderCollectionsVerified(o.id, o.order_number);
-      activeCols = voidRes.collections;
-      if (!voidRes.success && voidRes.error) {
-        toast.error(`Order cancelled, but some linked collections could not be voided: ${voidRes.error}`);
-      } else if (voidRes.voidedCount > 0) {
-        toast.info(`Voided ${voidRes.voidedCount} linked collection(s) (${formatBDT(voidRes.voidedAmount)}) for cancelled order.`);
-      }
-    }
-
-    // 5. Recalculate & persist customer due for ANY transition that enters/leaves billable states (Draft/Cancelled <-> Active)
-    const wasBillable = oldStatus !== "Draft" && oldStatus !== "Cancelled";
-    const isBillable = status !== "Draft" && status !== "Cancelled";
-    if (o.customer_id && (wasBillable !== isBillable || status === "Cancelled" || oldStatus === "Cancelled")) {
-      recalculateCustomerLedger(o.customer_id, nextOrders, activeCols, { persist: true });
-      setCustomers(getCustomers());
-    }
-
-    // 6. Inventory Stock Quantity & Transactions handling (ONLY after DB status update confirmed)
-    if (orderItemsList.length > 0 && wasDelivered !== isNowDelivered) {
-      const isDeducting = isNowDelivered; // true = Stock Out (-qty), false = Stock In (+qty)
-      const txType: "Stock Out" | "Stock In" = isDeducting ? "Stock Out" : "Stock In";
-      const txNotes = isDeducting
-        ? `Order ${o.order_number} marked as Delivered`
-        : status === "Cancelled"
-          ? `Order ${o.order_number} cancelled (stock restored)`
-          : `Order ${o.order_number} status reverted to ${status} (stock restored)`;
-
-      // Calculate per-product delta
-      const itemMap = new Map<string, number>();
-      orderItemsList.forEach((it: any) => {
-        const q = Number(it.quantity) || 0;
-        if (q > 0 && it.product_id) {
-          itemMap.set(it.product_id, (itemMap.get(it.product_id) || 0) + q);
+        if (rpcHandledAll) {
+          const voidSet = new Set(rpcVoidedIds);
+          rpcVoidedIds.forEach((cid) => saveDeletedId(STORAGE_KEYS.DELETED_COLLECTIONS, cid));
+          activeCols = activeCols.filter(
+            (c: any) => String(c.order_id || "").trim() !== String(o.id).trim() && !voidSet.has(String(c.id))
+          );
+          saveCollections(activeCols);
+          if (rpcVoidedIds.length > 0) {
+            toast.info(`Voided ${rpcVoidedIds.length} linked collection(s) for cancelled order.`);
+          }
+        } else {
+          const voidRes = await voidOrderCollectionsVerified(o.id, o.order_number);
+          activeCols = voidRes.collections;
+          if (!voidRes.success && voidRes.error) {
+            toast.error(`Order cancelled, but some linked collections could not be voided: ${voidRes.error}`);
+          } else if (voidRes.voidedCount > 0) {
+            toast.info(`Voided ${voidRes.voidedCount} linked collection(s) (${formatBDT(voidRes.voidedAmount)}) for cancelled order.`);
+          }
         }
-      });
-
-      // Mutate products state & localStorage & Supabase using single source of truth adjustProductStock
-      itemMap.forEach((qty, prodId) => {
-        adjustProductStock(prodId, isDeducting ? -qty : qty, "Main Warehouse");
-      });
-      const nextProds = getProducts();
-      setProducts(nextProds);
-
-      // Log Stock Transactions with deterministic UUID so local & cloud records match 1:1
-      const newTransactions: StockTransaction[] = orderItemsList.map((it: any): StockTransaction => {
-        const targetProduct = nextProds.find((p: Product) => p.id === it.product_id) || it.product;
-        return {
-          id: generateUuid(),
-          product_id: it.product_id,
-          transaction_type: txType,
-          quantity: Number(it.quantity) || 1,
-          from_warehouse: "Main",
-          to_warehouse: "Main",
-          reference: o.order_number,
-          notes: txNotes,
-          performed_by: profile?.id ?? null,
-          transaction_date: nowIso,
-          product: targetProduct,
-        };
-      });
-
-      const existingTx: StockTransaction[] = getLocalData<StockTransaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
-      const updatedTx: StockTransaction[] = [...newTransactions, ...(Array.isArray(existingTx) ? existingTx : [])];
-      setLocalData(STORAGE_KEYS.TRANSACTIONS, updatedTx);
-
-      const dbTxPayload = newTransactions.map((tx) =>
-        sanitizeStockTxPayload(
-          {
-            id: tx.id,
-            product_id: tx.product_id,
-            transaction_type: tx.transaction_type,
-            quantity: tx.quantity,
-            from_warehouse: tx.from_warehouse,
-            to_warehouse: tx.to_warehouse,
-            reference: tx.reference,
-            notes: tx.notes,
-            performed_by: tx.performed_by,
-            transaction_date: tx.transaction_date,
-          },
-          true
-        )
-      );
-
-      const { error: txErr } = await supabase.from("stock_transactions").insert(dbTxPayload);
-      if (txErr) {
-        console.warn("Supabase stock_transactions insert error:", txErr.message);
       }
-    }
 
-    dispatchGlobalStateUpdate({ customerId: o.customer_id, type: "order_status_changed" });
-    toast.success(t("updated"));
+      // 5. Recalculate & persist local customer due
+      const wasBillable = oldStatus !== "Draft" && oldStatus !== "Cancelled";
+      const isBillable = status !== "Draft" && status !== "Cancelled";
+      if (o.customer_id && (wasBillable !== isBillable || status === "Cancelled" || oldStatus === "Cancelled")) {
+        recalculateCustomerLedger(o.customer_id, nextOrders, activeCols, { persist: true });
+        setCustomers(getCustomers());
+      }
+
+      // 6. Inventory Stock Quantity & Transactions handling (skip redundant remote writes when atomic RPC handled them)
+      if (orderItemsList.length > 0 && wasDelivered !== isNowDelivered) {
+        const isDeducting = isNowDelivered;
+        const txType: "Stock Out" | "Stock In" = isDeducting ? "Stock Out" : "Stock In";
+        const txNotes = isDeducting
+          ? `Order ${o.order_number} marked as Delivered`
+          : status === "Cancelled"
+            ? `Order ${o.order_number} cancelled (stock restored)`
+            : `Order ${o.order_number} status reverted to ${status} (stock restored)`;
+
+        const itemMap = new Map<string, number>();
+        orderItemsList.forEach((it: any) => {
+          const q = Number(it.quantity) || 0;
+          if (q > 0 && it.product_id) {
+            itemMap.set(it.product_id, (itemMap.get(it.product_id) || 0) + q);
+          }
+        });
+
+        itemMap.forEach((qty, prodId) => {
+          adjustProductStock(prodId, isDeducting ? -qty : qty, "Main Warehouse", {
+            skipRemoteProductUpdate: rpcHandledAll,
+          });
+        });
+        const nextProds = getProducts();
+        setProducts(nextProds);
+
+        const newTransactions: StockTransaction[] = orderItemsList.map((it: any): StockTransaction => {
+          const targetProduct = nextProds.find((p: Product) => p.id === it.product_id) || it.product;
+          return {
+            id: generateUuid(),
+            product_id: it.product_id,
+            transaction_type: txType,
+            quantity: Number(it.quantity) || 1,
+            from_warehouse: "Main",
+            to_warehouse: "Main",
+            reference: o.order_number,
+            notes: txNotes,
+            performed_by: profile?.id ?? null,
+            transaction_date: nowIso,
+            product: targetProduct,
+          };
+        });
+
+        const existingTx: StockTransaction[] = getLocalData<StockTransaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
+        const updatedTx: StockTransaction[] = [...newTransactions, ...(Array.isArray(existingTx) ? existingTx : [])];
+        setLocalData(STORAGE_KEYS.TRANSACTIONS, updatedTx);
+
+        if (!rpcHandledAll && !isOfflineOnly) {
+          const dbTxPayload = newTransactions.map((tx) =>
+            sanitizeStockTxPayload(
+              {
+                id: tx.id,
+                product_id: tx.product_id,
+                transaction_type: tx.transaction_type,
+                quantity: tx.quantity,
+                from_warehouse: tx.from_warehouse,
+                to_warehouse: tx.to_warehouse,
+                reference: tx.reference,
+                notes: tx.notes,
+                performed_by: tx.performed_by,
+                transaction_date: tx.transaction_date,
+              },
+              true
+            )
+          );
+
+          const { error: txErr } = await supabase.from("stock_transactions").insert(dbTxPayload);
+          if (txErr) {
+            console.warn("Supabase stock_transactions insert error:", txErr.message);
+          }
+        }
+      }
+
+      dispatchGlobalStateUpdate({ customerId: o.customer_id, type: "order_status_changed" });
+      toast.success(t("updated"));
+    } catch (err: any) {
+      toast.error(`Order status update failed: ${err?.message || "Server error"}`);
+      void load(false);
+    } finally {
+      updatingStatusIdsRef.current.delete(o.id);
+    }
   }
 
   const proceedDeleteOrder = async (id: string) => {
-    const res = await deleteOrderVerified(id, orders);
-    if (!res.success) {
-      toast.error(res.error || "Failed to delete order from database.");
-      return;
+    if (deletingOrderId) return;
+    setDeletingOrderId(id);
+    try {
+      const res = await deleteOrderVerified(id, orders);
+      if (!res.success) {
+        toast.error(res.error || "Failed to delete order from database.");
+        return;
+      }
+      setOrders(res.orders);
+      setCustomers(getCustomers());
+      setProducts(getProducts());
+      toast.success(t("deleted"));
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to delete order.");
+    } finally {
+      setDeletingOrderId(null);
     }
-    setOrders(res.orders);
-    setCustomers(getCustomers());
-    setProducts(getProducts());
-    toast.success(t("deleted"));
   };
 
   const handleDeleteOrder = (id: string, confirmed = false) => {
@@ -2347,6 +2460,7 @@ export function OrdersPage() {
               <Button
                 variant="destructive"
                 size="sm"
+                disabled={Boolean(deletingOrderId)}
                 onClick={() => {
                   const targetId = cancelledOrderToUnlink.order.id;
                   setCancelledOrderToUnlink(null);
@@ -2388,6 +2502,7 @@ export function OrdersPage() {
               <Button
                 variant="destructive"
                 size="sm"
+                disabled={Boolean(deletingOrderId)}
                 onClick={() => {
                   const targetId = orderToDelete.id;
                   setOrderToDelete(null);

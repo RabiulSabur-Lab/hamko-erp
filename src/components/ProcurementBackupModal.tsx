@@ -48,12 +48,12 @@ export function ProcurementBackupModal({
   const payments = getSupplierPayments();
   const auditLogs = getProcurementAuditLogs();
 
-  function handleDownloadBackup() {
+  async function handleDownloadBackup() {
     try {
       const data = exportProcurementBackupData();
       const jsonStr = JSON.stringify(data, null, 2);
       const dateStr = new Date().toISOString().slice(0, 10);
-      void exportJsonBackup(`procurement_backup_${dateStr}.json`, jsonStr);
+      await exportJsonBackup(`procurement_backup_${dateStr}.json`, jsonStr);
 
       toast.success("Procurement dataset backup (JSON) prepared successfully.");
     } catch (err: any) {

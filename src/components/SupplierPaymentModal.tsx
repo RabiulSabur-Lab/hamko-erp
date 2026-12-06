@@ -15,6 +15,7 @@ import {
   saveSupplierPayment,
   getNextSupplierPaymentNumber,
   matchesSupplierRecord,
+  isRpcMissingError,
   type Supplier,
   type PurchaseInvoice,
   r2,
@@ -80,6 +81,7 @@ export function SupplierPaymentModal({
       isDirtyRef.current = false;
       return;
     }
+    let mounted = true;
     if (!prevOpenRef.current && open) {
       prevOpenRef.current = true;
       isDirtyRef.current = false;
@@ -87,10 +89,13 @@ export function SupplierPaymentModal({
       const refreshed = getSuppliers();
       setSuppliers(refreshed);
       if (refreshed.length <= 1) {
-        void pullFreshCloudStateToLocalStore({ force: true, silent: true }).then(() => {
-          const fresh = getSuppliers();
-          setSuppliers(fresh);
-        });
+        void pullFreshCloudStateToLocalStore({ force: true, silent: true })
+          .then(() => {
+            if (!mounted) return;
+            const fresh = getSuppliers();
+            setSuppliers(fresh);
+          })
+          .catch(() => {});
       }
       const hamko = refreshed.find((s) => s.name && s.name.toLowerCase().includes("hamko")) || refreshed[0];
       const targetSupId = defaultSupplierId || hamko?.id || "";
@@ -123,6 +128,9 @@ export function SupplierPaymentModal({
       setPaymentMode("Bank Transfer");
       setPaymentDate(new Date().toISOString().slice(0, 10));
     }
+    return () => {
+      mounted = false;
+    };
   }, [open, defaultSupplierId, defaultInvoiceId]);
 
   // When supplier changes, update invoice list
@@ -194,7 +202,7 @@ export function SupplierPaymentModal({
               ? "mfs"
               : "cash";
 
-      const { error: spayErr } = await supabase.from("supplier_payments").insert({
+      const paymentPayload = {
         id: paymentId,
         payment_number: finalVoucherNumber,
         reference_no: finalVoucherNumber,
@@ -214,40 +222,59 @@ export function SupplierPaymentModal({
         chalan_id: selectedInvoiceId || null,
         payment_date: paymentDate,
         notes: finalNotes || null,
+      };
+
+      // 1. Prefer atomic Postgres RPC (inserts payment + linked expense + recalculates invoices & supplier payable in 1 tx)
+      let confirmedPaymentId = paymentId;
+      let serverExpense: any = null;
+      let rpcHandled = false;
+      const { data: rpcData, error: rpcErr } = await supabase.rpc("record_supplier_payment_atomic", {
+        p_payment: paymentPayload,
       });
 
-      const isTableCacheNotice =
-        spayErr &&
-        (spayErr.code === "PGRST205" ||
-          spayErr.code === "42P01" ||
-          String(spayErr.message || "").toLowerCase().includes("schema cache") ||
-          String(spayErr.message || "").toLowerCase().includes("does not exist"));
-
-      if (spayErr && !isTableCacheNotice) {
-        toast.error(`Database supplier payment error: ${spayErr.message}`);
+      if (!rpcErr && rpcData) {
+        rpcHandled = true;
+        confirmedPaymentId = String((rpcData as any)?.payment?.id || paymentId);
+        serverExpense = (rpcData as any)?.expense || null;
+      } else if (rpcErr && !isRpcMissingError(rpcErr)) {
+        toast.error(`Database supplier payment error: ${rpcErr.message}`);
         return;
+      } else {
+        const { error: spayErr } = await supabase.from("supplier_payments").insert(paymentPayload);
+        const isMissingTable = spayErr && (spayErr.code === "PGRST205" || spayErr.code === "42P01");
+        if (spayErr && !isMissingTable) {
+          toast.error(`Database supplier payment error: ${spayErr.message}`);
+          return;
+        }
       }
 
-      saveSupplierPayment({
-        id: paymentId,
-        payment_number: finalVoucherNumber,
-        reference_no: finalVoucherNumber,
-        supplier_id: selectedSupplier.id,
-        supplier_name: selectedSupplier.name,
-        amount: payAmount,
-        payment_mode: paymentMode,
-        payment_type: "Payment",
-        bank_name: (paymentMode === "Bank Transfer" || paymentMode === "Cheque") ? bankName.trim() || null : null,
-        cheque_no: paymentMode === "Cheque" ? (chequeNo.trim() || null) : null,
-        cheque_date: paymentMode === "Cheque" ? (chequeDate || null) : null,
-        transaction_id: (paymentMode === "Bank Transfer" || paymentMode === "MFS/Bkash")
-          ? (transactionId.trim() || referenceNo.trim() || null)
-          : null,
-        payment_date: paymentDate,
-        notes: finalNotes || null,
-        invoice_id: selectedInvoiceId || undefined,
-        chalan_id: selectedInvoiceId || undefined,
-      });
+      saveSupplierPayment(
+        {
+          id: confirmedPaymentId,
+          payment_number: finalVoucherNumber,
+          reference_no: finalVoucherNumber,
+          supplier_id: selectedSupplier.id,
+          supplier_name: selectedSupplier.name,
+          amount: payAmount,
+          payment_mode: paymentMode,
+          payment_type: "Payment",
+          bank_name: (paymentMode === "Bank Transfer" || paymentMode === "Cheque") ? bankName.trim() || null : null,
+          cheque_no: paymentMode === "Cheque" ? (chequeNo.trim() || null) : null,
+          cheque_date: paymentMode === "Cheque" ? (chequeDate || null) : null,
+          transaction_id: (paymentMode === "Bank Transfer" || paymentMode === "MFS/Bkash")
+            ? (transactionId.trim() || referenceNo.trim() || null)
+            : null,
+          payment_date: paymentDate,
+          notes: finalNotes || null,
+          invoice_id: selectedInvoiceId || undefined,
+          chalan_id: selectedInvoiceId || undefined,
+        },
+        {
+          skipCloudSync: rpcHandled,
+          synced: true,
+          serverExpense,
+        }
+      );
 
       toast.success(
         `Payment ${finalVoucherNumber} of ${formatBDT(payAmount)} (${paymentMode}) to ${selectedSupplier.name} recorded successfully.`

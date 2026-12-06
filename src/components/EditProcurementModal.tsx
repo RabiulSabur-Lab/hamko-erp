@@ -7,6 +7,13 @@ import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { formatBDT } from "@/lib/utils";
 import { toast } from "sonner";
+import { supabase } from "@/lib/supabase";
+import {
+  sanitizePurchaseInvoicePayload,
+  sanitizeSupplierPaymentPayload,
+  executeWithSchemaResilience,
+  isValidUuid,
+} from "@/lib/payloadSanitizer";
 import {
   updatePurchaseInvoice,
   updateSupplierPayment,
@@ -129,7 +136,7 @@ export function EditProcurementModal({
 
   if (!item) return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (saving) return;
     const hasEditableItems = item.type === "invoice" && invoiceItems.length > 0;
@@ -165,15 +172,32 @@ export function EditProcurementModal({
     setSaving(true);
     try {
       if (item.type === "invoice" && item.invoice) {
-        const res = updatePurchaseInvoice(item.invoice.id, {
+        const updates: Partial<PurchaseInvoice> = {
           invoice_date: date,
           invoice_number: invoiceNumber.trim() || item.invoice.invoice_number,
           total_amount: numAmount,
           ...(hasEditableItems ? { items: invoiceItems } : {}),
           notes: notes.trim() || undefined,
-        });
+        };
+        const previewInvoice = { ...item.invoice, ...updates, updated_at: new Date().toISOString() };
+        const cleanInvoice = sanitizePurchaseInvoicePayload(previewInvoice, false);
+        const dbRes = await executeWithSchemaResilience("purchase_invoices", cleanInvoice, (p) =>
+          isValidUuid(item.invoice!.id)
+            ? supabase.from("purchase_invoices").update(p).eq("id", item.invoice!.id).select("id")
+            : supabase.from("purchase_invoices").update(p).eq("invoice_number", item.invoice!.invoice_number).select("id")
+        );
+        if (dbRes.error) {
+          toast.error(`Database update failed: ${dbRes.error.message}`);
+          return;
+        }
+        if (!Array.isArray(dbRes.data) || dbRes.data.length === 0) {
+          toast.error("Update blocked by database permissions or chalan no longer exists (0 rows updated).");
+          return;
+        }
 
+        const res = updatePurchaseInvoice(item.invoice.id, updates, { skipPrimaryCloudUpdate: true });
         if (res) {
+          isDirtyRef.current = false;
           toast.success(`Purchase Chalan ${res.invoice_number} updated successfully.`);
           onSuccess();
           onClose();
@@ -181,7 +205,7 @@ export function EditProcurementModal({
           toast.error("Failed to update purchase chalan.");
         }
       } else if (item.type === "payment" && item.payment) {
-        const res = updateSupplierPayment(item.payment.id, {
+        const updates: Partial<SupplierPayment> = {
           payment_date: date,
           amount: numAmount,
           payment_mode: paymentMode,
@@ -190,9 +214,26 @@ export function EditProcurementModal({
           cheque_date: paymentMode === "Cheque" ? chequeDate || null : null,
           transaction_id: (paymentMode === "Bank Transfer" || paymentMode === "MFS/Bkash") ? transactionId.trim() || null : null,
           notes: notes.trim() || null,
-        });
+        };
+        const previewPay = { ...item.payment, ...updates };
+        const cleanPayment = sanitizeSupplierPaymentPayload(previewPay, false);
+        const dbRes = await executeWithSchemaResilience("supplier_payments", cleanPayment, (p) =>
+          isValidUuid(item.payment!.id)
+            ? supabase.from("supplier_payments").update(p).eq("id", item.payment!.id).select("id")
+            : supabase.from("supplier_payments").update(p).eq("payment_number", item.payment!.payment_number || "").select("id")
+        );
+        if (dbRes.error) {
+          toast.error(`Database update failed: ${dbRes.error.message}`);
+          return;
+        }
+        if (!Array.isArray(dbRes.data) || dbRes.data.length === 0) {
+          toast.error("Update blocked by database permissions or voucher no longer exists (0 rows updated).");
+          return;
+        }
 
+        const res = updateSupplierPayment(item.payment.id, updates, { skipPrimaryCloudUpdate: true });
         if (res) {
+          isDirtyRef.current = false;
           toast.success(`Payment Voucher ${res.payment_number} updated successfully.`);
           onSuccess();
           onClose();
@@ -200,14 +241,33 @@ export function EditProcurementModal({
           toast.error("Failed to update payment voucher.");
         }
       } else if (item.type === "debit_note" && item.payment) {
-        const res = updateSupplierPayment(item.payment.id, {
+        const rawNote = notes.trim() || reason.trim() || "Purchase Return / Debit Note";
+        const taggedNote = /\[DEBIT_NOTE\]/i.test(rawNote) ? rawNote : `[DEBIT_NOTE] ${rawNote}`;
+        const updates: Partial<SupplierPayment> = {
           payment_date: date,
           amount: numAmount,
           reason: reason.trim() || notes.trim() || "Damaged goods return",
-          notes: notes.trim() || reason.trim() || "Purchase Return / Debit Note",
-        });
+          notes: taggedNote,
+        };
+        const previewDn = { ...item.payment, ...updates };
+        const cleanDn = sanitizeSupplierPaymentPayload(previewDn, false);
+        const dbRes = await executeWithSchemaResilience("supplier_payments", cleanDn, (p) =>
+          isValidUuid(item.payment!.id)
+            ? supabase.from("supplier_payments").update(p).eq("id", item.payment!.id).select("id")
+            : supabase.from("supplier_payments").update(p).eq("payment_number", item.payment!.payment_number || "").select("id")
+        );
+        if (dbRes.error) {
+          toast.error(`Database update failed: ${dbRes.error.message}`);
+          return;
+        }
+        if (!Array.isArray(dbRes.data) || dbRes.data.length === 0) {
+          toast.error("Update blocked by database permissions or debit note no longer exists (0 rows updated).");
+          return;
+        }
 
+        const res = updateSupplierPayment(item.payment.id, updates, { skipPrimaryCloudUpdate: true });
         if (res) {
+          isDirtyRef.current = false;
           toast.success(`Debit Note ${res.reference_no || res.payment_number} updated successfully.`);
           onSuccess();
           onClose();

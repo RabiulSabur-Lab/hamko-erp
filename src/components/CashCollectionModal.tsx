@@ -38,6 +38,7 @@ import {
   dispatchGlobalStateUpdate,
   r2,
   generateCollectionNumber,
+  isRpcMissingError,
 } from "@/utils/localStore";
 import { normalizePaymentMethod } from "@/utils/cloudSync";
 import {
@@ -136,21 +137,30 @@ export function CashCollectionModal({
     if (propOrders) setInternalOrders(propOrders);
   }, [propOrders]);
 
-  // Real-time synchronization upon collection / storage update
+  const [ledgerRevision, setLedgerRevision] = useState(0);
+
+  // Deduplicated, debounced real-time synchronization only while modal is open
   useEffect(() => {
+    if (!open) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const handleUpdate = () => {
-      setInternalCustomers(getLocalData<Customer[]>(STORAGE_KEYS.CUSTOMERS, []));
-      setInternalOrders(getOrders());
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        setInternalCustomers(getLocalData<Customer[]>(STORAGE_KEYS.CUSTOMERS, []));
+        setInternalOrders(getOrders());
+        setLedgerRevision((r) => r + 1);
+      }, 300);
     };
     window.addEventListener("sales_erp_storage_update", handleUpdate);
     window.addEventListener("customer_ledger_updated", handleUpdate);
     window.addEventListener("storage", handleUpdate);
     return () => {
+      if (timer) clearTimeout(timer);
       window.removeEventListener("sales_erp_storage_update", handleUpdate);
       window.removeEventListener("customer_ledger_updated", handleUpdate);
       window.removeEventListener("storage", handleUpdate);
     };
-  }, []);
+  }, [open]);
 
   const customers: Customer[] = internalCustomers;
   const allOrders: Order[] = internalOrders;
@@ -237,19 +247,6 @@ export function CashCollectionModal({
   }, [open, editingCollection?.id]);
 
   const selectedCustomer: Customer | undefined = customers.find((c: Customer) => c.id === customerId);
-
-  const [ledgerRevision, setLedgerRevision] = useState(0);
-  useEffect(() => {
-    const bump = () => setLedgerRevision((r) => r + 1);
-    window.addEventListener("sales_erp_storage_update", bump);
-    window.addEventListener("customer_ledger_updated", bump);
-    window.addEventListener("storage", bump);
-    return () => {
-      window.removeEventListener("sales_erp_storage_update", bump);
-      window.removeEventListener("customer_ledger_updated", bump);
-      window.removeEventListener("storage", bump);
-    };
-  }, []);
 
   // Unified Signed Running Balance Calculation from Master Ledger
   // Positive = Current Due, Negative = Advance Deposit
@@ -384,37 +381,103 @@ export function CashCollectionModal({
         !isEditing
       );
 
+      let savedColId = colId;
+      let rpcHandledBalances = false;
       let saveErr: any = null;
+      const normalizedMethod = normalizePaymentMethod(paymentMethod || "Cash");
+
       if (isEditing) {
-        const res = await supabase.from("collections").update(cleanColPayload).eq("id", colId);
-        saveErr = res.error;
-        if (
-          saveErr &&
-          (saveErr.code === "PGRST204" ||
-            String(saveErr.message || "").includes("settlement_discount") ||
-            String(saveErr.message || "").includes("settlement_reason"))
-        ) {
-          const { settlement_discount: _sd, settlement_reason: _sr, ...legacyPayload } = cleanColPayload;
-          const retry = await supabase
-            .from("collections")
-            .update({ ...legacyPayload, notes: fallbackTaggedNote || null })
-            .eq("id", colId);
-          saveErr = retry.error;
+        // Prefer atomic Postgres RPC (updates collection + rebalances old/new orders & old/new customers in 1 transaction)
+        const { data: rpcData, error: rpcErr } = await supabase.rpc("update_collection_atomic", {
+          p_collection_id: colId,
+          p_payload: {
+            customer_id: customerId,
+            order_id: orderId || null,
+            amount: amt,
+            settlement_discount: discAmt > 0 && isUserAdmin ? discAmt : 0,
+            settlement_reason: settlementReasonClean || null,
+            payment_method: normalizedMethod,
+            collection_date: normalizedColIso.slice(0, 10),
+            notes: cleanBaseNote || null,
+          },
+        });
+        if (!rpcErr && rpcData) {
+          rpcHandledBalances = true;
+          savedColId = String((rpcData as any)?.collection?.id || colId);
+        } else if (rpcErr && !isRpcMissingError(rpcErr)) {
+          saveErr = rpcErr;
+        } else {
+          // Fallback only if RPC is not deployed on this DB
+          const res = await supabase.from("collections").update(cleanColPayload).eq("id", colId).select("id");
+          saveErr = res.error;
+          let updatedRows = res.data;
+          if (
+            saveErr &&
+            (saveErr.code === "PGRST204" ||
+              String(saveErr.message || "").includes("settlement_discount") ||
+              String(saveErr.message || "").includes("settlement_reason"))
+          ) {
+            const { settlement_discount: _sd, settlement_reason: _sr, ...legacyPayload } = cleanColPayload;
+            const retry = await supabase
+              .from("collections")
+              .update({ ...legacyPayload, notes: fallbackTaggedNote || null })
+              .eq("id", colId)
+              .select("id");
+            saveErr = retry.error;
+            updatedRows = retry.data;
+          }
+          if (!saveErr && (!Array.isArray(updatedRows) || updatedRows.length === 0)) {
+            saveErr = { message: "Update rejected by database permissions or record no longer exists (0 rows updated)." };
+          }
         }
       } else {
-        const res = await supabase.from("collections").insert(cleanColPayload);
-        saveErr = res.error;
-        if (
-          saveErr &&
-          (saveErr.code === "PGRST204" ||
-            String(saveErr.message || "").includes("settlement_discount") ||
-            String(saveErr.message || "").includes("settlement_reason"))
-        ) {
-          const { settlement_discount: _sd, settlement_reason: _sr, ...legacyPayload } = cleanColPayload;
-          const retry = await supabase
-            .from("collections")
-            .insert({ ...legacyPayload, notes: fallbackTaggedNote || null });
-          saveErr = retry.error;
+        // Prefer atomic `record_collection` RPC when no settlement discount is applied
+        let shouldDirectInsert = discAmt > 0 && isUserAdmin;
+        if (!shouldDirectInsert) {
+          const { data: rpcData, error: rpcErr } = await supabase.rpc("record_collection", {
+            p_collection_number: colNum,
+            p_customer_id: customerId,
+            p_order_id: orderId || null,
+            p_amount: amt,
+            p_payment_method: normalizedMethod,
+            p_collection_date: normalizedColIso.slice(0, 10),
+            p_collected_by: isValidUuid(profile?.id) ? profile?.id : null,
+            p_notes: cleanBaseNote || "",
+          });
+          const resolvedRpcId = (rpcData as any)?.collection?.id || (rpcData as any)?.id;
+          if (!rpcErr && resolvedRpcId) {
+            savedColId = String(resolvedRpcId);
+            rpcHandledBalances = true;
+          } else if (rpcErr && isRpcMissingError(rpcErr)) {
+            shouldDirectInsert = true;
+          } else {
+            // Do NOT fall back on network/timeout/permission errors (prevents duplicate inserts!)
+            saveErr = rpcErr || { message: "No database confirmation returned from record_collection." };
+          }
+        }
+
+        if (shouldDirectInsert) {
+          const res = await supabase.from("collections").insert(cleanColPayload).select("id").single();
+          saveErr = res.error;
+          let insertedId = (res.data as any)?.id;
+          if (
+            saveErr &&
+            (saveErr.code === "PGRST204" ||
+              String(saveErr.message || "").includes("settlement_discount") ||
+              String(saveErr.message || "").includes("settlement_reason"))
+          ) {
+            const { settlement_discount: _sd, settlement_reason: _sr, ...legacyPayload } = cleanColPayload;
+            const retry = await supabase
+              .from("collections")
+              .insert({ ...legacyPayload, notes: fallbackTaggedNote || null })
+              .select("id")
+              .single();
+            saveErr = retry.error;
+            insertedId = (retry.data as any)?.id;
+          }
+          if (!saveErr && insertedId) {
+            savedColId = String(insertedId);
+          }
         }
       }
 
@@ -428,7 +491,7 @@ export function CashCollectionModal({
       // 2. Confirmed in Supabase: build synced local record (is_offline: false, _unsynced: false)
       const currentOfficerName = profile?.full_name || "Sales Officer";
       const collectionRecord: Collection = {
-        id: colId,
+        id: savedColId,
         collection_number: colNum,
         customer_id: customerId,
         order_id: orderId || null,
@@ -464,36 +527,43 @@ export function CashCollectionModal({
 
       const storedCols: Collection[] = getLocalData<Collection[]>(STORAGE_KEYS.COLLECTIONS, []);
       const nextCols: Collection[] = isEditing
-        ? storedCols.map((c) => (c.id === colId ? collectionRecord : c))
-        : [collectionRecord, ...storedCols.filter((c) => c.id !== colId)];
+        ? storedCols.map((c) => (c.id === savedColId ? collectionRecord : c))
+        : [collectionRecord, ...storedCols.filter((c) => c.id !== savedColId)];
       saveCollections(nextCols);
 
-      // 3. Real-time Customer Balance Sync & Supabase update (both current and previous customer on reassignment)
+      // 3. Real-time Customer Balance Sync (skip redundant Supabase UPDATE when atomic RPC already recalculated!)
       let updatedCustDue = 0;
       let updatedCustStatus: "Clear" | "Partial" | "Overdue" = "Clear";
+      const secondaryErrors: string[] = [];
       if (targetCustomer?.id) {
         const syncRes = updateCustomerBalance(targetCustomer.id, allOrders, nextCols);
         updatedCustDue = syncRes.currentDue;
         updatedCustStatus = syncRes.dueStatus as any;
-        const cleanCustUpdate = sanitizeCustomerPayload({
-          current_due: updatedCustDue,
-          due_status: updatedCustStatus,
-          updated_at: new Date().toISOString(),
-        });
-        await supabase.from("customers").update(cleanCustUpdate).eq("id", targetCustomer.id);
+        if (!rpcHandledBalances) {
+          const cleanCustUpdate = sanitizeCustomerPayload({
+            current_due: updatedCustDue,
+            due_status: updatedCustStatus,
+            updated_at: new Date().toISOString(),
+          });
+          const { error: custUpdErr } = await supabase.from("customers").update(cleanCustUpdate).eq("id", targetCustomer.id);
+          if (custUpdErr) secondaryErrors.push(`customer due sync: ${custUpdErr.message}`);
+        }
       }
       if (isEditing && editingCollection?.customer_id && editingCollection.customer_id !== targetCustomer?.id) {
         const oldCustSync = updateCustomerBalance(editingCollection.customer_id, allOrders, nextCols);
-        await supabase
-          .from("customers")
-          .update(
-            sanitizeCustomerPayload({
-              current_due: oldCustSync.currentDue,
-              due_status: oldCustSync.dueStatus,
-              updated_at: new Date().toISOString(),
-            })
-          )
-          .eq("id", editingCollection.customer_id);
+        if (!rpcHandledBalances) {
+          const { error: oldCustErr } = await supabase
+            .from("customers")
+            .update(
+              sanitizeCustomerPayload({
+                current_due: oldCustSync.currentDue,
+                due_status: oldCustSync.dueStatus,
+                updated_at: new Date().toISOString(),
+              })
+            )
+            .eq("id", editingCollection.customer_id);
+          if (oldCustErr) secondaryErrors.push(`previous customer sync: ${oldCustErr.message}`);
+        }
       }
       refreshCustomers();
 
@@ -521,17 +591,20 @@ export function CashCollectionModal({
               ? { ...o, paid_amount: revertedPaid, due_amount: revertedDue, payment_status: revertedStatus as any }
               : o
           );
-          await supabase
-            .from("orders")
-            .update(
-              sanitizeOrderPayload({
-                paid_amount: revertedPaid,
-                due_amount: revertedDue,
-                payment_status: revertedStatus,
-                updated_at: new Date().toISOString(),
-              })
-            )
-            .eq("id", previousOrderId);
+          if (!rpcHandledBalances) {
+            const { error: oldOrdErr } = await supabase
+              .from("orders")
+              .update(
+                sanitizeOrderPayload({
+                  paid_amount: revertedPaid,
+                  due_amount: revertedDue,
+                  payment_status: revertedStatus,
+                  updated_at: new Date().toISOString(),
+                })
+              )
+              .eq("id", previousOrderId);
+            if (oldOrdErr) secondaryErrors.push(`previous order sync: ${oldOrdErr.message}`);
+          }
         }
       }
 
@@ -549,17 +622,20 @@ export function CashCollectionModal({
             : o
         );
 
-        await supabase
-          .from("orders")
-          .update(
-            sanitizeOrderPayload({
-              paid_amount: newPaid,
-              due_amount: newDue,
-              payment_status: newStatus,
-              updated_at: new Date().toISOString(),
-            })
-          )
-          .eq("id", targetOrder.id);
+        if (!rpcHandledBalances) {
+          const { error: ordErr } = await supabase
+            .from("orders")
+            .update(
+              sanitizeOrderPayload({
+                paid_amount: newPaid,
+                due_amount: newDue,
+                payment_status: newStatus,
+                updated_at: new Date().toISOString(),
+              })
+            )
+            .eq("id", targetOrder.id);
+          if (ordErr) secondaryErrors.push(`order balance sync: ${ordErr.message}`);
+        }
       }
 
       if (targetOrder || (previousOrderId && previousOrderId !== currentOrderId)) {
@@ -567,12 +643,12 @@ export function CashCollectionModal({
       }
 
       dispatchGlobalStateUpdate({ customerId: targetCustomer?.id, type: isEditing ? "collection_updated" : "collection_created" });
-      if (typeof window !== "undefined") {
-        window.dispatchEvent(new Event("sales_erp_storage_update"));
-        window.dispatchEvent(new Event("storage"));
-      }
 
-      toast.success(isEditing ? (t("updated") || "Collection updated successfully") : (t("created") || "Collection recorded successfully"));
+      if (secondaryErrors.length > 0) {
+        toast.warning(`Collection saved, but background balance sync reported an issue (${secondaryErrors.join("; ")}). Refreshing data is recommended.`);
+      } else {
+        toast.success(isEditing ? (t("updated") || "Collection updated successfully") : (t("created") || "Collection recorded successfully"));
+      }
       isDirtyRef.current = false;
       onSaved?.(collectionRecord);
       onClose();

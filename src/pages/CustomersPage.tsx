@@ -88,11 +88,14 @@ export function CustomersPage() {
   const [areas, setAreas] = useState<Area[]>(() => getAreas());
   const [areaFilter, setAreaFilter] = useState("");
   const [officerFilter, setOfficerFilter] = useState("");
+  const [updatingStatusId, setUpdatingStatusId] = useState<string | null>(null);
+  const [deletingCustomerId, setDeletingCustomerId] = useState<string | null>(null);
   const mountedRef = useRef(true);
+  const loadVersionRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
-    loadData();
+    void loadData();
 
     // Watchdog timer: automatically release loading spinner within 3.5s
     const watchdog = setTimeout(() => {
@@ -111,11 +114,11 @@ export function CustomersPage() {
       if (realtimeTimer) clearTimeout(realtimeTimer);
       realtimeTimer = setTimeout(() => {
         if (mountedRef.current) void loadData();
-      }, 400);
+      }, 450);
     };
 
     const custChannel = supabase
-      .channel("customers-page-realtime")
+      .channel(`customers-page-realtime-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
       .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, scheduleReload)
       .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, scheduleReload)
       .on("postgres_changes", { event: "*", schema: "public", table: "collections" }, scheduleReload)
@@ -137,11 +140,11 @@ export function CustomersPage() {
 
   // Anti-stale data: auto re-fetch on window focus, visibility change, and mobile app resume
   useAutoSync(() => {
-    loadData(false);
+    void loadData(false);
   });
 
   async function loadData(isManual = false) {
-    mountedRef.current = true;
+    const myVersion = ++loadVersionRef.current;
     if (isManual) {
       setLoading(true);
     }
@@ -171,19 +174,21 @@ export function CustomersPage() {
         ]),
         timeoutPromise,
       ]);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
 
       let custData: Customer[] | null = !cRes.error && Array.isArray(cRes.data) ? (cRes.data as Customer[]) : null;
-      if (!custData) {
+      if (cRes.error) {
         console.warn("Customers joined select notice, attempting fallback query:", cRes?.error?.message);
         const fbRes = await supabase.from("customers").select("*").order("name", { ascending: true });
+        if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
         if (!fbRes.error && Array.isArray(fbRes.data)) {
           custData = fbRes.data as Customer[];
         }
       }
 
       if (custData && mountedRef.current) {
-        const enriched = mergeAndEnrichCustomers(custData, { persist: true });
+        // Silent cache persistence on reads (never broadcast cross-device mutation storms!)
+        const enriched = mergeAndEnrichCustomers(custData, { persist: true, silent: true });
         setCustomers(enriched);
         if (isManual) {
           toast.success(`Live sync: ${enriched.length} customers/outlets synchronized`);
@@ -199,27 +204,26 @@ export function CustomersPage() {
         setTerritories(tRes.data);
       }
       if (!oRes.error && Array.isArray(oRes.data)) {
-        const reconciledOrders = reconcileOrdersWithRemote(oRes.data as unknown as Order[], { persist: true });
+        const reconciledOrders = reconcileOrdersWithRemote(oRes.data as unknown as Order[], { persist: true, silent: true });
         if (mountedRef.current) setOrders(reconciledOrders);
       }
       if (!colRes.error && Array.isArray(colRes.data)) {
-        const reconciledCols = reconcileCollectionsWithRemote(colRes.data as unknown as Collection[], { persist: true });
+        const reconciledCols = reconcileCollectionsWithRemote(colRes.data as unknown as Collection[], { persist: true, silent: true });
         if (mountedRef.current) setCollections(reconciledCols);
       }
       setIsOfflineMode(false);
     } catch (err: any) {
+      if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
       console.warn("Using local customer cache due to fetch error:", err);
-      if (mountedRef.current) {
-        setCustomers((prev) => (prev.length > 0 ? prev : getCustomers()));
-        setOrders((prev) => (prev.length > 0 ? prev : getOrders()));
-        setCollections((prev) => (prev.length > 0 ? prev : getCollections()));
-      }
+      setCustomers((prev) => (prev.length > 0 ? prev : getCustomers()));
+      setOrders((prev) => (prev.length > 0 ? prev : getOrders()));
+      setCollections((prev) => (prev.length > 0 ? prev : getCollections()));
       setIsOfflineMode(true);
       if (isManual) {
         toast.error(err?.message || "Network error synchronizing customers. Showing cached records.");
       }
     } finally {
-      setLoading(false);
+      if (mountedRef.current && myVersion === loadVersionRef.current) setLoading(false);
     }
   }
 
@@ -344,6 +348,7 @@ export function CustomersPage() {
   }
 
   async function handleStatusChange(c: Customer, newStatus: "Active" | "Inactive") {
+    if (updatingStatusId) return;
     if (!canModifyCustomer(c)) {
       toast.error("Permission denied: You can only edit customers created by or assigned to yourself.");
       return;
@@ -356,48 +361,56 @@ export function CustomersPage() {
       is_active,
     });
 
-    const updatedCustomer: Customer = {
-      ...c,
-      status: newStatus,
-      is_active,
-      notes: updatedNotes,
-      updated_at: nowIso,
-      _modifiedAt: Date.now(),
-    };
-
-    // 1. Immediately update store & write full array to localStorage (skip duplicate background upsert)
-    updateCustomer(updatedCustomer, { skipCloudSync: true });
-
-    // 2. Instant local UI state update
-    setCustomers((prev) =>
-      prev.map((item) => (item.id === c.id ? updatedCustomer : item))
-    );
-    dispatchGlobalStateUpdate({ customerId: c.id, type: "customer_updated" });
-
-    // 3. Sync to Supabase and explicitly verify error status
+    setUpdatingStatusId(c.id);
     try {
-      const { error } = await supabase
+      // 1. Await authoritative Supabase confirmation FIRST (with .select("id") to detect 0-row RLS denials)
+      const { data: updatedRows, error } = await supabase
         .from("customers")
         .update({
           is_active,
           notes: updatedNotes,
           updated_at: nowIso,
         })
-        .eq("id", c.id);
+        .eq("id", c.id)
+        .select("id");
 
       if (error) {
         console.error("Supabase customer status update error:", error);
         toast.error(`Database sync error: ${error.message}`);
         return;
       }
+      if (!Array.isArray(updatedRows) || updatedRows.length === 0) {
+        toast.error("Database rejected the customer status update (permission denied or outlet no longer exists).");
+        return;
+      }
+
+      // 2. Confirmed in Supabase: commit to local store & UI state
+      const updatedCustomer: Customer = {
+        ...c,
+        status: newStatus,
+        is_active,
+        notes: updatedNotes,
+        updated_at: nowIso,
+        _unsynced: false,
+        is_offline: false,
+        _modifiedAt: Date.now(),
+      };
+      updateCustomer(updatedCustomer, { skipCloudSync: true });
+      setCustomers((prev) =>
+        prev.map((item) => (item.id === c.id ? updatedCustomer : item))
+      );
+      dispatchGlobalStateUpdate({ customerId: c.id, type: "customer_updated" });
       toast.success(`Customer "${c.outlet_name || c.name}" marked as ${newStatus}`);
     } catch (err: any) {
-      console.warn("Supabase customer status sync exception (persisted locally):", err);
+      console.warn("Supabase customer status sync exception:", err);
       toast.error(`Sync error: ${err?.message || "Failed to update status on server"}`);
+    } finally {
+      setUpdatingStatusId(null);
     }
   }
 
   async function handleDeleteCustomer(c: Customer) {
+    if (deletingCustomerId) return;
     if (!canModifyCustomer(c)) {
       toast.error("Permission denied: You can only delete customers created by or assigned to yourself.");
       return;
@@ -420,12 +433,20 @@ export function CustomersPage() {
       return;
     }
 
-    // 2. Query whether the customer has linked records in Supabase (orders, collections)
+    setDeletingCustomerId(c.id);
     try {
+      // 2. Verify whether the customer has linked records in Supabase (orders, collections)
       const [remoteOrdersRes, remoteColsRes] = await Promise.all([
         supabase.from("orders").select("id").eq("customer_id", c.id).limit(1),
         supabase.from("collections").select("id").eq("customer_id", c.id).limit(1),
       ]);
+
+      if (remoteOrdersRes.error || remoteColsRes.error) {
+        toast.error(
+          `Could not verify linked financial history: ${remoteOrdersRes.error?.message || remoteColsRes.error?.message}`
+        );
+        return;
+      }
 
       const hasLinkedRemoteOrders = Boolean(remoteOrdersRes.data && remoteOrdersRes.data.length > 0);
       const hasLinkedRemoteCols = Boolean(remoteColsRes.data && remoteColsRes.data.length > 0);
@@ -434,20 +455,10 @@ export function CustomersPage() {
         toast.error("Cannot delete customer with existing orders or financial history. Mark as Inactive instead.");
         return;
       }
-    } catch (checkErr) {
-      console.warn("Pre-delete relational check query skipped or failed:", checkErr);
-    }
 
-    const prevCustomers = customers;
-
-    // 3. Instant local state removal
-    setCustomers((prev) => prev.filter((item) => item.id !== c.id));
-
-    // 4. Delegate to database deletion wrapped in try-catch to catch FK constraints gracefully
-    try {
+      // 3. Await authoritative DB deletion FIRST before mutating React state (never overwrite concurrent changes on rollback!)
       const res = await deleteCustomer(c.id);
       if (!res.success) {
-        setCustomers(prevCustomers);
         const isFkError =
           res.error &&
           (res.error.includes("foreign key") ||
@@ -462,11 +473,12 @@ export function CustomersPage() {
         } else {
           toast.error(`Delete failed: ${res.error || "Failed to delete customer"}`);
         }
-      } else {
-        toast.success(t("deleted"));
+        return;
       }
+
+      setCustomers((prev) => prev.filter((item) => item.id !== c.id));
+      toast.success(t("deleted"));
     } catch (err: any) {
-      setCustomers(prevCustomers);
       console.error("deleteCustomer exception caught:", err);
       const isFkError =
         err?.code === "23503" ||
@@ -481,6 +493,8 @@ export function CustomersPage() {
       } else {
         toast.error(`Delete failed: ${err?.message || "Failed to delete customer"}`);
       }
+    } finally {
+      setDeletingCustomerId(null);
     }
   }
 
@@ -615,9 +629,13 @@ export function CustomersPage() {
             size="sm"
             onClick={async () => {
               setLoading(true);
-              clearCloudPullThrottle();
-              await triggerGlobalLiveSync({ silent: true });
-              await loadData(true);
+              try {
+                clearCloudPullThrottle();
+                await triggerGlobalLiveSync({ silent: true });
+                await loadData(true);
+              } finally {
+                if (mountedRef.current) setLoading(false);
+              }
             }}
             disabled={loading}
             title="Live cloud sync"

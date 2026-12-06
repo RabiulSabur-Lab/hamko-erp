@@ -32,6 +32,10 @@ import {
   reconcileCategoriesWithRemote,
   isPendingOfflineRecord,
   dispatchGlobalStateUpdate,
+  isRpcMissingError,
+  markDeleteInFlight,
+  clearDeleteInFlight,
+  isDeleteInFlight,
 } from "@/utils/localStore";
 import {
   sanitizeFormulaInput,
@@ -122,10 +126,11 @@ export function ProductsPage() {
   const [savingCat, setSavingCat] = useState(false);
   const [deletingCatId, setDeletingCatId] = useState<string | null>(null);
   const mountedRef = useRef(true);
+  const loadVersionRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
-    loadData();
+    void loadData();
 
     // Watchdog timer: automatically release loading spinner within 3.5s
     const watchdog = setTimeout(() => {
@@ -146,7 +151,7 @@ export function ProductsPage() {
     };
 
     const prodChannel = supabase
-      .channel("products-page-realtime")
+      .channel(`products-page-realtime-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
       .on("postgres_changes", { event: "*", schema: "public", table: "products" }, scheduleRealtimeReload)
       .on("postgres_changes", { event: "*", schema: "public", table: "categories" }, scheduleRealtimeReload)
       .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, scheduleRealtimeReload)
@@ -162,6 +167,7 @@ export function ProductsPage() {
         detailKey !== STORAGE_KEYS.PRODUCTS &&
         detailKey !== STORAGE_KEYS.DELETED_PRODUCTS &&
         detailKey !== STORAGE_KEYS.CATEGORIES &&
+        detailKey !== STORAGE_KEYS.DELETED_CATEGORIES &&
         detailTable !== "products" &&
         detailTable !== "categories"
       ) {
@@ -171,17 +177,21 @@ export function ProductsPage() {
       storageSyncTimer = setTimeout(() => {
         if (!mountedRef.current) return;
         const deletedIds = getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS);
-        const latestCats = getLocalData<Category[]>(STORAGE_KEYS.CATEGORIES, []);
+        const deletedCatIds = getDeletedIds(STORAGE_KEYS.DELETED_CATEGORIES);
+        const latestCats = getLocalData<Category[]>(STORAGE_KEYS.CATEGORIES, []).filter(
+          (c) => !deletedCatIds.has(String(c.id)) && !deletedCatIds.has(String(c.name || "").trim().toLowerCase())
+        );
         const catMap = new Map<string, Category>(latestCats.map((c) => [c.id, c]));
-        if (latestCats.length > 0) setCategories(latestCats);
+        setCategories(latestCats);
         const latestProducts = filterActiveProducts(getProducts() as Product[], deletedIds)
+          .filter((p) => !isDeleteInFlight("products", p.id))
           .map((p: any) => ({
             ...p,
             category: p.category_id && catMap.has(p.category_id) ? catMap.get(p.category_id) : (p.category || null),
           }))
           .sort((a: Product, b: Product) => (a.name || "").localeCompare(b.name || ""));
-        if (latestProducts.length > 0) setProducts(latestProducts);
-      }, 150);
+        setProducts(latestProducts);
+      }, 450);
     };
     window.addEventListener("sales_erp_storage_update", handleStorageSync);
     window.addEventListener("storage", handleStorageSync);
@@ -203,7 +213,7 @@ export function ProductsPage() {
 
   // Anti-stale data: auto re-fetch on window focus, visibility change, and mobile app resume
   useAutoSync(() => {
-    loadData(false);
+    void loadData(false);
   });
 
   useEffect(() => {
@@ -213,7 +223,7 @@ export function ProductsPage() {
   }, [query.search]);
 
   async function loadData(isManual = false) {
-    mountedRef.current = true;
+    const myVersion = ++loadVersionRef.current;
     if (isManual) {
       setLoading(true);
     }
@@ -229,23 +239,28 @@ export function ProductsPage() {
         timeoutPromise,
       ]);
 
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
 
+      const deletedCatIds = getDeletedIds(STORAGE_KEYS.DELETED_CATEGORIES);
       let cats: Category[] = categories;
       if (!cRes.error && Array.isArray(cRes.data)) {
-        cats = cRes.data as Category[];
-        if (cats.length > 0) {
-          reconcileCategoriesWithRemote(cats as any, { persist: true });
-        }
+        cats = (cRes.data as Category[]).filter(
+          (c) =>
+            !deletedCatIds.has(String(c.id)) &&
+            !deletedCatIds.has(String(c.name || "").trim().toLowerCase()) &&
+            !isDeleteInFlight("categories", c.id)
+        );
+        reconcileCategoriesWithRemote(cats as any, { persist: true, silent: true });
         if (mountedRef.current) setCategories(cats);
       }
       const catMap = new Map<string, Category>(cats.map((c: Category) => [c.id, c]));
       const deletedIds = getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS);
 
-      let rawProductList: any[] | null = !pRes.error && Array.isArray(pRes.data) && pRes.data.length > 0 ? pRes.data : null;
-      if (!rawProductList) {
+      let rawProductList: any[] | null = !pRes.error && Array.isArray(pRes.data) ? pRes.data : null;
+      if (pRes.error) {
         console.warn("Products joined select notice, attempting flat query fallback:", pRes?.error?.message);
         const fbRes = await supabase.from("products").select("*").order("name", { ascending: true }).limit(2000);
+        if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
         if (!fbRes.error && Array.isArray(fbRes.data)) {
           rawProductList = fbRes.data;
         }
@@ -255,7 +270,8 @@ export function ProductsPage() {
         // One-time automatic bootstrap if the connected live Supabase project has not yet imported the 230 official products
         if (!isCatalogSeedingInProgress() && rawProductList.length < 200) {
           const seedResult = await ensureOfficialCatalogSeeded(rawProductList, cats);
-          if (seedResult.seeded && mountedRef.current) {
+          if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
+          if (seedResult.seeded) {
             toast.success(
               lang === "bn"
                 ? `অফিশিয়াল হ্যামকো ক্যাটালগের ${seedResult.insertedProducts}টি পণ্য ডাটাবেজে যুক্ত হয়েছে`
@@ -266,7 +282,9 @@ export function ProductsPage() {
           }
         }
 
-        const validRemote = filterActiveProducts(rawProductList as Product[], deletedIds);
+        const validRemote = filterActiveProducts(rawProductList as Product[], deletedIds).filter(
+          (rp) => !isDeleteInFlight("products", rp.id)
+        );
 
         const enrichedRemote: Product[] = validRemote.map((rp: any) => {
           const resolvedCat = (rp.category_id && catMap.has(rp.category_id))
@@ -337,6 +355,7 @@ export function ProductsPage() {
         setProducts(localList);
       }
     } catch (err) {
+      if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
       console.warn("Using local product cache due to fetch error:", err);
       const deletedIds = getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS);
       const storedLocal = getLocalData<Product[]>(STORAGE_KEYS.PRODUCTS, []);
@@ -347,7 +366,7 @@ export function ProductsPage() {
         .sort((a: Product, b: Product) => (a.name || "").localeCompare(b.name || ""));
       setProducts(localList);
     } finally {
-      setLoading(false);
+      if (mountedRef.current && myVersion === loadVersionRef.current) setLoading(false);
     }
   }
 
@@ -591,16 +610,14 @@ export function ProductsPage() {
       is_offline: false,
     };
 
-    // Update state and localStorage
-    setProducts((prev) => {
-      const updated = [createdProduct, ...prev.filter((p) => p.id !== createdProduct.id)];
-      const sorted = [...updated].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
-      setLocalData(STORAGE_KEYS.PRODUCTS, sorted);
-      return sorted;
-    });
+    // Pure state update + separate localStorage persistence (never mutate storage inside React updater)
+    const nextSorted = [createdProduct, ...products.filter((p) => p.id !== createdProduct.id)].sort((a, b) =>
+      (a.name || "").localeCompare(b.name || "")
+    );
+    setProducts(nextSorted);
+    setLocalData(STORAGE_KEYS.PRODUCTS, nextSorted);
 
     await queryClient.invalidateQueries({ queryKey: ["products"] });
-    window.dispatchEvent(new Event("sales_erp_storage_update"));
     dispatchGlobalStateUpdate({ type: "product_created", recordId: createdProduct.id });
 
     toast.success(t("created"));
@@ -662,16 +679,14 @@ export function ProductsPage() {
       is_offline: false,
     };
 
-    // Update state and localStorage
-    setProducts((prev) => {
-      const updated = prev.map((item) => (String(item.id) === String(id) ? updatedProduct : item));
-      const sorted = [...updated].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
-      setLocalData(STORAGE_KEYS.PRODUCTS, sorted);
-      return sorted;
-    });
+    // Pure state update + separate localStorage persistence
+    const nextSorted = products
+      .map((item) => (String(item.id) === String(id) ? updatedProduct : item))
+      .sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+    setProducts(nextSorted);
+    setLocalData(STORAGE_KEYS.PRODUCTS, nextSorted);
 
     await queryClient.invalidateQueries({ queryKey: ["products"] });
-    window.dispatchEvent(new Event("sales_erp_storage_update"));
     dispatchGlobalStateUpdate({ type: "product_updated", recordId: id });
 
     toast.success(t("updated"));
@@ -687,65 +702,80 @@ export function ProductsPage() {
     if (!confirm(t("confirmDelete"))) return;
 
     setDeletingProductId(p.id);
+    markDeleteInFlight("products", p.id);
     const nowIso = new Date().toISOString();
     let softDeleted = false;
 
     try {
-      // 1. Attempt clean hard delete FIRST (succeeds when product has no order/invoice history)
-      const { data: deletedRows, error: delErr } = await supabase
-        .from("products")
-        .delete()
-        .eq("id", p.id)
-        .select("id");
+      // 1. Prefer atomic Postgres RPC (handles hard delete vs soft-archive + inventory cleanup atomically)
+      let rpcHandled = false;
+      const { data: rpcDelData, error: rpcDelErr } = await supabase.rpc("delete_product_atomic", {
+        p_product_id: p.id,
+      });
+      if (!rpcDelErr && rpcDelData) {
+        rpcHandled = true;
+        softDeleted = String((rpcDelData as any)?.mode || "").toLowerCase() === "archived";
+      } else if (rpcDelErr && !isRpcMissingError(rpcDelErr)) {
+        toast.error(`Failed to delete product: ${rpcDelErr.message}`);
+        return;
+      }
 
-      if (delErr) {
-        const msgLower = String(delErr.message || "").toLowerCase();
-        const isFkRef =
-          delErr.code === "23503" ||
-          msgLower.includes("foreign key") ||
-          msgLower.includes("violates foreign key");
-
-        if (!isFkRef) {
-          toast.error(`Failed to delete product: ${delErr.message}`);
-          return;
-        }
-
-        // 2. Product is referenced by historical orders/invoices:
-        //    Soft-deactivate (`is_active: false`) while PERMANENTLY PRESERVING its original `name` and `sku_code`!
-        const { data: archivedRows, error: archiveErr } = await supabase
+      if (!rpcHandled) {
+        // Fallback ONLY when atomic RPC is not yet deployed on this DB
+        const { data: deletedRows, error: delErr } = await supabase
           .from("products")
-          .update({
-            is_active: false,
-            stock_quantity: 0,
-            updated_at: nowIso,
-          })
+          .delete()
           .eq("id", p.id)
           .select("id");
 
-        if (archiveErr) {
-          toast.error(`Failed to archive referenced product: ${archiveErr.message}`);
-          return;
-        }
-        if (!archivedRows || archivedRows.length === 0) {
-          toast.error("Permission denied: Database blocked archiving this product.");
-          return;
-        }
-        softDeleted = true;
-      } else if (!deletedRows || deletedRows.length === 0) {
-        // Verify whether the row still exists (e.g. blocked silently by RLS)
-        const { data: stillExists } = await supabase
-          .from("products")
-          .select("id")
-          .eq("id", p.id)
-          .maybeSingle();
-        if (stillExists) {
-          toast.error("Permission denied: Database blocked deletion of this product.");
-          return;
-        }
-      }
+        if (delErr) {
+          const msgLower = String(delErr.message || "").toLowerCase();
+          const isFkRef =
+            delErr.code === "23503" ||
+            msgLower.includes("foreign key") ||
+            msgLower.includes("violates foreign key");
 
-      // Clean up orphan inventory rows for the deleted/archived product
-      await supabase.from("inventory").delete().eq("product_id", p.id);
+          if (!isFkRef) {
+            toast.error(`Failed to delete product: ${delErr.message}`);
+            return;
+          }
+
+          // 2. Product is referenced by historical orders/invoices:
+          //    Soft-deactivate (`is_active: false`) while PERMANENTLY PRESERVING its original `name` and `sku_code`!
+          const { data: archivedRows, error: archiveErr } = await supabase
+            .from("products")
+            .update({
+              is_active: false,
+              stock_quantity: 0,
+              updated_at: nowIso,
+            })
+            .eq("id", p.id)
+            .select("id");
+
+          if (archiveErr) {
+            toast.error(`Failed to archive referenced product: ${archiveErr.message}`);
+            return;
+          }
+          if (!archivedRows || archivedRows.length === 0) {
+            toast.error("Permission denied: Database blocked archiving this product.");
+            return;
+          }
+          softDeleted = true;
+        } else if (!deletedRows || deletedRows.length === 0) {
+          const { data: stillExists } = await supabase
+            .from("products")
+            .select("id")
+            .eq("id", p.id)
+            .maybeSingle();
+          if (stillExists) {
+            toast.error("Permission denied: Database blocked deletion of this product.");
+            return;
+          }
+        }
+
+        // Clean up orphan inventory rows for the deleted/archived product
+        await supabase.from("inventory").delete().eq("product_id", p.id);
+      }
 
       // 3. Persist deletion in deleted IDs tombstone set ONLY after DB confirmed
       saveDeletedId(STORAGE_KEYS.DELETED_PRODUCTS, p.id);
@@ -818,6 +848,7 @@ export function ProductsPage() {
       console.error("Supabase product delete exception:", err);
       toast.error(`Failed to delete product: ${err?.message || "Server error"}`);
     } finally {
+      clearDeleteInFlight("products", p.id);
       setDeletingProductId(null);
     }
   }
@@ -1104,18 +1135,15 @@ export function ProductsPage() {
       setCategories(updatedCats);
       setLocalData(STORAGE_KEYS.CATEGORIES, updatedCats);
 
-      // 3. Update all linked products in state & storage
-      setProducts((prev) => {
-        const updated = prev.map((p: Product) =>
-          (p.category_id === editingCat.id || (typeof p.category === "object" && (p.category as any)?.id === editingCat.id))
-            ? { ...p, category_id: editingCat.id, category: { ...(typeof p.category === "object" ? p.category : {}), id: editingCat.id, name: confirmedCat.name || catName } }
-            : p
-        );
-        setLocalData(STORAGE_KEYS.PRODUCTS, updated);
-        return updated;
-      });
+      // 3. Update all linked products in state & storage cleanly (no side-effect inside React updater)
+      const updatedLinkedProds = products.map((p: Product) =>
+        (p.category_id === editingCat.id || (typeof p.category === "object" && (p.category as any)?.id === editingCat.id))
+          ? { ...p, category_id: editingCat.id, category: { ...(typeof p.category === "object" ? p.category : {}), id: editingCat.id, name: confirmedCat.name || catName } }
+          : p
+      );
+      setProducts(updatedLinkedProds);
+      setLocalData(STORAGE_KEYS.PRODUCTS, updatedLinkedProds);
 
-      window.dispatchEvent(new Event("sales_erp_storage_update"));
       dispatchGlobalStateUpdate({ type: "category_updated", recordId: editingCat.id });
 
       toast.success(`Category updated to "${confirmedCat.name || catName}"`);
@@ -1148,77 +1176,88 @@ export function ProductsPage() {
     if (!confirm(`Are you sure you want to delete category "${catName}"?`)) return;
 
     setDeletingCatId(catId);
+    markDeleteInFlight("categories", catId);
     try {
-      // 1. Live database check for any active products linked to this category (covers other tabs/devices)
-      const { count: liveActiveCount, error: activeCheckErr } = await supabase
-        .from("products")
-        .select("id", { count: "exact", head: true })
-        .eq("category_id", catId)
-        .neq("is_active", false);
-
-      if (activeCheckErr) {
-        console.error("Supabase linked-product check error:", activeCheckErr);
-        toast.error(formatCategoryDbError(activeCheckErr, `Could not verify products linked to "${catName}"`));
-        return;
-      }
-      if ((liveActiveCount ?? 0) > 0) {
-        toast.warning(
-          `Cannot delete "${catName}": ${liveActiveCount} active product(s) in the database are linked to this category. Please reassign them first.`,
-        );
+      // 1. Prefer atomic Postgres RPC (blocks active linked products, unlinks soft-deleted products, and deletes category in 1 tx)
+      let rpcHandled = false;
+      const { error: rpcCatErr } = await supabase.rpc("delete_category_atomic", {
+        p_category_id: catId,
+      });
+      if (!rpcCatErr) {
+        rpcHandled = true;
+      } else if (!isRpcMissingError(rpcCatErr)) {
+        toast.error(formatCategoryDbError(rpcCatErr, `Failed to delete category "${catName}"`));
         return;
       }
 
-      // 2. Unlink any hidden soft-deleted (is_active = false) products so legacy RESTRICT FKs never block deletion
-      const { error: unlinkSoftDeletedErr } = await supabase
-        .from("products")
-        .update({ category_id: null })
-        .eq("category_id", catId)
-        .eq("is_active", false);
-      if (unlinkSoftDeletedErr) {
-        console.warn("Soft-deleted product category unlink notice:", unlinkSoftDeletedErr.message);
-      }
+      if (!rpcHandled) {
+        // Fallback ONLY if atomic RPC is not yet deployed on this DB
+        const { count: liveActiveCount, error: activeCheckErr } = await supabase
+          .from("products")
+          .select("id", { count: "exact", head: true })
+          .eq("category_id", catId)
+          .neq("is_active", false);
 
-      // 3. Execute confirmed database delete with .select("id") to detect silent 0-row RLS blocks
-      const { data: deletedRows, error } = await supabase
-        .from("categories")
-        .delete()
-        .eq("id", catId)
-        .select("id");
-
-      if (error) {
-        console.error("Supabase category delete failed:", error);
-        toast.error(formatCategoryDbError(error, `Failed to delete category "${catName}"`));
-        return;
-      }
-
-      // 4. Verify at least 1 row was deleted; if 0 rows returned, check whether row still exists (RLS silent deny)
-      if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
-        const { data: stillExists, error: verifyErr } = await supabase
-          .from("categories")
-          .select("id, name")
-          .eq("id", catId)
-          .maybeSingle();
-
-        if (verifyErr) {
-          console.error("Supabase category delete verification error:", verifyErr);
-          toast.error(formatCategoryDbError(verifyErr, `Failed to confirm deletion of "${catName}"`));
+        if (activeCheckErr) {
+          console.error("Supabase linked-product check error:", activeCheckErr);
+          toast.error(formatCategoryDbError(activeCheckErr, `Could not verify products linked to "${catName}"`));
+          return;
+        }
+        if ((liveActiveCount ?? 0) > 0) {
+          toast.warning(
+            `Cannot delete "${catName}": ${liveActiveCount} active product(s) in the database are linked to this category. Please reassign them first.`,
+          );
           return;
         }
 
-        if (stillExists) {
-          console.error("Supabase category delete blocked (0 rows deleted, row still exists):", {
-            catId,
-            catName,
-          });
-          toast.error(
-            `Delete failed: database rejected deleting "${catName}" (0 rows affected). Your account may lack Supabase RLS DELETE permission on the categories table.`,
-          );
+        const { error: unlinkSoftDeletedErr } = await supabase
+          .from("products")
+          .update({ category_id: null })
+          .eq("category_id", catId)
+          .eq("is_active", false);
+        if (unlinkSoftDeletedErr) {
+          console.warn("Soft-deleted product category unlink notice:", unlinkSoftDeletedErr.message);
+        }
+
+        const { data: deletedRows, error } = await supabase
+          .from("categories")
+          .delete()
+          .eq("id", catId)
+          .select("id");
+
+        if (error) {
+          console.error("Supabase category delete failed:", error);
+          toast.error(formatCategoryDbError(error, `Failed to delete category "${catName}"`));
           return;
+        }
+
+        if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+          const { data: stillExists, error: verifyErr } = await supabase
+            .from("categories")
+            .select("id, name")
+            .eq("id", catId)
+            .maybeSingle();
+
+          if (verifyErr) {
+            console.error("Supabase category delete verification error:", verifyErr);
+            toast.error(formatCategoryDbError(verifyErr, `Failed to confirm deletion of "${catName}"`));
+            return;
+          }
+
+          if (stillExists) {
+            toast.error(
+              `Delete failed: database rejected deleting "${catName}" (0 rows affected). Your account may lack Supabase RLS DELETE permission on the categories table.`,
+            );
+            return;
+          }
         }
       }
 
       // 5. Database deletion is verified — now update local state, cache, and tombstones
       saveDeletedId(STORAGE_KEYS.DELETED_CATEGORIES, catId);
+      if (catName.trim()) {
+        saveDeletedId(STORAGE_KEYS.DELETED_CATEGORIES, catName.trim().toLowerCase());
+      }
       const updatedCats = categories.filter((c: Category) => c.id !== catId);
       setCategories(updatedCats);
       setLocalData(STORAGE_KEYS.CATEGORIES, updatedCats);
@@ -1234,7 +1273,6 @@ export function ProductsPage() {
         setCatFilter("");
       }
 
-      window.dispatchEvent(new Event("sales_erp_storage_update"));
       dispatchGlobalStateUpdate({ type: "category_deleted", recordId: catId });
 
       toast.success(`Category "${catName}" deleted`);
@@ -1242,6 +1280,7 @@ export function ProductsPage() {
       console.error("Category delete exception:", err);
       toast.error(formatCategoryDbError(err, `Failed to delete category "${catName}"`));
     } finally {
+      clearDeleteInFlight("categories", catId);
       setDeletingCatId(null);
     }
   }

@@ -15,7 +15,7 @@ interface RealtimeManagerConfig {
 const DEFAULT_CONFIG: Required<RealtimeManagerConfig> = {
   reconnectBaseMs: 1500,
   reconnectMaxMs: 30000,
-  pullDebounceMs: 20000,
+  pullDebounceMs: 2500,
 };
 
 // Monitored primary database tables for Postgres Change Data Capture (CDC)
@@ -54,7 +54,10 @@ class RealtimeSyncManager {
   private isDestroyed = false;
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private connectWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
   private pullDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private cdcNotifyTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingCdcBatch: Array<{ table: string; eventType: string; recordId?: string; customerId?: string }> = [];
   private lastResumeSyncAt = 0;
   private lastCloudSyncAt = 0;
   private lastConvergencePullAt = 0;
@@ -129,25 +132,32 @@ class RealtimeSyncManager {
           );
         }
 
+        // Assign active channel reference BEFORE subscribing so stale callbacks from torn-down channels are ignored
+        this.syncChannel = channel;
+
         // Mobile/Edge network watchdog: if connection hangs in CONNECTING for >7s, timeout and retry
-        let connectWatchdog: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-          if (this.status === "CONNECTING" && !this.isDestroyed) {
+        if (this.connectWatchdogTimer) {
+          clearTimeout(this.connectWatchdogTimer);
+        }
+        this.connectWatchdogTimer = setTimeout(() => {
+          this.connectWatchdogTimer = null;
+          if (this.status === "CONNECTING" && !this.isDestroyed && this.syncChannel === channel) {
             console.warn("[RealtimeSync] Subscription handshake timed out after 7s. Re-establishing channel...");
             this.status = "ERROR";
             this.teardownChannels();
             this.scheduleReconnect("subscription_timeout_7s");
-            void pullFreshCloudStateToLocalStore({ force: true, silent: true });
+            void pullFreshCloudStateToLocalStore({ force: true, silent: true }).catch(() => {});
           }
         }, 7000);
 
-        // Track channel connection state
+        // Track channel connection state (strictly bound to current active channel instance to prevent zombie CLOSED loops)
         channel.subscribe((subStatus, err) => {
-          if (this.isDestroyed) return;
+          if (this.isDestroyed || this.syncChannel !== channel) return;
 
           if (subStatus === "SUBSCRIBED") {
-            if (connectWatchdog) {
-              clearTimeout(connectWatchdog);
-              connectWatchdog = null;
+            if (this.connectWatchdogTimer) {
+              clearTimeout(this.connectWatchdogTimer);
+              this.connectWatchdogTimer = null;
             }
             this.status = "CONNECTED";
             this.reconnectAttempts = 0;
@@ -156,20 +166,18 @@ class RealtimeSyncManager {
               this.reconnectTimer = null;
             }
           } else if (subStatus === "CHANNEL_ERROR" || subStatus === "TIMED_OUT" || subStatus === "CLOSED") {
-            if (connectWatchdog) {
-              clearTimeout(connectWatchdog);
-              connectWatchdog = null;
+            if (this.connectWatchdogTimer) {
+              clearTimeout(this.connectWatchdogTimer);
+              this.connectWatchdogTimer = null;
             }
             this.status = "ERROR";
             if (err) {
               console.warn(`[RealtimeSync] Channel ${subStatus} notice:`, (err as any)?.message || err);
             }
             this.scheduleReconnect("channel_status_" + subStatus.toLowerCase());
-            void pullFreshCloudStateToLocalStore({ force: true, silent: true });
+            this.scheduleDebouncedPull();
           }
         });
-
-        this.syncChannel = channel;
 
         // 2. Cross-Device Sub-Millisecond Peer Broadcast Channel
         this.broadcastChannel = supabase
@@ -209,7 +217,8 @@ class RealtimeSyncManager {
   }
 
   /**
-   * Instantly reconciles database CDC payloads and dispatches local state updates.
+   * Instantly reconciles database CDC payloads into localStore and dispatches a coalesced
+   * debounced UI notification (450ms) so multi-row atomic RPC bursts never cause reload storms.
    */
   private handlePostgresChange(table: string, payload: any): void {
     if (!payload) return;
@@ -217,36 +226,54 @@ class RealtimeSyncManager {
     const record = eventType === "DELETE" ? payload.old : payload.new;
 
     try {
-      // 1. Zero-lag instant in-memory and localStore reconciliation
+      // 1. Instant localStore reconciliation (silent — debounced UI flush below avoids 30x event storms)
       if (record) {
         applyRealtimeTablePatch(table, eventType, record);
       }
 
-      // 2. Dispatch reactive DOM storage event for immediate component re-render
-      const detail = {
-        type: "realtime_cdc",
+      // 2. Coalesce burst CDC events into a single 450ms debounced reactive UI & cross-tab update
+      const custId =
+        table === "customers" || table === "orders" || table === "collections" || table === "order_items"
+          ? String(record?.customer_id || record?.customerId || (table === "customers" ? record?.id : "") || "")
+          : "";
+      this.pendingCdcBatch.push({
         table,
         eventType,
-        recordId: record?.id,
-        timestamp: Date.now(),
-      };
-      if (typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent("sales_erp_storage_update", { detail }));
-        if (table === "customers" || table === "orders" || table === "collections" || table === "order_items") {
-          const custId = record?.customer_id || record?.customerId || record?.id;
-          if (custId) {
-            window.dispatchEvent(new CustomEvent("customer_ledger_updated", { detail: { customerId: custId } }));
-          }
-        }
-      }
+        recordId: record?.id ? String(record.id) : undefined,
+        customerId: custId || undefined,
+      });
 
-      // 3. Cross-tab browser sync
-      broadcastCrossTabSync({ detail });
+      if (this.cdcNotifyTimer) {
+        clearTimeout(this.cdcNotifyTimer);
+      }
+      this.cdcNotifyTimer = setTimeout(() => {
+        this.cdcNotifyTimer = null;
+        const batch = this.pendingCdcBatch.splice(0, this.pendingCdcBatch.length);
+        if (batch.length === 0 || this.isDestroyed) return;
+        const last = batch[batch.length - 1];
+        const tables = Array.from(new Set(batch.map((b) => b.table)));
+        const detail = {
+          type: "realtime_cdc",
+          table: last.table,
+          tables,
+          eventType: last.eventType,
+          recordId: last.recordId,
+          timestamp: Date.now(),
+        };
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("sales_erp_storage_update", { detail }));
+          const uniqueCustIds = Array.from(new Set(batch.map((b) => b.customerId).filter(Boolean)));
+          uniqueCustIds.forEach((cid) => {
+            window.dispatchEvent(new CustomEvent("customer_ledger_updated", { detail: { customerId: cid } }));
+          });
+        }
+        broadcastCrossTabSync({ detail });
+      }, 450);
     } catch (err) {
       console.warn(`[RealtimeSync] Local patch error for table ${table}:`, err);
     }
 
-    // 4. Debounced cloud pull for relational consistency and balance convergence
+    // 3. Debounced full cloud pull for relational consistency and balance convergence
     this.scheduleDebouncedPull();
   }
 
@@ -329,9 +356,11 @@ class RealtimeSyncManager {
       this.pullDebounceTimer = null;
       if (!this.isDestroyed && !this.isAutoPulling) {
         this.isAutoPulling = true;
-        void pullFreshCloudStateToLocalStore({ force: true, silent: true }).finally(() => {
-          this.isAutoPulling = false;
-        });
+        void pullFreshCloudStateToLocalStore({ force: true, silent: true })
+          .catch(() => {})
+          .finally(() => {
+            this.isAutoPulling = false;
+          });
       }
     }, this.config.pullDebounceMs);
   }
@@ -359,7 +388,7 @@ class RealtimeSyncManager {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.isDestroyed) {
-        void this.init();
+        void this.init().catch(() => {});
       }
     }, delay);
   }
@@ -380,9 +409,14 @@ class RealtimeSyncManager {
 
     // Trigger state convergence on reconnect if network is available
     const now = Date.now();
-    if (now - this.lastCloudSyncAt > 800) {
+    if (!this.isAutoPulling && now - this.lastCloudSyncAt > 1500) {
       this.lastCloudSyncAt = now;
-      void pullFreshCloudStateToLocalStore({ force: true, silent: true });
+      this.isAutoPulling = true;
+      void pullFreshCloudStateToLocalStore({ force: true, silent: true })
+        .catch(() => {})
+        .finally(() => {
+          this.isAutoPulling = false;
+        });
     }
   }
 
@@ -401,18 +435,20 @@ class RealtimeSyncManager {
       const channelState = (this.syncChannel as any)?.state;
       const isHealthy = Boolean(this.syncChannel && this.status === "CONNECTED" && channelState === "joined");
       if (!isHealthy) {
-        void this.reconnect("app_foreground_resume");
+        void this.reconnect("app_foreground_resume").catch(() => {});
       } else if (!this.isAutoPulling && now - this.lastCloudSyncAt > 30000) {
         this.lastCloudSyncAt = now;
         this.isAutoPulling = true;
-        void pullFreshCloudStateToLocalStore({ force: false, silent: true }).finally(() => {
-          this.isAutoPulling = false;
-        });
+        void pullFreshCloudStateToLocalStore({ force: false, silent: true })
+          .catch(() => {})
+          .finally(() => {
+            this.isAutoPulling = false;
+          });
       }
     };
 
     const handleOnline = () => {
-      void this.reconnect("network_online");
+      void this.reconnect("network_online").catch(() => {});
     };
 
     // Web visibility & focus
@@ -444,18 +480,24 @@ class RealtimeSyncManager {
    * Tears down existing channels cleanly.
    */
   private teardownChannels(): void {
+    if (this.connectWatchdogTimer) {
+      clearTimeout(this.connectWatchdogTimer);
+      this.connectWatchdogTimer = null;
+    }
+    const prevSync = this.syncChannel;
+    const prevBroadcast = this.broadcastChannel;
+    // Null out active refs FIRST so async CLOSED callbacks from removeChannel are ignored
+    this.syncChannel = null;
+    this.broadcastChannel = null;
     try {
-      if (this.syncChannel && supabase?.removeChannel) {
-        supabase.removeChannel(this.syncChannel);
+      if (prevSync && supabase?.removeChannel) {
+        supabase.removeChannel(prevSync);
       }
-      if (this.broadcastChannel && supabase?.removeChannel) {
-        supabase.removeChannel(this.broadcastChannel);
+      if (prevBroadcast && supabase?.removeChannel) {
+        supabase.removeChannel(prevBroadcast);
       }
     } catch {
       // Safe cleanup
-    } finally {
-      this.syncChannel = null;
-      this.broadcastChannel = null;
     }
   }
 
@@ -477,7 +519,9 @@ class RealtimeSyncManager {
 
       // 1. Proactive WebSocket health check: detect zombie or closed sockets
       if (!isHealthyConnected && channelState !== "joining") {
-        void this.reconnect("polling_health_check_disconnected");
+        this.lastConvergencePullAt = now;
+        void this.reconnect("polling_health_check_disconnected").catch(() => {});
+        return;
       }
 
       // 2. Controlled state convergence pull:
@@ -487,9 +531,11 @@ class RealtimeSyncManager {
       if (!this.isAutoPulling && (now - this.lastConvergencePullAt >= pullIntervalMs)) {
         this.isAutoPulling = true;
         this.lastConvergencePullAt = now;
-        void pullFreshCloudStateToLocalStore({ force: true, silent: true }).finally(() => {
-          this.isAutoPulling = false;
-        });
+        void pullFreshCloudStateToLocalStore({ force: true, silent: true })
+          .catch(() => {})
+          .finally(() => {
+            this.isAutoPulling = false;
+          });
       }
     }, 30000);
   }
@@ -519,6 +565,11 @@ class RealtimeSyncManager {
       clearTimeout(this.broadcastDebounceTimer);
       this.broadcastDebounceTimer = null;
     }
+    if (this.cdcNotifyTimer) {
+      clearTimeout(this.cdcNotifyTimer);
+      this.cdcNotifyTimer = null;
+    }
+    this.pendingCdcBatch = [];
     this.teardownChannels();
     this.status = "DISCONNECTED";
   }

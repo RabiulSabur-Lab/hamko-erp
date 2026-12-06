@@ -62,6 +62,9 @@ export function UserManagement() {
   const [search, setSearch] = useState("");
   const [roleFilter, setRoleFilter] = useState("all");
   const mutationVersionRef = useRef(0);
+  const mountedRef = useRef(true);
+  const usersLoadVersionRef = useRef(0);
+  const auditLoadVersionRef = useRef(0);
 
   // Create Modal State
   const [modalOpen, setModalOpen] = useState(false);
@@ -108,6 +111,7 @@ export function UserManagement() {
   const [auditTableFilter, setAuditTableFilter] = useState("all");
 
   const loadAuditLogs = useCallback(async (tableFilter = auditTableFilter) => {
+    const myVersion = ++auditLoadVersionRef.current;
     setLoadingAuditLogs(true);
     try {
       let query = supabase
@@ -119,15 +123,21 @@ export function UserManagement() {
         query = query.eq("table_name", tableFilter);
       }
       const { data, error } = await query;
+      if (!mountedRef.current || myVersion !== auditLoadVersionRef.current) return;
       if (error) {
         console.warn("[AuditLogs] Fetch notice:", error.message);
+        toast.error(`Unable to load audit logs: ${error.message}`);
       } else if (Array.isArray(data)) {
         setAuditLogs(data as any);
       }
-    } catch (err) {
+    } catch (err: any) {
+      if (!mountedRef.current || myVersion !== auditLoadVersionRef.current) return;
       console.warn("[AuditLogs] Fetch exception:", err);
+      toast.error(err?.message || "Failed to load audit logs");
     } finally {
-      setLoadingAuditLogs(false);
+      if (mountedRef.current && myVersion === auditLoadVersionRef.current) {
+        setLoadingAuditLogs(false);
+      }
     }
   }, [auditTableFilter]);
 
@@ -163,9 +173,10 @@ export function UserManagement() {
     newPassword: "",
   });
 
-  // Load and reconcile users from Supabase and local store without wiping optimistic mutations
+  // Load and reconcile users from Supabase authoritatively (never resurrect remotely deleted users!)
   const loadUsers = useCallback(async (isManual = false) => {
     const startVersion = mutationVersionRef.current;
+    const myVersion = ++usersLoadVersionRef.current;
     if (isManual) {
       setSyncing(true);
     } else if (getStoredUsers().length === 0) {
@@ -174,52 +185,78 @@ export function UserManagement() {
 
     try {
       const reconciled = await fetchManagedUsers();
-      // Always merge with the latest local store snapshot so in-flight mutations are never lost
-      const latestLocal = getStoredUsers();
-      const safeMerged =
+      if (!mountedRef.current || myVersion !== usersLoadVersionRef.current) return;
+
+      // Only re-merge with local store if an in-flight local mutation happened during this fetch;
+      // otherwise trust `reconciled` authoritatively so remotely deleted users vanish cleanly.
+      const finalList =
         mutationVersionRef.current !== startVersion
-          ? mergeAndEnrichUsers(reconciled, latestLocal)
-          : reconciled.length >= latestLocal.length
-            ? reconciled
-            : mergeAndEnrichUsers(reconciled, latestLocal);
-      setUsers(safeMerged);
+          ? mergeAndEnrichUsers(reconciled, getStoredUsers())
+          : reconciled;
+      setUsers(finalList);
       if (isManual) {
         toast.success("User directory synchronized!");
       }
-    } catch (err) {
+    } catch (err: any) {
+      if (!mountedRef.current || myVersion !== usersLoadVersionRef.current) return;
       console.warn("User fetch notice, using local store:", err);
       setUsers(getStoredUsers());
+      if (isManual) {
+        toast.error(err?.message || "Failed to synchronize user directory from cloud.");
+      }
     } finally {
-      setLoading(false);
-      setSyncing(false);
+      if (mountedRef.current && myVersion === usersLoadVersionRef.current) {
+        setLoading(false);
+        setSyncing(false);
+      }
     }
   }, []);
 
   useAutoSync(
     useCallback(() => {
-      setUsers(getStoredUsers());
-    }, []),
+      void loadUsers(false);
+    }, [loadUsers]),
   );
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadUsers(false);
 
+    let storageTimer: ReturnType<typeof setTimeout> | null = null;
     const handleStorageUpdate = () => {
-      setUsers(getStoredUsers());
+      if (storageTimer) clearTimeout(storageTimer);
+      storageTimer = setTimeout(() => {
+        if (mountedRef.current) setUsers(getStoredUsers());
+      }, 450);
     };
     window.addEventListener("sales_erp_storage_update", handleStorageUpdate);
     window.addEventListener("storage", handleStorageUpdate);
 
-    // Supabase Realtime Channel
+    let realtimeTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleUsersReload = () => {
+      if (realtimeTimer) clearTimeout(realtimeTimer);
+      realtimeTimer = setTimeout(() => {
+        if (mountedRef.current) void loadUsers(false);
+      }, 450);
+    };
+
+    // Debounced Supabase Realtime Channel with unique name
     const usersChannel = supabase
-      .channel("users-page-realtime")
-      .on("postgres_changes", { event: "*", schema: "public", table: "users" }, () => {
-        void loadUsers(false);
-      })
+      .channel(`users-page-realtime-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
+      .on("postgres_changes", { event: "*", schema: "public", table: "users" }, scheduleUsersReload)
       .subscribe();
 
     return () => {
-      supabase.removeChannel(usersChannel);
+      mountedRef.current = false;
+      if (storageTimer) clearTimeout(storageTimer);
+      if (realtimeTimer) clearTimeout(realtimeTimer);
+      try {
+        if (usersChannel && supabase?.removeChannel) {
+          supabase.removeChannel(usersChannel);
+        }
+      } catch {
+        // ignore channel cleanup error
+      }
       window.removeEventListener("sales_erp_storage_update", handleStorageUpdate);
       window.removeEventListener("storage", handleStorageUpdate);
     };
@@ -494,18 +531,29 @@ export function UserManagement() {
     setDeletingUserId(user.id);
     mutationVersionRef.current += 1;
     try {
-      await deleteManagedUser(user, currentAuthUser);
+      const delRes: any = await deleteManagedUser(user, currentAuthUser);
       mutationVersionRef.current += 1;
 
-      // Instantly remove row from DOM and update KPI counter metrics
-      setUsers((prev) =>
-        prev.filter((u) => u.id !== user.id && (!userEmailLower || (u.email || "").toLowerCase() !== userEmailLower))
-      );
-
-      // Explicit React-Query cache invalidation
-      await queryClient.invalidateQueries({ queryKey: ["users"] });
-
-      toast.success("User deleted successfully!");
+      if (delRes?.mode === "deactivated") {
+        setUsers((prev) =>
+          prev.map((u) =>
+            u.id === user.id || (userEmailLower && (u.email || "").toLowerCase() === userEmailLower)
+              ? { ...u, is_active: false }
+              : u
+          )
+        );
+        await queryClient.invalidateQueries({ queryKey: ["users"] });
+        toast.info(
+          delRes.message ||
+            "User has historical ERP records and was deactivated instead of permanently deleted."
+        );
+      } else {
+        setUsers((prev) =>
+          prev.filter((u) => u.id !== user.id && (!userEmailLower || (u.email || "").toLowerCase() !== userEmailLower))
+        );
+        await queryClient.invalidateQueries({ queryKey: ["users"] });
+        toast.success("User deleted successfully!");
+      }
     } catch (err: any) {
       console.error("Error deleting user:", err);
       toast.error(err.message || "Failed to delete user record.");

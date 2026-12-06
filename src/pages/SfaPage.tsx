@@ -1,6 +1,7 @@
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useState, useMemo, useRef } from "react";
 import { supabase, type Visit, type Customer, type SalesTarget, type UserProfile, type Order } from "@/lib/supabase";
 import { fetchAllPaginated } from "@/lib/supabaseQuery";
+import { useAutoSync } from "@/hooks/useAutoSync";
 import { useI18n } from "@/lib/i18n";
 import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -72,6 +73,9 @@ import {
   type Area,
   r2,
   getOrderReturnedAmount,
+  markDeleteInFlight,
+  clearDeleteInFlight,
+  isDeleteInFlight,
 } from "@/utils/localStore";
 import { AreaManagementModal } from "@/components/AreaManagementModal";
 export { LogVisitModal } from "@/components/LogVisitModal";
@@ -142,6 +146,9 @@ export function SfaPage() {
     notes: "",
   });
   const [addRouteOpen, setAddRouteOpen] = useState(false);
+  const [routeSaving, setRouteSaving] = useState(false);
+  const mountedRef = useRef(true);
+  const loadVersionRef = useRef(0);
 
   // Target Editing State
   const [editingTarget, setEditingTarget] = useState<SalesTarget | null>(null);
@@ -157,12 +164,17 @@ export function SfaPage() {
   // Evening Handover Modal
   const [handoverModalOpen, setHandoverModalOpen] = useState(false);
 
+  useAutoSync(() => {
+    void loadData(false);
+  });
+
   useEffect(() => {
-    loadData();
+    mountedRef.current = true;
+    void loadData();
 
     // Watchdog timer: automatically release loading spinner within 3.5s
     const watchdog = setTimeout(() => {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }, 3500);
 
     const handleOnline = () => setIsOfflineMode(false);
@@ -175,12 +187,12 @@ export function SfaPage() {
     const scheduleReload = () => {
       if (realtimeTimer) clearTimeout(realtimeTimer);
       realtimeTimer = setTimeout(() => {
-        void loadData();
-      }, 400);
+        if (mountedRef.current) void loadData();
+      }, 450);
     };
 
     const sfaChannel = supabase
-      .channel("sfa-page-realtime")
+      .channel(`sfa-page-realtime-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
       .on("postgres_changes", { event: "*", schema: "public", table: "visits" }, scheduleReload)
       .on("postgres_changes", { event: "*", schema: "public", table: "sales_targets" }, scheduleReload)
       .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, scheduleReload)
@@ -189,6 +201,7 @@ export function SfaPage() {
       .subscribe();
 
     return () => {
+      mountedRef.current = false;
       clearTimeout(watchdog);
       if (realtimeTimer) clearTimeout(realtimeTimer);
       window.removeEventListener("online", handleOnline);
@@ -202,6 +215,7 @@ export function SfaPage() {
   }, []);
 
   async function loadData(isManual = false) {
+    const myVersion = ++loadVersionRef.current;
     if (isManual) setLoading(true);
     try {
       const timeoutPromise = new Promise<never>((_, reject) =>
@@ -240,8 +254,13 @@ export function SfaPage() {
         ]),
         timeoutPromise,
       ]);
+      if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
+
       if (!vRes.error && Array.isArray(vRes.data)) {
-        const reconciledVisits = reconcileVisitsWithRemote(vRes.data as Visit[], { persist: true, silent: true });
+        const reconciledVisits = reconcileVisitsWithRemote(
+          (vRes.data as Visit[]).filter((v) => !isDeleteInFlight("visits", v.id)),
+          { persist: true, silent: true }
+        );
         setVisits(reconciledVisits);
       }
       const deletedCustIds = getDeletedIds(STORAGE_KEYS.DELETED_CUSTOMERS);
@@ -250,11 +269,14 @@ export function SfaPage() {
             (c) => c.is_active !== false && c.status !== "Inactive" && !deletedCustIds.has(String(c.id))
           )
         : [];
-      if (activeCustomers.length > 0) {
+      if (!cRes.error && Array.isArray(cRes.data)) {
         setCustomers(activeCustomers);
       }
       if (!tRes.error && Array.isArray(tRes.data)) {
-        const reconciledTargets = reconcileSalesTargetsWithRemote(tRes.data as SalesTarget[], { persist: true, silent: true });
+        const reconciledTargets = reconcileSalesTargetsWithRemote(
+          (tRes.data as SalesTarget[]).filter((tg) => !isDeleteInFlight("sales_targets", tg.id)),
+          { persist: true, silent: true }
+        );
         setTargets(reconciledTargets);
       }
       if (uRes.data && Array.isArray(uRes.data)) {
@@ -272,21 +294,23 @@ export function SfaPage() {
       if (!routeRes.error && Array.isArray(routeRes.data)) {
         const custList = activeCustomers.length > 0 ? activeCustomers : customers;
         const custMap = new Map(custList.map((c) => [c.id, c]));
-        const hydratedRoutes: RouteItem[] = (routeRes.data as any[]).map((r, i) => {
-          const cust = custMap.get(r.customer_id);
-          return {
-            id: r.id || `route-${r.customer_id || i}`,
-            customer_id: r.customer_id,
-            name: cust?.name || r.name || "Customer",
-            address: cust?.address || r.address || "",
-            city: cust?.city || r.city || "",
-            territory: cust?.area || cust?.territory?.name || r.territory || null,
-            customer_type: cust?.customer_type || r.customer_type || "Retailer",
-            phone: cust?.phone || r.phone || "",
-            notes: r.notes || "",
-            day_of_week: r.day_of_week || "Monday",
-          };
-        });
+        const hydratedRoutes: RouteItem[] = (routeRes.data as any[])
+          .filter((r) => !isDeleteInFlight("route_plan", r.customer_id || r.id))
+          .map((r, i) => {
+            const cust = custMap.get(r.customer_id);
+            return {
+              id: r.id || `route-${r.customer_id || i}`,
+              customer_id: r.customer_id,
+              name: cust?.name || r.name || "Customer",
+              address: cust?.address || r.address || "",
+              city: cust?.city || r.city || "",
+              territory: cust?.area || cust?.territory?.name || r.territory || null,
+              customer_type: cust?.customer_type || r.customer_type || "Retailer",
+              phone: cust?.phone || r.phone || "",
+              notes: r.notes || "",
+              day_of_week: r.day_of_week || "Monday",
+            };
+          });
         const reconciledRoutes = reconcileRoutePlanWithRemote(hydratedRoutes, { persist: true, silent: true });
         setRoutes(reconciledRoutes);
       }
@@ -294,13 +318,14 @@ export function SfaPage() {
       setIsOfflineMode(false);
       if (isManual) toast.success("SFA data synchronized");
     } catch (err: any) {
+      if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
       console.warn("SFA fetch notice:", err);
       setIsOfflineMode(true);
       if (isManual) {
         toast.error(err?.message || "Failed to load SFA records from server.");
       }
     } finally {
-      setLoading(false);
+      if (mountedRef.current && myVersion === loadVersionRef.current) setLoading(false);
     }
   }
 
@@ -384,6 +409,7 @@ export function SfaPage() {
     if (!window.confirm(t("confirmDelete") || "Are you sure you want to delete this sales target?")) return;
 
     setDeletingTargetId(targetId);
+    markDeleteInFlight("sales_targets", targetId);
     try {
       const isOfflineOnly = !isValidUUID(targetId) || Boolean(targetObj && isOfflineOnlyRecord(targetObj));
       if (!isOfflineOnly) {
@@ -415,14 +441,11 @@ export function SfaPage() {
       setTargets(updated);
       setLocalData(STORAGE_KEYS.TARGETS, updated);
 
-      setTimeout(() => {
-        window.dispatchEvent(new Event("sales_erp_storage_update"));
-      }, 0);
-
       toast.success(t("deleted"));
     } catch (err: any) {
       toast.error(`Failed to delete sales target: ${err?.message || "Server error"}`);
     } finally {
+      clearDeleteInFlight("sales_targets", targetId);
       setDeletingTargetId(null);
     }
   }
@@ -456,7 +479,6 @@ export function SfaPage() {
     }
     setSavingTarget(true);
     try {
-
       if (editingTarget?.id) {
         const targetId = String(editingTarget.id).trim();
         const dbPayload = {
@@ -467,116 +489,79 @@ export function SfaPage() {
           user_id: payload.user_id || null,
         };
 
-        const updatedRecord: SalesTarget = {
+        // 1. Await authoritative Supabase update FIRST (catches RLS/validation/0-row failures before UI mutates)
+        const cleanTarget = sanitizeSalesTargetPayload(dbPayload);
+        const { data, error } = await executeWithSchemaResilience("sales_targets", cleanTarget, (p) =>
+          supabase
+            .from("sales_targets")
+            .update(p)
+            .eq("id", targetId)
+            .select(),
+        );
+
+        if (error) {
+          toast.error(`Failed to update sales target: ${error.message}`);
+          return;
+        }
+        if (!Array.isArray(data) || data.length === 0) {
+          toast.error("Database rejected the sales target update (permission denied or record no longer exists).");
+          return;
+        }
+
+        // 2. Confirmed in DB: commit synced record to state & localStorage
+        const serverUpdated: SalesTarget = {
           ...editingTarget,
-          ...dbPayload,
+          ...(data[0] as SalesTarget),
           updated_at: new Date().toISOString(),
-        };
-
-        // 1. Immediately update React state and local storage with fresh record
-        setTargets((prev) => {
-          const updated = prev.map((item) =>
-            String(item.id).trim() === targetId ? updatedRecord : item
-          );
-          setLocalData(STORAGE_KEYS.TARGETS, updated);
-          return updated;
-        });
-
-        // 2. Dispatch storage update event
-        window.dispatchEvent(new Event("sales_erp_storage_update"));
+          _unsynced: false,
+          is_offline: false,
+          _modifiedAt: Date.now(),
+        } as any;
+        const reconciled = targets.map((item) =>
+          String(item.id).trim() === targetId ? serverUpdated : item
+        );
+        setTargets(reconciled);
+        setLocalData(STORAGE_KEYS.TARGETS, reconciled);
 
         toast.success(t("updated") || "Sales target updated");
         setTargetModalOpen(false);
         setEditingTarget(null);
-
-        // 3. Explicitly await Supabase update query with .select()
-        try {
-          const cleanTarget = sanitizeSalesTargetPayload(dbPayload);
-          const { data, error } = await executeWithSchemaResilience("sales_targets", cleanTarget, (p) =>
-            supabase
-              .from("sales_targets")
-              .update(p)
-              .eq("id", targetId)
-              .select(),
-          );
-
-          if (error) {
-            console.error("Supabase sales target update error:", error.message || error);
-          } else if (data && data.length > 0) {
-            const serverUpdated = { ...(data[0] as SalesTarget), updated_at: updatedRecord.updated_at };
-            setTargets((prev) => {
-              const reconciled = prev.map((item) =>
-                String(item.id).trim() === targetId ? serverUpdated : item
-              );
-              setLocalData(STORAGE_KEYS.TARGETS, reconciled);
-              return reconciled;
-            });
-            window.dispatchEvent(new Event("sales_erp_storage_update"));
-          } else {
-            console.warn(`Supabase update matched 0 rows for target id: ${targetId}`);
-          }
-        } catch (err: any) {
-          console.error("Supabase sales target update exception:", err?.message || err);
-        }
       } else {
-        const tempId = crypto.randomUUID ? crypto.randomUUID() : `target-${Date.now()}`;
-        const newRecord: SalesTarget = {
-          id: tempId,
+        // 1. Await authoritative Supabase insert FIRST
+        const cleanTargetInsert = sanitizeSalesTargetPayload({
           user_id: payload.user_id || null,
-          territory_id: null,
           period: payload.period || "Monthly",
           period_start: sDate,
           period_end: eDate,
           target_amount: amt,
-          achieved_amount: 0,
-          created_at: new Date().toISOString(),
-        };
+        }, true);
 
-        // 1. Instant local state & storage update
-        setTargets((prev) => {
-          const updated = [newRecord, ...prev];
-          setLocalData(STORAGE_KEYS.TARGETS, updated);
-          return updated;
-        });
+        const { data, error } = await executeWithSchemaResilience("sales_targets", cleanTargetInsert, (p) =>
+          supabase
+            .from("sales_targets")
+            .insert(p)
+            .select()
+            .single(),
+        );
 
-        // 2. Dispatch storage update event
-        setTimeout(() => {
-          window.dispatchEvent(new Event("sales_erp_storage_update"));
-        }, 0);
+        if (error || !data) {
+          toast.error(`Failed to create sales target: ${error?.message || "No database confirmation returned"}`);
+          return;
+        }
+
+        const confirmedTarget: SalesTarget = {
+          ...(data as SalesTarget),
+          _unsynced: false,
+          is_offline: false,
+          _modifiedAt: Date.now(),
+        } as any;
+
+        const updated = [confirmedTarget, ...targets.filter((tg) => tg.id !== confirmedTarget.id)];
+        setTargets(updated);
+        setLocalData(STORAGE_KEYS.TARGETS, updated);
 
         toast.success(t("created") || "Sales target created");
         setTargetModalOpen(false);
-
-        // 3. Supabase insert
-        try {
-          const cleanTargetInsert = sanitizeSalesTargetPayload({
-            user_id: payload.user_id || null,
-            period: payload.period || "Monthly",
-            period_start: sDate,
-            period_end: eDate,
-            target_amount: amt,
-          }, true);
-
-          const { data, error } = await executeWithSchemaResilience("sales_targets", cleanTargetInsert, (p) =>
-            supabase
-              .from("sales_targets")
-              .insert(p)
-              .select()
-              .single(),
-          );
-
-          if (!error && data) {
-            setTargets((prev) => {
-              const reconciled = prev.map((t) => (t.id === tempId ? (data as SalesTarget) : t));
-              setLocalData(STORAGE_KEYS.TARGETS, reconciled);
-              return reconciled;
-            });
-          } else if (error) {
-            console.warn("Supabase sales target insert note:", error.message);
-          }
-        } catch (err: any) {
-          console.warn("Supabase sales target insert exception:", err?.message || err);
-        }
       }
     } catch (err: any) {
       toast.error(err?.message || "Failed to save sales target");
@@ -609,43 +594,7 @@ export function SfaPage() {
         return;
       }
 
-      const targetCustomer = customers.find((c) => c.id === payload.customer_id);
-      const tempId = crypto.randomUUID ? crypto.randomUUID() : `visit-${Date.now()}`;
-      const newVisit: Visit = {
-        id: tempId,
-        customer_id: payload.customer_id,
-        visited_by: profile?.id ?? null,
-        visited_by_name: profile?.full_name || null,
-        officer_name: profile?.full_name || null,
-        visit_date: payload.visit_date,
-        check_in: payload.visit_date,
-        check_out: null,
-        latitude: payload.latitude ?? null,
-        longitude: payload.longitude ?? null,
-        purpose: payload.purpose?.trim() || null,
-        outcome: payload.outcome?.trim() || null,
-        notes: payload.notes?.trim() || null,
-        created_at: new Date().toISOString(),
-        _unsynced: true,
-        _modifiedAt: Date.now(),
-        is_offline: true,
-        customer: targetCustomer,
-      };
-
-      // 1. Instant local mutation
-      setVisits((prev) => {
-        const updated = optimisticAdd(prev, newVisit, STORAGE_KEYS.VISITS);
-        saveVisits(updated);
-        return updated;
-      });
-      if (typeof window !== "undefined") {
-        window.dispatchEvent(new Event("sales_erp_storage_update"));
-        window.dispatchEvent(new Event("storage"));
-      }
-      toast.success(t("created"));
-      setDialogOpen(false);
-
-      // 2. Remote persistence
+      // 1. Await authoritative Supabase persistence FIRST before mutating state/cache or closing modal
       const cleanVisit = sanitizeVisitPayload({
         customer_id: payload.customer_id,
         visited_by: profile?.id,
@@ -662,16 +611,32 @@ export function SfaPage() {
         supabase.from("visits").insert(p).select().single(),
       );
 
-      if (!error && data) {
-        setVisits((prev) => {
-          const reconciled = prev.map((v) => (v.id === tempId ? ({ ...(data as Visit), is_offline: false, _unsynced: false, _modifiedAt: Date.now() }) : v));
-          saveVisits(reconciled);
-          return reconciled;
-        });
-      } else if (error) {
-        console.warn("Notice: visit saved locally with unsynced protection, Supabase error:", error.message);
+      if (error || !data) {
+        toast.error(`Failed to record visit in database: ${error?.message || "Database confirmation failed"}`);
+        return;
       }
-    } catch (e: any) { toast.error(e.message); } finally { setSaving(false); }
+
+      const targetCustomer = customers.find((c) => c.id === payload.customer_id);
+      const confirmedVisit: Visit = {
+        ...(data as Visit),
+        visited_by_name: profile?.full_name || null,
+        officer_name: profile?.full_name || null,
+        customer: targetCustomer,
+        is_offline: false,
+        _unsynced: false,
+        _modifiedAt: Date.now(),
+      };
+
+      const nextVisits = [confirmedVisit, ...visits.filter((v) => v.id !== confirmedVisit.id)];
+      setVisits(nextVisits);
+      saveVisits(nextVisits);
+      toast.success(t("created"));
+      setDialogOpen(false);
+    } catch (e: any) {
+      toast.error(e.message || "Failed to log visit");
+    } finally {
+      setSaving(false);
+    }
   }
 
   async function handleDeleteVisit(target?: string | Visit | null) {
@@ -691,6 +656,7 @@ export function SfaPage() {
     if (!visitId) return;
 
     setDeletingVisitLoading(true);
+    markDeleteInFlight("visits", visitId);
     try {
       const isOfflineOnly = !isValidUUID(visitId) || Boolean(visitObj && isOfflineOnlyRecord(visitObj));
       if (!isOfflineOnly) {
@@ -716,57 +682,44 @@ export function SfaPage() {
         }
       }
 
-      // Confirmed in DB: save tombstone and remove locally
+      // Confirmed in DB: save tombstone and remove locally (pure state update)
       saveDeletedId(STORAGE_KEYS.DELETED_VISITS, visitId);
-      setVisits((prev) => {
-        const updated = prev.filter((item) => String(item.id).trim() !== String(visitId).trim());
-        saveVisits(updated);
-        return updated;
-      });
-
-      if (typeof window !== "undefined") {
-        window.dispatchEvent(new Event("sales_erp_storage_update"));
-        window.dispatchEvent(new Event("storage"));
-      }
+      const nextVisits = visits.filter((item) => String(item.id).trim() !== String(visitId).trim());
+      setVisits(nextVisits);
+      saveVisits(nextVisits);
 
       toast.success(t("deleted") || "Visit log deleted successfully");
       setDeletingVisit(null);
     } catch (err: any) {
       toast.error(`Failed to delete visit log: ${err?.message || "Server error"}`);
     } finally {
+      clearDeleteInFlight("visits", visitId);
       setDeletingVisitLoading(false);
     }
   }
 
-  // Route Plan operations & Real-Time Sync Broadcast (MED-005)
-  function persistRoutePlan(next: RouteItem[]) {
-    saveRoutePlan(next);
-    if (typeof window !== "undefined") {
-      try {
-        window.dispatchEvent(new CustomEvent("sales_erp_storage_update", { detail: { type: "route_plan_updated" } }));
-      } catch {
-        window.dispatchEvent(new Event("sales_erp_storage_update"));
+  // Route Plan operations — await authoritative Supabase persistence FIRST
+  async function persistRoutePlanVerified(
+    next: RouteItem[],
+    upsertSubset?: RouteItem[]
+  ): Promise<{ ok: boolean; error?: string }> {
+    const rowsToSync = (upsertSubset ?? next)
+      .filter((r) => r.customer_id && isValidUUID(r.customer_id))
+      .map((r) => ({
+        customer_id: r.customer_id,
+        day_of_week: r.day_of_week || "Monday",
+        notes: r.notes || "",
+      }));
+
+    if (rowsToSync.length > 0) {
+      const { error } = await supabase.from("route_plan").upsert(rowsToSync, { onConflict: "customer_id" });
+      if (error) {
+        return { ok: false, error: error.message };
       }
-      window.dispatchEvent(new Event("storage"));
     }
 
-    // Background cloud sync to Supabase route_plan table
-    Promise.resolve().then(async () => {
-      try {
-        const payload = next
-          .filter((r) => r.customer_id)
-          .map((r) => ({
-            customer_id: r.customer_id,
-            day_of_week: r.day_of_week || "Monday",
-            notes: r.notes || "",
-          }));
-        if (payload.length > 0) {
-          await supabase.from("route_plan").upsert(payload, { onConflict: "customer_id" });
-        }
-      } catch (err) {
-        console.warn("Route plan remote sync notice:", err);
-      }
-    });
+    saveRoutePlan(next);
+    return { ok: true };
   }
 
   function moveRouteUp(index: number) {
@@ -780,7 +733,7 @@ export function SfaPage() {
     next[index] = next[index - 1];
     next[index - 1] = temp;
     setRoutes(next);
-    persistRoutePlan(next);
+    saveRoutePlan(next);
   }
 
   function moveRouteDown(index: number) {
@@ -794,20 +747,24 @@ export function SfaPage() {
     next[index] = next[index + 1];
     next[index + 1] = temp;
     setRoutes(next);
-    persistRoutePlan(next);
+    saveRoutePlan(next);
   }
 
   async function removeRoute(id: string) {
+    if (routeSaving) return;
     if (!isManagerOrAdmin) {
       toast.error("Access Denied: Only Administrators or Sales Managers can modify route plans.");
       return;
     }
     if (!confirm("Remove this customer stop from the route plan?")) return;
     const target = routes.find((r) => r.id === id || r.customer_id === id);
+    const lockKey = target?.customer_id || id;
 
-    if (target?.customer_id) {
-      try {
-        const { error } = await supabase
+    setRouteSaving(true);
+    markDeleteInFlight("route_plan", lockKey);
+    try {
+      if (target?.customer_id && isValidUUID(target.customer_id)) {
+        const { data: delRows, error } = await supabase
           .from("route_plan")
           .delete()
           .eq("customer_id", target.customer_id)
@@ -816,20 +773,33 @@ export function SfaPage() {
           toast.error(`Failed to remove route stop: ${error.message}`);
           return;
         }
-      } catch (err: any) {
-        toast.error(`Failed to remove route stop: ${err?.message || "Server error"}`);
-        return;
+        if (!Array.isArray(delRows) || delRows.length === 0) {
+          const { data: stillExists } = await supabase
+            .from("route_plan")
+            .select("customer_id")
+            .eq("customer_id", target.customer_id)
+            .maybeSingle();
+          if (stillExists) {
+            toast.error("Permission denied: Database blocked removing this route stop.");
+            return;
+          }
+        }
       }
+
+      if (target?.id) saveDeletedId(STORAGE_KEYS.DELETED_ROUTE_PLAN, target.id);
+      if (target?.customer_id) saveDeletedId(STORAGE_KEYS.DELETED_ROUTE_PLAN, target.customer_id);
+      saveDeletedId(STORAGE_KEYS.DELETED_ROUTE_PLAN, id);
+
+      const next = routes.filter((r) => r.id !== id && (!target?.customer_id || r.customer_id !== target.customer_id));
+      setRoutes(next);
+      saveRoutePlan(next);
+      toast.success("Route stop removed");
+    } catch (err: any) {
+      toast.error(`Failed to remove route stop: ${err?.message || "Server error"}`);
+    } finally {
+      clearDeleteInFlight("route_plan", lockKey);
+      setRouteSaving(false);
     }
-
-    if (target?.id) saveDeletedId(STORAGE_KEYS.DELETED_ROUTE_PLAN, target.id);
-    if (target?.customer_id) saveDeletedId(STORAGE_KEYS.DELETED_ROUTE_PLAN, target.customer_id);
-    saveDeletedId(STORAGE_KEYS.DELETED_ROUTE_PLAN, id);
-
-    const next = routes.filter((r) => r.id !== id && (!target?.customer_id || r.customer_id !== target.customer_id));
-    setRoutes(next);
-    persistRoutePlan(next);
-    toast.success("Route stop removed");
   }
 
   function clearRouteTombstones(customerIds: string[]) {
@@ -841,35 +811,50 @@ export function SfaPage() {
         const s = String(tid).trim();
         return !dropSet.has(s) && !dropSet.has(s.replace(/^route-/, ""));
       });
-      setLocalData(STORAGE_KEYS.DELETED_ROUTE_PLAN, filtered);
+      setLocalData(STORAGE_KEYS.DELETED_ROUTE_PLAN, filtered, null, true, false);
     }
   }
 
-  function saveRouteEdit() {
+  async function saveRouteEdit() {
+    if (routeSaving) return;
     if (!isManagerOrAdmin) {
       toast.error("Access Denied: Only Administrators or Sales Managers can modify route plans.");
       return;
     }
     if (!editingRoute) return;
-    const next = routes.map((r) =>
-      r.id === editingRoute.id
-        ? { ...r, day_of_week: routeForm.day_of_week, notes: routeForm.notes.trim() }
-        : r
-    );
-    setRoutes(next);
-    persistRoutePlan(next);
-    setRouteModalOpen(false);
-    toast.success("Route stop updated");
+    const updatedStop: RouteItem = {
+      ...editingRoute,
+      day_of_week: routeForm.day_of_week,
+      notes: routeForm.notes.trim(),
+    };
+    const next = routes.map((r) => (r.id === editingRoute.id ? updatedStop : r));
+
+    setRouteSaving(true);
+    try {
+      const syncRes = await persistRoutePlanVerified(next, [updatedStop]);
+      if (!syncRes.ok) {
+        toast.error(`Failed to update route stop: ${syncRes.error}`);
+        return;
+      }
+      setRoutes(next);
+      setRouteModalOpen(false);
+      toast.success("Route stop updated");
+    } catch (err: any) {
+      toast.error(`Failed to update route stop: ${err?.message || "Server error"}`);
+    } finally {
+      setRouteSaving(false);
+    }
   }
 
-  function addCustomerToRoute(customerId: string) {
+  async function addCustomerToRoute(customerId: string) {
+    if (routeSaving) return;
     if (!isManagerOrAdmin) {
       toast.error("Access Denied: Only Administrators or Sales Managers can modify route plans.");
       return;
     }
     const cust = customers.find((c) => c.id === customerId);
     if (!cust) return;
-    clearRouteTombstones([cust.id]);
+
     const newRoute: RouteItem = {
       id: `route-${cust.id}-${Date.now()}`,
       customer_id: cust.id,
@@ -882,14 +867,28 @@ export function SfaPage() {
       notes: routeForm.notes.trim(),
       day_of_week: routeForm.day_of_week || "Monday",
     };
-    const next = [...routes, newRoute];
-    setRoutes(next);
-    persistRoutePlan(next);
-    setAddRouteOpen(false);
-    toast.success("Customer added to route plan");
+    const next = [...routes.filter((r) => r.customer_id !== cust.id), newRoute];
+
+    setRouteSaving(true);
+    try {
+      const syncRes = await persistRoutePlanVerified(next, [newRoute]);
+      if (!syncRes.ok) {
+        toast.error(`Failed to add customer to route plan: ${syncRes.error}`);
+        return;
+      }
+      clearRouteTombstones([cust.id]);
+      setRoutes(next);
+      setAddRouteOpen(false);
+      toast.success("Customer added to route plan");
+    } catch (err: any) {
+      toast.error(`Failed to add customer to route plan: ${err?.message || "Server error"}`);
+    } finally {
+      setRouteSaving(false);
+    }
   }
 
-  function syncRoutesWithCrm() {
+  async function syncRoutesWithCrm() {
+    if (routeSaving) return;
     if (!isManagerOrAdmin) {
       toast.error("Access Denied: Only Administrators or Sales Managers can modify route plans.");
       return;
@@ -899,33 +898,47 @@ export function SfaPage() {
       .filter((c: Customer) => c.is_active !== false)
       .sort((a: Customer, b: Customer) => (a.name || "").localeCompare(b.name || ""));
 
-    setRoutes((prev: RouteItem[]) => {
-      const existingCustIds = new Set((Array.isArray(prev) ? prev : []).map((r: RouteItem) => r.customer_id));
-      const newStops: RouteItem[] = [];
+    const existingCustIds = new Set((Array.isArray(routes) ? routes : []).map((r: RouteItem) => r.customer_id));
+    const newStops: RouteItem[] = [];
 
-      sortedCusts.forEach((c: Customer, idx: number) => {
-        if (!existingCustIds.has(c.id)) {
-          newStops.push({
-            id: `route-${c.id}`,
-            customer_id: c.id,
-            name: c.name,
-            address: c.address,
-            city: c.city,
-            territory: c.area || c.territory?.name || null,
-            customer_type: c.customer_type,
-            phone: c.phone,
-            notes: "",
-            day_of_week: ["Monday", "Tuesday", "Wednesday", "Thursday", "Saturday"][(prev.length + idx) % 5],
-          });
-        }
-      });
-
-      const merged: RouteItem[] = [...(Array.isArray(prev) ? prev : []), ...newStops];
-      clearRouteTombstones(newStops.map((s) => s.customer_id));
-      persistRoutePlan(merged);
-      toast.success(`Synced with CRM (${newStops.length} new stops added, total ${merged.length})`);
-      return merged;
+    sortedCusts.forEach((c: Customer, idx: number) => {
+      if (!existingCustIds.has(c.id)) {
+        newStops.push({
+          id: `route-${c.id}`,
+          customer_id: c.id,
+          name: c.name,
+          address: c.address,
+          city: c.city,
+          territory: c.area || c.territory?.name || null,
+          customer_type: c.customer_type,
+          phone: c.phone,
+          notes: "",
+          day_of_week: ["Monday", "Tuesday", "Wednesday", "Thursday", "Saturday"][(routes.length + idx) % 5],
+        });
+      }
     });
+
+    if (newStops.length === 0) {
+      toast.info(`All ${routes.length} active outlets are already in the route plan.`);
+      return;
+    }
+
+    const merged: RouteItem[] = [...routes, ...newStops];
+    setRouteSaving(true);
+    try {
+      const syncRes = await persistRoutePlanVerified(merged, newStops);
+      if (!syncRes.ok) {
+        toast.error(`Failed to sync route plan with database: ${syncRes.error}`);
+        return;
+      }
+      clearRouteTombstones(newStops.map((s) => s.customer_id));
+      setRoutes(merged);
+      toast.success(`Synced with CRM (${newStops.length} new stops added, total ${merged.length})`);
+    } catch (err: any) {
+      toast.error(`Failed to sync route plan: ${err?.message || "Server error"}`);
+    } finally {
+      setRouteSaving(false);
+    }
   }
 
   const syncRoutesWithCustomers = syncRoutesWithCrm;

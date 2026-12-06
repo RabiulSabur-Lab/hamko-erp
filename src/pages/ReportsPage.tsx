@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useMemo, useCallback } from "react";
+import React, { useEffect, useState, useMemo, useCallback, useRef } from "react";
 import { supabase, SUPABASE_TABLE_SELECTS } from "@/lib/supabase";
 import { withQueryTimeout, fetchAllPaginated } from "@/lib/supabaseQuery";
 import { hasActiveSessionToken, ensureValidSession } from "@/lib/auth";
@@ -58,6 +58,7 @@ import {
   reconcileCollectionsWithRemote,
   parseCustomerNotes,
   isPendingOfflineRecord,
+  isDeleteInFlight,
   type Customer,
   type Supplier,
   type PurchaseInvoice,
@@ -90,6 +91,9 @@ export function ReportsPage() {
   const [officerFilter, setOfficerFilter] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const mountedRef = useRef(true);
+  const loadVersionRef = useRef(0);
 
   // Date Range Inversion Auto-Swap & Notification Validation
   const handleStartDateChange = (val: string) => {
@@ -133,16 +137,18 @@ export function ReportsPage() {
   const [cloudSupplierPayments, setCloudSupplierPayments] = useState<SupplierPayment[]>(() => getSupplierPayments());
 
   // 2. Read-only paginated remote sync (CALC-13 & CALC-14: fetches beyond PostgREST's 1,000-row cap)
-  const syncRemoteData = useCallback(async () => {
+  const syncRemoteData = useCallback(async (): Promise<boolean> => {
+    const myVersion = ++loadVersionRef.current;
     if (typeof navigator !== "undefined" && navigator.onLine === false) {
-      setLoading(false);
-      return;
+      if (mountedRef.current) setLoading(false);
+      return false;
     }
 
     try {
       const sessionCheck = await ensureValidSession();
+      if (!mountedRef.current || myVersion !== loadVersionRef.current) return false;
       if (sessionCheck.offline) {
-        return;
+        return false;
       }
 
       const fetchProductsSafe = async () => {
@@ -245,6 +251,7 @@ export function ReportsPage() {
           { label: "Reports supplier_payments" },
         ),
       ]);
+      if (!mountedRef.current || myVersion !== loadVersionRef.current) return false;
 
       if (officersSettled.status === "fulfilled" && Array.isArray(officersSettled.value) && officersSettled.value.length > 0) {
         setSalesOfficers(officersSettled.value);
@@ -261,10 +268,13 @@ export function ReportsPage() {
         };
       };
 
+      let anyCoreSucceeded = false;
+
       if (oSettled.status === "fulfilled" && !oSettled.value.error && Array.isArray(oSettled.value.data)) {
+        anyCoreSucceeded = true;
         const deletedIds = getDeletedIds(STORAGE_KEYS.DELETED_ORDERS);
         const validRemote = oSettled.value.data
-          .filter((o: any) => !deletedIds.has(o.id))
+          .filter((o: any) => !deletedIds.has(o.id) && !isDeleteInFlight("orders", o.id))
           .map((o: any) => ({
             ...o,
             customer: enrichEmbeddedCustomer(o.customer),
@@ -273,9 +283,10 @@ export function ReportsPage() {
       }
 
       if (cSettled.status === "fulfilled" && !cSettled.value.error && Array.isArray(cSettled.value.data)) {
+        anyCoreSucceeded = true;
         const deletedIds = getDeletedIds(STORAGE_KEYS.DELETED_COLLECTIONS);
         const validRemote = cSettled.value.data
-          .filter((c: any) => !deletedIds.has(c.id))
+          .filter((c: any) => !deletedIds.has(c.id) && !isDeleteInFlight("collections", c.id))
           .map((c: any) => ({
             ...c,
             customer: enrichEmbeddedCustomer(c.customer),
@@ -284,21 +295,29 @@ export function ReportsPage() {
       }
 
       if (custSettled.status === "fulfilled" && !custSettled.value.error && Array.isArray(custSettled.value.data)) {
-        setCustomers(custSettled.value.data as unknown as Customer[]);
+        anyCoreSucceeded = true;
+        const deletedCustIds = getDeletedIds(STORAGE_KEYS.DELETED_CUSTOMERS);
+        setCustomers(
+          (custSettled.value.data as unknown as Customer[]).filter(
+            (c) => c && !deletedCustIds.has(String(c.id)) && !isDeleteInFlight("customers", c.id)
+          )
+        );
       }
 
       if (eSettled.status === "fulfilled" && !eSettled.value.error && Array.isArray(eSettled.value.data)) {
         const deletedIds = getDeletedIds(STORAGE_KEYS.DELETED_EXPENSES);
-        const validRemote = eSettled.value.data.filter((e: any) => !deletedIds.has(e.id));
+        const validRemote = eSettled.value.data.filter(
+          (e: any) => !deletedIds.has(e.id) && !isDeleteInFlight("expenses", e.id)
+        );
         setExpenses(validRemote);
       }
 
       if (pSettled.status === "fulfilled" && !pSettled.value.error && Array.isArray(pSettled.value.data)) {
         const deletedIds = getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS);
-        const validRemote = filterActiveProducts(pSettled.value.data as any[], deletedIds);
-        if (validRemote.length > 0) {
-          setProducts(validRemote);
-        }
+        const validRemote = filterActiveProducts(pSettled.value.data as any[], deletedIds).filter(
+          (p: any) => !isDeleteInFlight("products", p.id)
+        );
+        setProducts(validRemote);
       }
 
       if (supSettled.status === "fulfilled" && !supSettled.value.error && Array.isArray(supSettled.value.data)) {
@@ -307,17 +326,29 @@ export function ReportsPage() {
       }
       if (poSettled.status === "fulfilled" && !poSettled.value.error && Array.isArray(poSettled.value.data)) {
         const deletedPoIds = getDeletedIds(STORAGE_KEYS.DELETED_PURCHASE_INVOICES);
-        setCloudPurchaseInvoices((poSettled.value.data as PurchaseInvoice[]).filter((i) => i && !deletedPoIds.has(String(i.id))));
+        setCloudPurchaseInvoices(
+          (poSettled.value.data as PurchaseInvoice[]).filter(
+            (i) => i && !deletedPoIds.has(String(i.id)) && !isDeleteInFlight("purchase_invoices", i.id)
+          )
+        );
       }
       if (spSettled.status === "fulfilled" && !spSettled.value.error && Array.isArray(spSettled.value.data)) {
         const deletedSpIds = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS);
-        setCloudSupplierPayments((spSettled.value.data as SupplierPayment[]).filter((p) => p && !deletedSpIds.has(String(p.id))));
+        setCloudSupplierPayments(
+          (spSettled.value.data as SupplierPayment[]).filter(
+            (p) => p && !deletedSpIds.has(String(p.id)) && !isDeleteInFlight("supplier_payments", p.id)
+          )
+        );
       }
+      return anyCoreSucceeded;
     } catch (err) {
       console.warn("Reports remote sync notice:", err);
+      return false;
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (mountedRef.current && myVersion === loadVersionRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, []);
 
@@ -327,33 +358,37 @@ export function ReportsPage() {
   });
 
   useEffect(() => {
-    let mounted = true;
-    syncRemoteData();
+    mountedRef.current = true;
+    void syncRemoteData();
 
     // Watchdog timer: automatically release loading spinner within 3.5s
     const watchdog = setTimeout(() => {
-      if (mounted) setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }, 3500);
 
     let realtimeTimer: ReturnType<typeof setTimeout> | null = null;
     const scheduleSync = () => {
       if (realtimeTimer) clearTimeout(realtimeTimer);
       realtimeTimer = setTimeout(() => {
-        if (mounted) void syncRemoteData();
-      }, 400);
+        if (mountedRef.current) void syncRemoteData();
+      }, 450);
     };
 
     const rChannel = supabase
-      .channel("reports-page-realtime")
+      .channel(`reports-page-realtime-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
       .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, scheduleSync)
+      .on("postgres_changes", { event: "*", schema: "public", table: "order_items" }, scheduleSync)
       .on("postgres_changes", { event: "*", schema: "public", table: "collections" }, scheduleSync)
       .on("postgres_changes", { event: "*", schema: "public", table: "expenses" }, scheduleSync)
       .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, scheduleSync)
       .on("postgres_changes", { event: "*", schema: "public", table: "products" }, scheduleSync)
+      .on("postgres_changes", { event: "*", schema: "public", table: "suppliers" }, scheduleSync)
+      .on("postgres_changes", { event: "*", schema: "public", table: "purchase_invoices" }, scheduleSync)
+      .on("postgres_changes", { event: "*", schema: "public", table: "supplier_payments" }, scheduleSync)
       .subscribe();
 
     return () => {
-      mounted = false;
+      mountedRef.current = false;
       clearTimeout(watchdog);
       if (realtimeTimer) clearTimeout(realtimeTimer);
       try {
@@ -896,23 +931,49 @@ export function ReportsPage() {
 
   // Handle Manual Click on Generate Button
   const handleGenerate = async () => {
+    if (refreshing) return;
     setRefreshing(true);
-    await syncRemoteData();
-    setRefreshing(false);
-    toast.success("Report updated with latest live records");
+    try {
+      const ok = await syncRemoteData();
+      if (ok) {
+        toast.success("Report updated with latest live records");
+      } else {
+        toast.warning("Unable to reach cloud database. Displaying latest cached report data.");
+      }
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to refresh report data");
+    } finally {
+      if (mountedRef.current) setRefreshing(false);
+    }
   };
 
   const handleExcel = async () => {
-    const filename = `Sales_ERP_${reportType}_${startDate}_to_${endDate}`;
-    await exportToExcel(filename, data);
-    toast.success(`Exported ${data.length} records to Excel`);
+    if (exporting) return;
+    setExporting(true);
+    try {
+      const filename = `Sales_ERP_${reportType}_${startDate}_to_${endDate}`;
+      await exportToExcel(filename, data);
+      toast.success(`Exported ${data.length} records to Excel`);
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to export Excel report");
+    } finally {
+      if (mountedRef.current) setExporting(false);
+    }
   };
 
   const handlePdf = async () => {
+    if (exporting) return;
     const el = document.getElementById("report-content");
     if (!el) return;
-    await exportToPdf("report-content", `Sales_ERP_${reportType}_${startDate}_to_${endDate}`);
-    toast.success("PDF generated successfully");
+    setExporting(true);
+    try {
+      await exportToPdf("report-content", `Sales_ERP_${reportType}_${startDate}_to_${endDate}`);
+      toast.success("PDF generated successfully");
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to generate PDF report");
+    } finally {
+      if (mountedRef.current) setExporting(false);
+    }
   };
 
   const handlePrintReport = () => {
@@ -921,7 +982,7 @@ export function ReportsPage() {
       filename: `Sales_ERP_${reportType}_${startDate}_to_${endDate}`,
       orientation: "landscape",
       title: `Sales ERP Report (${reportType})`,
-    });
+    }).catch((err: any) => toast.error(err?.message || "Failed to print report"));
   };
 
   const reportTypes: { value: ReportType; label: string }[] = [

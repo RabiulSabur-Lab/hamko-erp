@@ -98,6 +98,8 @@ export function AuthPage() {
         toast.success(lang === "bn" ? "লগইন সফল হয়েছে!" : "Signed in successfully!");
         navigate("/dashboard");
       }
+    } catch (err: any) {
+      toast.error(err?.message || (lang === "bn" ? "লগইন করতে সমস্যা হয়েছে" : "Failed to sign in. Please check your connection."));
     } finally {
       setLoading(false);
     }

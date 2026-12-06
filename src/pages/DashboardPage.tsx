@@ -189,6 +189,8 @@ export function DashboardPage() {
     loading,
     refreshing,
     lastSynced,
+    connectionIssue,
+    isFallbackData,
     refresh,
   } = useDashboardData(lang === "bn" ? "bn" : "en");
 
@@ -623,6 +625,32 @@ export function DashboardPage() {
     return (
       <div className="mobile-only-dashboard-shell md:hidden max-w-md mx-auto space-y-4">
         {/* 1. Unified Apple Liquid Glass Overview Card & Segmented Toggle Tabs (matches PC dashboard) */}
+        {(connectionIssue || isFallbackData) && (
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-300/80 dark:border-amber-700/70 bg-amber-50/90 dark:bg-amber-950/40 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span className="truncate">
+                {connectionIssue
+                  ? lang === "bn"
+                    ? connectionIssue.messageBn || connectionIssue.message
+                    : connectionIssue.message
+                  : lang === "bn"
+                    ? "ক্লাউড সিন্ক সাময়িকভাবে অপ্রাপ্য — ক্যাশড ডাটা দেখানো হচ্ছে"
+                    : "Cloud sync temporarily unavailable — showing cached snapshot"}
+              </span>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={refreshing}
+              onClick={() => void refresh(true)}
+              className="h-7 px-2.5 text-[11px] shrink-0 border-amber-400/70 bg-white/80 dark:bg-slate-900/60"
+            >
+              {lang === "bn" ? "পুনরায় চেষ্টা" : "Retry"}
+            </Button>
+          </div>
+        )}
         <Card className="bg-gradient-to-br from-white/65 via-white/45 to-sky-100/45 dark:from-slate-900/60 dark:via-slate-900/45 dark:to-sky-950/40 p-4 space-y-3.5">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
@@ -904,6 +932,35 @@ export function DashboardPage() {
           </Button>
         </div>
       </div>
+
+      {/* 2. Desktop Cloud Sync Warning Banner (when displaying cached/fallback snapshot) */}
+      {(connectionIssue || isFallbackData) && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-300/80 dark:border-amber-700/70 bg-amber-50/90 dark:bg-amber-950/40 px-3.5 py-2 text-xs text-amber-900 dark:text-amber-200">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span className="truncate">
+              {connectionIssue
+                ? lang === "bn"
+                  ? connectionIssue.messageBn || connectionIssue.message
+                  : connectionIssue.message
+                : lang === "bn"
+                  ? "ক্লাউড ডাটাবেজে সংযোগ সমস্যা — সাম্প্রতিক ক্যাশড ডাটা দেখানো হচ্ছে।"
+                  : "Cloud database sync issue detected — displaying cached snapshot until reconnected."}
+            </span>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={refreshing}
+            onClick={() => void refresh(true)}
+            className="h-7 px-2.5 text-xs gap-1 shrink-0 border-amber-400/70 bg-white/80 dark:bg-slate-900/60"
+          >
+            <RefreshCw className={`h-3 w-3 ${refreshing ? "animate-spin" : ""}`} />
+            {lang === "bn" ? "পুনরায় চেষ্টা" : "Retry"}
+          </Button>
+        </div>
+      )}
 
       {/* 2. Desktop Enterprise KPI Summary Cards */}
       <ErrorBoundary

@@ -517,7 +517,7 @@ export function ProductEditModal({
     if (setFormProp) setFormProp((prev: any) => ({ ...prev, price_tiers: next }));
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (saving) return;
     // Force numeric parsing for DP price to ensure it is never NaN or undefined
@@ -579,27 +579,33 @@ export function ProductEditModal({
       return;
     }
 
-    isDirtyRef.current = false;
-    onSave({
-      ...form,
-      name: sanitizedName,
-      sku_code: sanitizedSku,
-      brand: sanitizedBrand || null,
-      id: activeProduct?.id || form.id,
-      is_active: form.is_active !== false,
-      unit_price: finalDp,
-      dp_price: finalDp,
-      selling_price: finalDp,
-      price: finalDp,
-      dealer_price: finalDp,
-      base_price: finalDp,
-      distributor_price: purchaseCost,
-      purchase_cost: purchaseCost,
-      cost_price: purchaseCost,
-      purchase_price: purchaseCost,
-      reorder_level: Math.max(0, Math.round(Number(form.reorder_level) || 0)),
-      price_tiers: cleanedTiers,
-    });
+    try {
+      await Promise.resolve(
+        onSave({
+          ...form,
+          name: sanitizedName,
+          sku_code: sanitizedSku,
+          brand: sanitizedBrand || null,
+          id: activeProduct?.id || form.id,
+          is_active: form.is_active !== false,
+          unit_price: finalDp,
+          dp_price: finalDp,
+          selling_price: finalDp,
+          price: finalDp,
+          dealer_price: finalDp,
+          base_price: finalDp,
+          distributor_price: purchaseCost,
+          purchase_cost: purchaseCost,
+          cost_price: purchaseCost,
+          purchase_price: purchaseCost,
+          reorder_level: Math.max(0, Math.round(Number(form.reorder_level) || 0)),
+          price_tiers: cleanedTiers,
+        })
+      );
+      isDirtyRef.current = false;
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to save product");
+    }
   };
 
   const liveBaseDp = getCurrentBaseDp();

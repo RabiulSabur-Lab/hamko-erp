@@ -17,6 +17,8 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { useAuth, resolveVerifiedRole } from "@/lib/auth";
+import { supabase } from "@/lib/supabase";
+import { generateUuid, isValidUuid, sanitizeTerritoryPayload } from "@/lib/payloadSanitizer";
 import {
   getAreas,
   addArea,
@@ -24,6 +26,8 @@ import {
   deleteArea,
   getAreaCustomerCount,
   deriveCodePrefix,
+  markDeleteInFlight,
+  clearDeleteInFlight,
   type Area,
 } from "@/utils/localStore";
 
@@ -54,8 +58,9 @@ export function AreaManagementModal({
   const [editPrefix, setEditPrefix] = useState("");
   const [isSubmittingEdit, setIsSubmittingEdit] = useState(false);
 
-  // Delete Restriction Alert
+  // Delete Restriction Alert & Lock
   const [restrictionError, setRestrictionError] = useState<string | null>(null);
+  const [deletingAreaId, setDeletingAreaId] = useState<string | null>(null);
 
   // Sync areas on storage update
   useEffect(() => {
@@ -80,8 +85,9 @@ export function AreaManagementModal({
     }
   };
 
-  const handleCreateArea = (e?: React.FormEvent) => {
+  const handleCreateArea = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (isSubmittingNew) return;
     if (!isManagerOrAdmin) {
       toast.error("Access Denied: Only Administrators or Sales Managers can create areas.");
       return;
@@ -91,25 +97,55 @@ export function AreaManagementModal({
       toast.error("Please enter an area name");
       return;
     }
-
-    const cleanPrefix = newPrefix.replace(/[^a-zA-Z0-9]/g, "").trim().toUpperCase().slice(0, 3);
-    setIsSubmittingNew(true);
-    const res = addArea(cleanName, cleanPrefix || undefined);
-    setIsSubmittingNew(false);
-
-    if (!res.success) {
-      toast.error(res.error || "Failed to add area");
+    if (areas.some((a) => a.name.toLowerCase() === cleanName.toLowerCase())) {
+      toast.error(`Area "${cleanName}" already exists`);
       return;
     }
 
-    toast.success(`Area "${cleanName}" created successfully`);
-    setNewName("");
-    setNewPrefix("");
-    setSearch("");
-    setAreas([...res.areas]);
+    const cleanPrefix = (newPrefix.replace(/[^a-zA-Z0-9]/g, "").trim().toUpperCase() || deriveCodePrefix(cleanName)).slice(0, 3);
+    const areaId = generateUuid();
+    const nowIso = new Date().toISOString();
 
-    if (onSelectArea && res.area) {
-      onSelectArea(res.area.name);
+    setIsSubmittingNew(true);
+    try {
+      const cleanTerritory = sanitizeTerritoryPayload(
+        { id: areaId, name: cleanName, code: cleanPrefix, created_at: nowIso },
+        true,
+      );
+      const { data: savedRow, error: dbErr } = await supabase
+        .from("territories")
+        .upsert(cleanTerritory, { onConflict: "name" })
+        .select("id")
+        .maybeSingle();
+
+      if (dbErr) {
+        toast.error(`Failed to save area in database: ${dbErr.message}`);
+        return;
+      }
+
+      const res = addArea(cleanName, cleanPrefix, {
+        id: savedRow?.id || areaId,
+        skipCloudSync: true,
+      });
+
+      if (!res.success) {
+        toast.error(res.error || "Failed to add area");
+        return;
+      }
+
+      toast.success(`Area "${cleanName}" created successfully`);
+      setNewName("");
+      setNewPrefix("");
+      setSearch("");
+      setAreas([...res.areas]);
+
+      if (onSelectArea && res.area) {
+        onSelectArea(res.area.name);
+      }
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to create area");
+    } finally {
+      setIsSubmittingNew(false);
     }
   };
 
@@ -130,7 +166,8 @@ export function AreaManagementModal({
     setEditPrefix("");
   };
 
-  const handleSaveEdit = (id: string) => {
+  const handleSaveEdit = async (id: string) => {
+    if (isSubmittingEdit) return;
     if (!isManagerOrAdmin) {
       toast.error("Access Denied: Only Administrators or Sales Managers can update areas.");
       return;
@@ -141,22 +178,74 @@ export function AreaManagementModal({
       return;
     }
 
-    const cleanPrefix = editPrefix.replace(/[^a-zA-Z0-9]/g, "").trim().toUpperCase().slice(0, 3);
-    setIsSubmittingEdit(true);
-    const res = updateArea(id, cleanName, cleanPrefix || undefined);
-    setIsSubmittingEdit(false);
-
-    if (!res.success) {
-      toast.error(res.error || "Failed to update area");
+    const existing = areas.find((a) => a.id === id);
+    if (!existing) {
+      toast.error("Area not found");
       return;
     }
 
-    toast.success(`Area updated to "${cleanName}". Linked records cascaded.`);
-    setEditingId(null);
-    setAreas([...res.areas]);
+    const cleanPrefix = (editPrefix.replace(/[^a-zA-Z0-9]/g, "").trim().toUpperCase() || existing.code_prefix || deriveCodePrefix(cleanName)).slice(0, 3);
+    setIsSubmittingEdit(true);
+    try {
+      let updErr: any = null;
+      let updRows: any[] | null = null;
+      if (isValidUuid(id)) {
+        const r = await supabase
+          .from("territories")
+          .update({ name: cleanName, code: cleanPrefix })
+          .eq("id", id)
+          .select("id");
+        updErr = r.error;
+        updRows = r.data;
+      }
+      if (!updErr && (!Array.isArray(updRows) || updRows.length === 0)) {
+        const rByName = await supabase
+          .from("territories")
+          .update({ name: cleanName, code: cleanPrefix })
+          .eq("name", existing.name)
+          .select("id");
+        updErr = rByName.error;
+        updRows = rByName.data;
+      }
+      if (updErr) {
+        toast.error(`Failed to update area in database: ${updErr.message}`);
+        return;
+      }
+      if (!Array.isArray(updRows) || updRows.length === 0) {
+        // Territory may not exist yet in DB if seeded locally — insert it authoritatively
+        const { error: insErr } = await supabase
+          .from("territories")
+          .upsert(
+            sanitizeTerritoryPayload(
+              { id: isValidUuid(id) ? id : generateUuid(), name: cleanName, code: cleanPrefix },
+              true
+            ),
+            { onConflict: "name" }
+          );
+        if (insErr) {
+          toast.error(`Failed to persist area update: ${insErr.message}`);
+          return;
+        }
+      }
+
+      const res = updateArea(id, cleanName, cleanPrefix, { skipTerritorySync: true });
+      if (!res.success) {
+        toast.error(res.error || "Failed to update area");
+        return;
+      }
+
+      toast.success(`Area updated to "${cleanName}". Linked records cascaded.`);
+      setEditingId(null);
+      setAreas([...res.areas]);
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to update area");
+    } finally {
+      setIsSubmittingEdit(false);
+    }
   };
 
-  const handleDelete = (area: Area) => {
+  const handleDelete = async (area: Area) => {
+    if (deletingAreaId) return;
     if (!isManagerOrAdmin) {
       toast.error("Access Denied: Only Administrators or Sales Managers can delete areas.");
       return;
@@ -170,8 +259,37 @@ export function AreaManagementModal({
       return;
     }
 
-    if (window.confirm(`Are you sure you want to delete area "${area.name}"?`)) {
-      const res = deleteArea(area.id);
+    if (!window.confirm(`Are you sure you want to delete area "${area.name}"?`)) {
+      return;
+    }
+
+    setDeletingAreaId(area.id);
+    markDeleteInFlight("territories", area.id);
+    try {
+      const delQuery = isValidUuid(area.id)
+        ? supabase.from("territories").delete().eq("id", area.id).select("id")
+        : supabase.from("territories").delete().eq("name", area.name).select("id");
+      const { data: delRows, error: delErr } = await delQuery;
+      if (delErr) {
+        toast.error(`Database delete failed: ${delErr.message}`);
+        return;
+      }
+      if (!Array.isArray(delRows) || delRows.length === 0) {
+        const chkQuery = isValidUuid(area.id)
+          ? supabase.from("territories").select("id").eq("id", area.id).maybeSingle()
+          : supabase.from("territories").select("id").eq("name", area.name).maybeSingle();
+        const { data: stillExists, error: chkErr } = await chkQuery;
+        if (chkErr) {
+          toast.error(`Could not verify area deletion: ${chkErr.message}`);
+          return;
+        }
+        if (stillExists) {
+          toast.error("Permission denied: Database blocked deletion of this area (0 rows deleted).");
+          return;
+        }
+      }
+
+      const res = deleteArea(area.id, { skipCloudSync: true });
       if (!res.success) {
         setRestrictionError(res.error || "Failed to delete area");
         toast.error(res.error || "Failed to delete area");
@@ -179,6 +297,11 @@ export function AreaManagementModal({
       }
       toast.success(`Area "${area.name}" removed successfully`);
       setAreas([...res.areas]);
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to delete area");
+    } finally {
+      clearDeleteInFlight("territories", area.id);
+      setDeletingAreaId(null);
     }
   };
 
@@ -414,8 +537,9 @@ export function AreaManagementModal({
                       <Button
                         size="icon"
                         variant="ghost"
+                        disabled={customerCount > 0 || deletingAreaId === area.id}
                         className={`h-7 w-7 ${
-                          customerCount > 0
+                          customerCount > 0 || deletingAreaId === area.id
                             ? "text-muted-foreground/40 cursor-not-allowed hover:bg-transparent"
                             : "text-muted-foreground hover:text-destructive hover:bg-destructive/10"
                         }`}

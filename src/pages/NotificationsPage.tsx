@@ -1,4 +1,4 @@
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useState, useMemo, useRef } from "react";
 import { supabase, type Notification } from "@/lib/supabase";
 import { useTranslation } from "@/lib/i18n";
 import { useAuth } from "@/lib/auth";
@@ -17,6 +17,10 @@ import {
   deleteNotification,
   clearReadNotifications,
   getDeletedIds,
+  saveDeletedId,
+  markDeleteInFlight,
+  clearDeleteInFlight,
+  isDeleteInFlight,
 } from "@/utils/localStore";
 import { sanitizePayload, generateUuid, isValidUuid } from "@/lib/payloadSanitizer";
 import { useAutoSync } from "@/hooks/useAutoSync";
@@ -42,42 +46,60 @@ export function NotificationsPage() {
   const { profile } = useAuth();
   const [loading, setLoading] = useState(() => getNotifications().length === 0);
   const [notifications, setNotifications] = useState<Notification[]>(() => getNotifications());
+  const mountedRef = useRef(true);
+  const loadVersionRef = useRef(0);
+  const mutatingRef = useRef(false);
 
   useEffect(() => {
-    let isMounted = true;
+    mountedRef.current = true;
     async function init() {
-      await loadNotifications(isMounted);
-      await generateSystemNotifications(isMounted);
+      await loadNotifications();
+      await generateSystemNotifications();
     }
-    init();
-    return () => { isMounted = false; };
+    void init();
+    return () => {
+      mountedRef.current = false;
+    };
   }, [profile?.id]);
 
   useEffect(() => {
+    let storageTimer: ReturnType<typeof setTimeout> | null = null;
     const handleStorageUpdate = () => {
-      const deletedIds = getDeletedIds(STORAGE_KEYS.DELETED_NOTIFICATIONS);
-      const updated = getNotifications().filter((n) => !deletedIds.has(n.id));
-      setNotifications([...updated]);
+      if (storageTimer) clearTimeout(storageTimer);
+      storageTimer = setTimeout(() => {
+        if (!mountedRef.current) return;
+        const deletedIds = getDeletedIds(STORAGE_KEYS.DELETED_NOTIFICATIONS);
+        const updated = getNotifications().filter((n) => !deletedIds.has(n.id) && !isDeleteInFlight("notifications", n.id));
+        setNotifications([...updated]);
+      }, 450);
     };
 
     window.addEventListener("storage", handleStorageUpdate);
     window.addEventListener("sales_erp_storage_update", handleStorageUpdate);
 
-    // Dedicated Realtime Channel for zero-latency notification arrivals
+    // Debounced dedicated Realtime Channel for notification arrivals
+    let realtimeTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleReload = () => {
+      if (realtimeTimer) clearTimeout(realtimeTimer);
+      realtimeTimer = setTimeout(() => {
+        if (mountedRef.current) void loadNotifications();
+      }, 450);
+    };
+
     let channel: any = null;
     try {
-      const chanName = `notifs-page-${Date.now().toString(36)}`;
+      const chanName = `notifs-page-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
       channel = supabase
         .channel(chanName)
-        .on("postgres_changes", { event: "*", schema: "public", table: "notifications" }, () => {
-          void loadNotifications();
-        })
+        .on("postgres_changes", { event: "*", schema: "public", table: "notifications" }, scheduleReload)
         .subscribe();
     } catch (err) {
       console.warn("Notifications page subscription notice:", err);
     }
 
     return () => {
+      if (storageTimer) clearTimeout(storageTimer);
+      if (realtimeTimer) clearTimeout(realtimeTimer);
       window.removeEventListener("storage", handleStorageUpdate);
       window.removeEventListener("sales_erp_storage_update", handleStorageUpdate);
       if (channel && supabase?.removeChannel) {
@@ -94,10 +116,11 @@ export function NotificationsPage() {
     void loadNotifications();
   });
 
-  async function loadNotifications(isMounted: boolean = true) {
+  async function loadNotifications() {
+    const myVersion = ++loadVersionRef.current;
     const local = getLocalData<Notification[]>(STORAGE_KEYS.NOTIFICATIONS, []);
     if (!profile?.id) {
-      if (isMounted) {
+      if (mountedRef.current) {
         setNotifications(local);
         setLoading(false);
       }
@@ -113,25 +136,28 @@ export function NotificationsPage() {
         .select("*")
         .order("created_at", { ascending: false });
       const { data, error } = await (safeUid ? query.or(`user_id.eq.${safeUid},user_id.is.null`) : query.is("user_id", null));
+      if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
 
       if (error) throw error;
       if (Array.isArray(data)) {
         const deletedIds = getDeletedIds(STORAGE_KEYS.DELETED_NOTIFICATIONS);
-        const filtered = data.filter((n: any) => !deletedIds.has(n.id));
+        const filtered = data.filter((n: any) => !deletedIds.has(n.id) && !isDeleteInFlight("notifications", n.id));
         setNotifications(filtered);
-        setLocalData(STORAGE_KEYS.NOTIFICATIONS, filtered);
+        // Silent read cache write (kills cross-device/multi-tab ping-pong loop!)
+        setLocalData(STORAGE_KEYS.NOTIFICATIONS, filtered, null, true, false);
       } else {
         setNotifications(local);
       }
     } catch (err) {
+      if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
       console.warn("Error fetching remote notifications, falling back to local:", err);
       setNotifications(local);
     } finally {
-      setLoading(false);
+      if (mountedRef.current && myVersion === loadVersionRef.current) setLoading(false);
     }
   }
 
-  async function generateSystemNotifications(isMounted: boolean = true) {
+  async function generateSystemNotifications() {
     if (!profile?.id) return;
     try {
       const [products, customers, existing] = await Promise.all([
@@ -143,6 +169,7 @@ export function NotificationsPage() {
           .in("type", ["Low Stock", "Due Reminder"])
           .gte("created_at", new Date(Date.now() - 3600_000).toISOString()),
       ]);
+      if (!mountedRef.current) return;
 
       const dismissed = new Set(
         getLocalData<string[]>(STORAGE_KEYS.DISMISSED_NOTIFICATIONS, [])
@@ -196,95 +223,126 @@ export function NotificationsPage() {
       });
 
       if (toInsert.length > 0) {
-        let insertedRows: any[] = [];
-        try {
-          const sanitizedPayloads = toInsert.map((item) => sanitizePayload("notifications", item));
-          const { data, error } = await supabase.from("notifications").insert(sanitizedPayloads).select();
-          if (!error && data && data.length > 0) {
-            insertedRows = data.map((r: any, idx: number) => ({
-              ...r,
-              titleKey: toInsert[idx]?.titleKey ?? r.titleKey,
-              messageKey: toInsert[idx]?.messageKey ?? r.messageKey,
-              params: toInsert[idx]?.params ?? r.params,
-            }));
-          }
-        } catch {
-          // Handled below
-        }
-
-        if (insertedRows.length === 0) {
-          insertedRows = toInsert.map((item) => ({
-            id: generateUuid(),
-            created_at: new Date().toISOString(),
-            ...item,
+        const sanitizedPayloads = toInsert.map((item) => sanitizePayload("notifications", item));
+        const { data, error } = await supabase.from("notifications").insert(sanitizedPayloads).select();
+        if (!error && Array.isArray(data) && data.length > 0 && mountedRef.current) {
+          const insertedRows = data.map((r: any, idx: number) => ({
+            ...r,
+            titleKey: toInsert[idx]?.titleKey ?? r.titleKey,
+            messageKey: toInsert[idx]?.messageKey ?? r.messageKey,
+            params: toInsert[idx]?.params ?? r.params,
           }));
-        }
-
-        if (insertedRows.length > 0 && isMounted) {
           setNotifications((prev) => {
-            const updated = [...insertedRows, ...prev];
-            setLocalData(STORAGE_KEYS.NOTIFICATIONS, updated);
+            const existingIds = new Set(prev.map((n) => n.id));
+            const fresh = insertedRows.filter((r) => !existingIds.has(r.id));
+            const updated = [...fresh, ...prev];
+            setLocalData(STORAGE_KEYS.NOTIFICATIONS, updated, null, true, false);
             return updated;
           });
-          window.dispatchEvent(new Event("sales_erp_storage_update"));
         }
       }
-    } catch (e) { /* silent */ }
+    } catch {
+      /* non-critical background alert generation */
+    }
   }
 
   async function markAsRead(n: Notification) {
-    if (n.is_read) return;
-    // Instant optimistic update
-    setNotifications((prev) => {
-      const updated = prev.map((item) => (item.id === n.id ? { ...item, is_read: true } : item));
-      setLocalData(STORAGE_KEYS.NOTIFICATIONS, updated);
-      return updated;
-    });
-    window.dispatchEvent(new Event("sales_erp_storage_update"));
-
-    if (isValidUuid(n.id)) {
-      try {
-        await supabase.from("notifications").update({ is_read: true }).eq("id", n.id);
-      } catch (e) {
-        // Local state is already updated
+    if (n.is_read || mutatingRef.current) return;
+    mutatingRef.current = true;
+    try {
+      if (isValidUuid(n.id)) {
+        const { error } = await supabase.from("notifications").update({ is_read: true }).eq("id", n.id);
+        if (error) {
+          toast.error(`Failed to mark notification as read: ${error.message}`);
+          return;
+        }
       }
+      const updated = notifications.map((item) => (item.id === n.id ? { ...item, is_read: true } : item));
+      setNotifications(updated);
+      setLocalData(STORAGE_KEYS.NOTIFICATIONS, updated);
+    } catch (e: any) {
+      toast.error(e?.message || "Failed to update notification");
+    } finally {
+      mutatingRef.current = false;
     }
   }
 
   async function markAllRead() {
+    if (mutatingRef.current) return;
     const unread = notifications.filter((n) => !n.is_read);
     if (unread.length === 0) return;
 
-    // Instant optimistic update
-    setNotifications((prev) => {
-      const updated = prev.map((item) => ({ ...item, is_read: true }));
-      setLocalData(STORAGE_KEYS.NOTIFICATIONS, updated);
-      return updated;
-    });
-    window.dispatchEvent(new Event("sales_erp_storage_update"));
-    toast.success(t("updated") || "All notifications marked as read");
-
-    const validUnreadIds = unread.map((n) => n.id).filter(isValidUuid);
-    if (validUnreadIds.length > 0) {
-      try {
-        await supabase.from("notifications").update({ is_read: true }).in("id", validUnreadIds);
-      } catch (e) {
-        // Local state is already updated
+    mutatingRef.current = true;
+    try {
+      const validUnreadIds = unread.map((n) => n.id).filter(isValidUuid);
+      if (validUnreadIds.length > 0) {
+        const { error } = await supabase.from("notifications").update({ is_read: true }).in("id", validUnreadIds);
+        if (error) {
+          toast.error(`Failed to mark notifications as read: ${error.message}`);
+          return;
+        }
       }
+      const updated = notifications.map((item) => ({ ...item, is_read: true }));
+      setNotifications(updated);
+      setLocalData(STORAGE_KEYS.NOTIFICATIONS, updated);
+      toast.success(t("updated") || "All notifications marked as read");
+    } catch (e: any) {
+      toast.error(e?.message || "Failed to update notifications");
+    } finally {
+      mutatingRef.current = false;
     }
   }
 
-  const handleDeleteNotification = (id: string, e?: React.MouseEvent) => {
+  const handleDeleteNotification = async (id: string, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
-    const updated = deleteNotification(id);
-    setNotifications([...updated]); // Spread operator creates a new array reference to force immediate React re-render
-    toast.success("Notification deleted");
+    if (mutatingRef.current) return;
+    mutatingRef.current = true;
+    markDeleteInFlight("notifications", id);
+    try {
+      if (isValidUuid(id)) {
+        const { error } = await supabase.from("notifications").delete().eq("id", id);
+        if (error) {
+          toast.error(`Failed to delete notification: ${error.message}`);
+          return;
+        }
+      }
+      const updated = deleteNotification(id);
+      setNotifications([...updated]);
+      toast.success("Notification deleted");
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to delete notification");
+    } finally {
+      clearDeleteInFlight("notifications", id);
+      mutatingRef.current = false;
+    }
   };
 
-  const handleClearRead = () => {
-    const updated = clearReadNotifications();
-    setNotifications([...updated]);
-    toast.success("Cleared read notifications");
+  const handleClearRead = async () => {
+    if (mutatingRef.current) return;
+    const readIds = notifications.filter((n) => n.is_read).map((n) => n.id);
+    if (readIds.length === 0) return;
+
+    mutatingRef.current = true;
+    readIds.forEach((rid) => markDeleteInFlight("notifications", rid));
+    try {
+      const validReadIds = readIds.filter(isValidUuid);
+      if (validReadIds.length > 0) {
+        const { error } = await supabase.from("notifications").delete().in("id", validReadIds);
+        if (error) {
+          toast.error(`Failed to clear read notifications: ${error.message}`);
+          return;
+        }
+      }
+      readIds.forEach((rid) => saveDeletedId(STORAGE_KEYS.DELETED_NOTIFICATIONS, rid));
+      const updated = clearReadNotifications();
+      setNotifications([...updated]);
+      toast.success("Cleared read notifications");
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to clear read notifications");
+    } finally {
+      readIds.forEach((rid) => clearDeleteInFlight("notifications", rid));
+      mutatingRef.current = false;
+    }
   };
 
   const { unreadCount, readCount } = useMemo(() => {

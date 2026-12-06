@@ -449,6 +449,10 @@ const FOREIGN_KEY_COLUMNS = new Set([
   "category_id",
   "supplier_id",
   "officer_id",
+  "invoice_id",
+  "chalan_id",
+  "verified_by",
+  "auth_user_id",
 ]);
 
 /**
@@ -577,17 +581,21 @@ export function sanitizeOrderPayload<T extends Record<string, any>>(raw: T, isIn
   if (sanitized.payment_status && !["Unpaid", "Partial", "Paid"].includes(sanitized.payment_status)) {
     sanitized.payment_status = "Unpaid";
   }
-  // Enforce strictly formatted YYYY-MM-DD or null for delivery_date
-  if (sanitized.delivery_date) {
-    const dStr = String(sanitized.delivery_date).trim();
-    if (dStr === "" || dStr === "null" || dStr === "undefined") {
+  // Enforce strictly formatted YYYY-MM-DD or null for delivery_date ONLY when explicitly provided (or on insert).
+  // Never wipe orders.delivery_date to NULL on partial updates (e.g. paid_amount/due_amount sync from collections).
+  const hasDeliveryDateField = Boolean(raw && ("delivery_date" in raw || "deliveryDate" in raw));
+  if (hasDeliveryDateField || isInsert) {
+    if (sanitized.delivery_date) {
+      const dStr = String(sanitized.delivery_date).trim();
+      if (dStr === "" || dStr === "null" || dStr === "undefined") {
+        sanitized.delivery_date = null;
+      } else {
+        const match = dStr.match(/^(\d{4}-\d{2}-\d{2})/);
+        sanitized.delivery_date = match ? match[1] : null;
+      }
+    } else if (hasDeliveryDateField) {
       sanitized.delivery_date = null;
-    } else {
-      const match = dStr.match(/^(\d{4}-\d{2}-\d{2})/);
-      sanitized.delivery_date = match ? match[1] : null;
     }
-  } else {
-    sanitized.delivery_date = null;
   }
   return sanitized;
 }
@@ -621,19 +629,25 @@ export function sanitizePurchaseInvoicePayload<T extends Record<string, any>>(ra
 
 export function sanitizeSupplierPaymentPayload<T extends Record<string, any>>(raw: T, isInsert = false): Record<string, any> {
   const sanitized = sanitizePayload("supplier_payments", raw, { generateIdIfMissing: isInsert });
-  const rawType = String(raw?.payment_type ?? "").trim().toLowerCase();
-  const rawMethod = String(raw?.payment_method ?? raw?.payment_mode ?? "cash").trim().toLowerCase();
-  if (rawType === "debit_note" || rawMethod.includes("debit")) {
-    sanitized.payment_method = "debit_note";
-    sanitized.payment_type = "debit_note";
-  } else if (rawMethod.includes("cheque") || rawMethod.includes("check")) {
-    sanitized.payment_method = "cheque";
-  } else if (rawMethod.includes("bank")) {
-    sanitized.payment_method = "bank";
-  } else if (rawMethod.includes("mfs") || rawMethod.includes("bkash") || rawMethod.includes("nagad") || rawMethod.includes("mobile")) {
-    sanitized.payment_method = "mfs";
-  } else {
-    sanitized.payment_method = "cash";
+  const hasPaymentMethodInput = Boolean(
+    isInsert ||
+      (raw && ("payment_type" in raw || "payment_method" in raw || "payment_mode" in raw || "paymentMode" in raw || "paymentMethod" in raw)),
+  );
+  if (hasPaymentMethodInput) {
+    const rawType = String(raw?.payment_type ?? "").trim().toLowerCase();
+    const rawMethod = String(raw?.payment_method ?? raw?.payment_mode ?? "cash").trim().toLowerCase();
+    if (rawType === "debit_note" || rawType.includes("debit") || rawMethod.includes("debit")) {
+      sanitized.payment_method = "debit_note";
+      sanitized.payment_type = "Debit Note";
+    } else if (rawMethod.includes("cheque") || rawMethod.includes("check")) {
+      sanitized.payment_method = "cheque";
+    } else if (rawMethod.includes("bank")) {
+      sanitized.payment_method = "bank";
+    } else if (rawMethod.includes("mfs") || rawMethod.includes("bkash") || rawMethod.includes("nagad") || rawMethod.includes("mobile")) {
+      sanitized.payment_method = "mfs";
+    } else {
+      sanitized.payment_method = "cash";
+    }
   }
   if (!sanitized.reference_no && sanitized.payment_number) {
     sanitized.reference_no = sanitized.payment_number;
@@ -706,26 +720,29 @@ export function sanitizeUserPayload<T extends Record<string, any>>(raw: T, isIns
   if (sanitized.email) {
     sanitized.email = String(sanitized.email).trim().toLowerCase();
   }
-  if (!sanitized.full_name) {
+  if (isInsert && !sanitized.full_name) {
     const fallbackName = String(raw?.full_name || raw?.fullName || raw?.name || "").trim();
     sanitized.full_name = fallbackName || (sanitized.email ? String(sanitized.email).split("@")[0] : "User");
   }
-  const rawRole = String(raw?.role_name || raw?.roleName || raw?.role || sanitized.role_name || "")
-    .trim()
-    .toLowerCase()
-    .replace(/[\s_-]+/g, "");
-  if (rawRole.includes("superadmin") || rawRole === "admin") {
-    sanitized.role_name = "Super Admin";
-  } else if (rawRole.includes("manager")) {
-    sanitized.role_name = "Sales Manager";
-  } else if (rawRole.includes("accountant")) {
-    sanitized.role_name = "Accountant";
-  } else if (rawRole.includes("distributor")) {
-    sanitized.role_name = "Distributor";
-  } else {
-    sanitized.role_name = "Sales Officer";
+  const hasRoleInput = Boolean(isInsert || (raw && ("role_name" in raw || "roleName" in raw || "role" in raw)));
+  if (hasRoleInput) {
+    const rawRole = String(raw?.role_name || raw?.roleName || raw?.role || sanitized.role_name || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[\s_-]+/g, "");
+    if (rawRole.includes("superadmin") || rawRole === "admin") {
+      sanitized.role_name = "Super Admin";
+    } else if (rawRole.includes("manager")) {
+      sanitized.role_name = "Sales Manager";
+    } else if (rawRole.includes("accountant")) {
+      sanitized.role_name = "Accountant";
+    } else if (rawRole.includes("distributor")) {
+      sanitized.role_name = "Distributor";
+    } else if (isInsert || rawRole) {
+      sanitized.role_name = "Sales Officer";
+    }
   }
-  if (sanitized.is_active === undefined) {
+  if (isInsert && sanitized.is_active === undefined) {
     sanitized.is_active = raw?.is_active !== false;
   }
   return sanitized;
@@ -734,7 +751,7 @@ export function sanitizeUserPayload<T extends Record<string, any>>(raw: T, isIns
 /**
  * Dynamic Schema Resilience Executor:
  * Executes a Supabase query factory. If PostgREST returns PGRST204 ("Could not find column... in schema cache"),
- * it automatically identifies and strips the missing column from the payload and retries up to 4 times.
+ * it automatically identifies and strips the missing column from the payload and retries up to `maxRetries` times.
  */
 export async function executeWithSchemaResilience<R = any>(
   tableName: SupabaseTableName,
@@ -743,15 +760,16 @@ export async function executeWithSchemaResilience<R = any>(
   maxRetries = 4,
 ): Promise<{ data: any; error: any }> {
   let currentPayload = sanitizePayload(tableName, payload);
+  let lastResult: { data: any; error: any } = { data: null, error: null };
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    const result = await operation(currentPayload);
+    lastResult = await operation(currentPayload);
 
-    if (!result.error) {
-      return result;
+    if (!lastResult.error) {
+      return lastResult;
     }
 
-    const errorMsg = String(result.error.message || "");
+    const errorMsg = String(lastResult.error.message || "");
     const missingColMatch = errorMsg.match(/Could not find the '([^']+)' column/i) ||
                             errorMsg.match(/column "([^"]+)" of relation "[^"]+" does not exist/i);
 
@@ -768,9 +786,9 @@ export async function executeWithSchemaResilience<R = any>(
     }
 
     // Return result if not a missing column error or if column was already removed
-    return result;
+    return lastResult;
   }
 
-  return operation(currentPayload);
+  return lastResult;
 }
 

@@ -22,9 +22,12 @@ import {
   sortAndCalculateCustomerLedger,
   formatLedgerBalance,
   deduplicateCollections,
+  isPendingOfflineRecord,
+  isDeleteInFlight,
   type RecalculatedLedgerEntry,
 } from "@/utils/localStore";
 import { Printer, Download, BookOpen, Calendar, ExternalLink, CreditCard, ShieldCheck } from "lucide-react";
+import { toast } from "sonner";
 import { useRouter } from "@/router";
 import { Input } from "@/components/ui/input";
 import { LedgerPdfTemplate } from "./LedgerPdfTemplate";
@@ -147,23 +150,28 @@ export function CustomerLedgerModal({ open, onClose, customer }: CustomerLedgerM
 
     refreshData();
 
+    let storageTimer: ReturnType<typeof setTimeout> | null = null;
     const handleStorageUpdate = () => {
-      const customers: Customer[] = getCustomers();
-      const fresh: Customer | undefined = customers.find(
-        (c: Customer) => String(c.id).trim() === String(customer?.id).trim()
-      );
-      if (fresh) {
-        setActiveCustomer(fresh);
-        refreshData(fresh);
-      } else {
-        refreshData(activeCustomer || customer);
-      }
+      if (storageTimer) clearTimeout(storageTimer);
+      storageTimer = setTimeout(() => {
+        const customers: Customer[] = getCustomers();
+        const fresh: Customer | undefined = customers.find(
+          (c: Customer) => String(c.id).trim() === String(customer?.id).trim()
+        );
+        if (fresh) {
+          setActiveCustomer(fresh);
+          refreshData(fresh);
+        } else {
+          refreshData(activeCustomer || customer);
+        }
+      }, 400);
     };
 
     window.addEventListener("storage", handleStorageUpdate);
     window.addEventListener("sales_erp_storage_update", handleStorageUpdate);
     window.addEventListener("customer_ledger_updated", handleStorageUpdate);
     return () => {
+      if (storageTimer) clearTimeout(storageTimer);
       window.removeEventListener("storage", handleStorageUpdate);
       window.removeEventListener("sales_erp_storage_update", handleStorageUpdate);
       window.removeEventListener("customer_ledger_updated", handleStorageUpdate);
@@ -184,7 +192,7 @@ export function CustomerLedgerModal({ open, onClose, customer }: CustomerLedgerM
 
         // CALC-14: Paginated fetches for this customer's complete lifetime orders & collections (UUID-validated to prevent PostgREST filter injection)
         const isSafeUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(targetId);
-        const { data: remoteOrders } = isSafeUuid
+        const ordersRes = isSafeUuid
           ? await fetchAllPaginated<Order>(
               (from, to) =>
                 supabase
@@ -198,9 +206,9 @@ export function CustomerLedgerModal({ open, onClose, customer }: CustomerLedgerM
                   .range(from, to) as unknown as PromiseLike<{ data: Order[] | null; error: any }>,
               { label: "CustomerLedger orders" },
             )
-          : { data: [] as Order[] };
+          : { data: [] as Order[], error: null };
 
-        const { data: remoteCols } = isSafeUuid
+        const colsRes = isSafeUuid
           ? await fetchAllPaginated<Collection>(
               (from, to) =>
                 supabase
@@ -211,35 +219,57 @@ export function CustomerLedgerModal({ open, onClose, customer }: CustomerLedgerM
                   .range(from, to) as unknown as PromiseLike<{ data: Collection[] | null; error: any }>,
               { label: "CustomerLedger collections" },
             )
-          : { data: [] as Collection[] };
+          : { data: [] as Collection[], error: null };
 
         if (cancelled) return;
+
+        if (ordersRes.error || colsRes.error) {
+          toast.warning(
+            `Could not refresh live ledger from cloud (${ordersRes.error?.message || colsRes.error?.message || "network error"}). Showing cached ledger.`
+          );
+        }
 
         const deletedOrderIds = getDeletedIds(STORAGE_KEYS.DELETED_ORDERS);
         const deletedColIds = getDeletedIds(STORAGE_KEYS.DELETED_COLLECTIONS);
 
-        if (Array.isArray(remoteOrders) && remoteOrders.length > 0) {
-          const cleanRemote: Order[] = remoteOrders.filter((o: Order) => !deletedOrderIds.has(o.id));
+        // Reconcile strictly for this customer without overwriting unsynced local rows or broadcasting reload loops!
+        if (!ordersRes.error && Array.isArray(ordersRes.data) && isSafeUuid) {
+          const cleanRemote: Order[] = ordersRes.data
+            .filter((o: Order) => !deletedOrderIds.has(o.id) && !isDeleteInFlight("orders", o.id))
+            .map((o: Order) => ({ ...o, _unsynced: false, is_offline: false }));
           const remoteIdSet = new Set(cleanRemote.map((o: Order) => String(o.id)));
-          const currentLocal: Order[] = getOrders().filter((o: Order) => !deletedOrderIds.has(o.id) && !remoteIdSet.has(String(o.id)));
-          const merged: Order[] = [...currentLocal, ...cleanRemote];
-          setLocalData(STORAGE_KEYS.ORDERS, merged);
+          const existingAll: Order[] = getOrders().filter((o: Order) => !deletedOrderIds.has(o.id));
+          // Keep other customers' orders + Draft/Cancelled orders + still-unsynced offline orders for this customer; evict remotely deleted orders for this customer
+          const retainedLocal: Order[] = existingAll.filter((o: Order) => {
+            const oCustId = String(o.customer_id || (o as any).customer?.id || "").trim();
+            if (oCustId !== targetId) return true;
+            if (o.status === "Draft" || o.status === "Cancelled") return !remoteIdSet.has(String(o.id));
+            if (remoteIdSet.has(String(o.id))) return false;
+            return isPendingOfflineRecord(o);
+          });
+          const merged: Order[] = [...retainedLocal, ...cleanRemote];
+          setLocalData(STORAGE_KEYS.ORDERS, merged, null, true, false);
         }
 
-        if (Array.isArray(remoteCols) && remoteCols.length > 0) {
-          const cleanRemote: Collection[] = remoteCols.filter((c: Collection) => !deletedColIds.has(c.id));
+        if (!colsRes.error && Array.isArray(colsRes.data) && isSafeUuid) {
+          const cleanRemote: Collection[] = colsRes.data
+            .filter((c: Collection) => !deletedColIds.has(c.id) && !isDeleteInFlight("collections", c.id))
+            .map((c: Collection) => ({ ...c, _unsynced: false, is_offline: false }));
           const remoteIdSet = new Set(cleanRemote.map((c: Collection) => String(c.id)));
           const remoteColNumSet = new Set(
             cleanRemote.map((c: Collection) => String(c.collection_number || "").trim().toUpperCase()).filter(Boolean)
           );
-          const currentLocal: Collection[] = getCollections().filter(
-            (c: Collection) =>
-              !deletedColIds.has(c.id) &&
-              !remoteIdSet.has(String(c.id)) &&
-              (!c.collection_number || !remoteColNumSet.has(String(c.collection_number).trim().toUpperCase()))
-          );
-          const merged: Collection[] = deduplicateCollections([...currentLocal, ...cleanRemote]);
-          setLocalData(STORAGE_KEYS.COLLECTIONS, merged);
+          const existingAll: Collection[] = getCollections().filter((c: Collection) => !deletedColIds.has(c.id));
+          // Keep other customers' collections + still-unsynced offline collections; evict remotely deleted collections for this customer
+          const retainedLocal: Collection[] = existingAll.filter((c: Collection) => {
+            const cCustId = String(c.customer_id || (c as any).customer?.id || "").trim();
+            if (cCustId !== targetId) return true;
+            if (remoteIdSet.has(String(c.id))) return false;
+            if (c.collection_number && remoteColNumSet.has(String(c.collection_number).trim().toUpperCase())) return false;
+            return isPendingOfflineRecord(c);
+          });
+          const merged: Collection[] = deduplicateCollections([...retainedLocal, ...cleanRemote]);
+          setLocalData(STORAGE_KEYS.COLLECTIONS, merged, null, true, false);
         }
 
         if (!cancelled) {
@@ -247,8 +277,10 @@ export function CustomerLedgerModal({ open, onClose, customer }: CustomerLedgerM
           setOrders([...customerOrders]);
           setCollections(deduplicateCollections(customerCollections));
         }
-      } catch (err) {
-        console.debug("CustomerLedgerModal: Supabase refresh skipped:", err);
+      } catch (err: any) {
+        if (!cancelled) {
+          toast.warning(`Ledger cloud refresh unavailable: ${err?.message || "Showing cached ledger"}`);
+        }
       }
     };
 

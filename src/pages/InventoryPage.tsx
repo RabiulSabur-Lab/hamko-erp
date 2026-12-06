@@ -34,6 +34,8 @@ import {
   reconcileProductsWithRemote,
   reconcileCategoriesWithRemote,
   dispatchGlobalStateUpdate,
+  isRpcMissingError,
+  isDeleteInFlight,
 } from "@/utils/localStore";
 import {
   filterActiveProducts,
@@ -199,6 +201,7 @@ export function InventoryPage() {
   }, [query.status, query.filter]);
 
   const mountedRef = useRef(true);
+  const loadVersionRef = useRef(0);
   const pendingQtyMapRef = useRef<Map<string, PendingQtyBreakdown>>(initialPendingMap);
 
   useEffect(() => {
@@ -214,23 +217,25 @@ export function InventoryPage() {
 
     const handleOnline = () => setIsOfflineMode(false);
     const handleOffline = () => setIsOfflineMode(true);
+    let localSyncTimer: ReturnType<typeof setTimeout> | null = null;
     const handleLocalStorageSync = () => {
-      if (!mountedRef.current) return;
-      const pendingMap = pendingQtyMapRef.current;
-      // CALC-15: Recompute pending stock map dynamically on storage sync instead of reusing stale mount-time ref
-      const freshPendingMap = computePendingStockMap(
-        getLocalData<any[]>(STORAGE_KEYS.ORDERS, []),
-        getLocalData<any[]>(STORAGE_KEYS.PURCHASE_INVOICES, []),
-        getDeletedIds(STORAGE_KEYS.DELETED_ORDERS),
-      );
-      pendingQtyMapRef.current = freshPendingMap;
-      const syncedLocal = attachPendingQuantities(
-        filterActiveProducts(getProducts(), getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS)),
-        freshPendingMap,
-      ).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
-      if (syncedLocal.length > 0) {
+      if (localSyncTimer) clearTimeout(localSyncTimer);
+      localSyncTimer = setTimeout(() => {
+        if (!mountedRef.current) return;
+        const freshPendingMap = computePendingStockMap(
+          getLocalData<any[]>(STORAGE_KEYS.ORDERS, []),
+          getLocalData<any[]>(STORAGE_KEYS.PURCHASE_INVOICES, []),
+          getDeletedIds(STORAGE_KEYS.DELETED_ORDERS),
+        );
+        pendingQtyMapRef.current = freshPendingMap;
+        const syncedLocal = attachPendingQuantities(
+          filterActiveProducts(getProducts(), getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS)).filter(
+            (p) => !isDeleteInFlight("products", p.id)
+          ),
+          freshPendingMap,
+        ).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
         setProducts(syncedLocal);
-      }
+      }, 450);
     };
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
@@ -245,7 +250,7 @@ export function InventoryPage() {
     };
 
     const invChannel = supabase
-      .channel("inventory-page-realtime")
+      .channel(`inventory-page-realtime-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
       .on("postgres_changes", { event: "*", schema: "public", table: "products" }, scheduleRealtimeLoad)
       .on("postgres_changes", { event: "*", schema: "public", table: "inventory" }, scheduleRealtimeLoad)
       .on("postgres_changes", { event: "*", schema: "public", table: "stock_transactions" }, scheduleRealtimeLoad)
@@ -257,6 +262,7 @@ export function InventoryPage() {
     return () => {
       mountedRef.current = false;
       clearTimeout(watchdog);
+      if (localSyncTimer) clearTimeout(localSyncTimer);
       if (realtimeReloadTimer) clearTimeout(realtimeReloadTimer);
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
@@ -271,12 +277,11 @@ export function InventoryPage() {
 
   // Cloud-First re-validation on window focus, visibility change, and mobile app resume
   useAutoSync(() => {
-    mountedRef.current = true;
     void loadData(false);
   });
 
   async function loadData(isManual = false) {
-    mountedRef.current = true;
+    const myVersion = ++loadVersionRef.current;
     if (isManual) {
       setLoading(true);
     }
@@ -303,10 +308,11 @@ export function InventoryPage() {
         ]),
         timeoutPromise,
       ]);
+      if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
 
       const catList: any[] = !cRes.error && Array.isArray(cRes.data) ? cRes.data : [];
       if (catList.length > 0) {
-        reconcileCategoriesWithRemote(catList as any, { persist: true });
+        reconcileCategoriesWithRemote(catList as any, { persist: true, silent: true });
       }
       const catMap = new Map(catList.map((c) => [c.id, c]));
 
@@ -321,10 +327,6 @@ export function InventoryPage() {
         }
       }
 
-      // Compute live pending_stock per product from:
-      // 1) Unfulfilled customer orders (Pending / Approved -> reserved_out_qty)
-      // 2) Explicitly unreceived supplier purchase orders/requisitions -> pending_in_qty
-      // Gracefully falls back to cached local records when a remote table is unavailable or offline.
       const effectiveOrders =
         !pendingOrdersRes?.error && Array.isArray(pendingOrdersRes?.data)
           ? pendingOrdersRes.data
@@ -341,18 +343,21 @@ export function InventoryPage() {
       );
       pendingQtyMapRef.current = pendingByProduct;
 
-      let rawProductList: any[] | null = !pRes.error && Array.isArray(pRes.data) && pRes.data.length > 0 ? pRes.data : null;
-      if (!rawProductList) {
+      let rawProductList: any[] | null = !pRes.error && Array.isArray(pRes.data) ? pRes.data : null;
+      if (pRes.error) {
         console.warn("Inventory products joined select notice, attempting flat query fallback:", pRes?.error?.message);
         const fbRes = await supabase.from("products").select("*").order("name", { ascending: true }).limit(2000);
+        if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
         if (!fbRes.error && Array.isArray(fbRes.data)) {
           rawProductList = fbRes.data;
         }
       }
 
-      if (rawProductList && rawProductList.length > 0) {
+      if (rawProductList) {
         const deletedIds = getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS);
-        const activeList = filterActiveProducts(rawProductList as Product[], deletedIds);
+        const activeList = filterActiveProducts(rawProductList as Product[], deletedIds).filter(
+          (p) => !isDeleteInFlight("products", p.id)
+        );
 
         const enriched = activeList.map((p: any) => {
           // CALC-02: Trust explicit products.stock_quantity (including legitimate sold-out 0) so stale warehouse rows never resurrect sold-out stock
@@ -382,7 +387,7 @@ export function InventoryPage() {
           };
         });
         const sorted = enriched.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
-        reconcileProductsWithRemote(sorted as any, { persist: true });
+        reconcileProductsWithRemote(sorted as any, { persist: true, silent: true });
         if (mountedRef.current) setProducts(sorted);
         setIsOfflineMode(false);
         if (isManual) {
@@ -390,10 +395,11 @@ export function InventoryPage() {
         }
       }
     } catch (err) {
+      if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
       console.warn("Inventory fetch notice:", err);
       setIsOfflineMode(true);
     } finally {
-      if (mountedRef.current) setLoading(false);
+      if (mountedRef.current && myVersion === loadVersionRef.current) setLoading(false);
     }
   }
 
@@ -528,19 +534,13 @@ export function InventoryPage() {
           : null;
 
       if (rpcErr) {
-        // Surface strict business validation / RBAC errors directly without falling back
-        const errMsg = String(rpcErr.message || "");
-        if (
-          rpcErr.code === "42501" ||
-          rpcErr.code === "22023" ||
-          errMsg.toLowerCase().includes("insufficient stock") ||
-          errMsg.toLowerCase().includes("forbidden")
-        ) {
-          toast.error(errMsg || "Stock adjustment rejected by server");
+        // NEVER fall back on network/timeout/RBAC/business errors (prevents double stock deduction/addition!)
+        if (!isRpcMissingError(rpcErr)) {
+          toast.error(rpcErr.message || "Stock adjustment rejected by server");
           return;
         }
 
-        // Only fall back to direct table writes if RPC function is missing/incompatible
+        // Only fall back to direct table writes if RPC function is missing on this DB
         const nextStock = String(txType) === "Adjustment" ? Math.max(0, qty) : Math.max(0, curStockBefore + delta);
         const cleanTx = sanitizeStockTxPayload({
           id: txId,
@@ -568,9 +568,12 @@ export function InventoryPage() {
           toast.error(`Product stock update failed: ${prodErr.message}`);
           return;
         }
-        await supabase
+        const { error: invErr } = await supabase
           .from("inventory")
           .upsert({ product_id: form.product_id, warehouse: "Main", quantity: nextStock, updated_at: nowIso }, { onConflict: "product_id,warehouse" });
+        if (invErr) {
+          console.warn("Fallback inventory upsert notice:", invErr.message);
+        }
         serverStockQuantity = nextStock;
       }
 

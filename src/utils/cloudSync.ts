@@ -1,12 +1,13 @@
 import { supabase, SUPABASE_TABLE_SELECTS } from "@/lib/supabase";
 import { hasActiveSessionToken, ensureValidSession } from "@/lib/auth";
-import { classifySupabaseError, isRlsOrPermissionError } from "@/lib/supabaseQuery";
+import { classifySupabaseError, isRlsOrPermissionError, fetchAllPaginated } from "@/lib/supabaseQuery";
 import {
   STORAGE_KEYS,
   getLocalData,
   setLocalData,
   getDeletedIds,
   isPendingOfflineRecord,
+  markRecordSyncState,
   mergeAndEnrichCustomers,
   reconcileOrdersWithRemote,
   reconcileCollectionsWithRemote,
@@ -155,6 +156,7 @@ export function encodeCustomerNotes(cust: any): string {
  */
 let isCloudSyncing = false;
 let inFlightCloudPull: Promise<CloudPullResult> | null = null;
+let cloudPullVersion = 0;
 let lastCloudPullAt = 0;
 let lastCloudErrorToastAt = 0;
 
@@ -1487,13 +1489,15 @@ export async function pushAllLocalDataToSupabase(
           if (!usrErr) {
             usr._unsynced = false;
             usr.is_offline = false;
+            if (usr.id) {
+              markRecordSyncState(STORAGE_KEYS.USERS, String(usr.id), false);
+            }
           }
         } catch {
           // Non-critical if RLS restricts non-admin write
         }
         report("Synchronizing Users Directory", i + 1, localUsers.length);
       }
-      setLocalData(STORAGE_KEYS.USERS, localUsers, null, true);
     }
 
     // Pull authoritative cloud state back so local IDs/flags converge 100% with Supabase
@@ -1532,8 +1536,8 @@ export async function pushAllLocalDataToSupabase(
  * so Web and Mobile platforms always render identical state on startup, reconnect, or Realtime updates.
  */
 export function clearCloudPullThrottle(): void {
+  // Never clear inFlightCloudPull mid-flight (doing so allows overlapping pulls to overwrite each other out of order)
   lastCloudPullAt = 0;
-  inFlightCloudPull = null;
 }
 
 export async function pullFreshCloudStateToLocalStore(options?: {
@@ -1564,13 +1568,16 @@ export async function pullFreshCloudStateToLocalStore(options?: {
   } else if (now - lastCloudPullAt < 1500) {
     return inFlightCloudPull ?? { synced: false, updatedTables: [], error: null };
   }
-  if (inFlightCloudPull) {
+  // Serialize concurrent force pulls cleanly so two pulls never race and overwrite newer state
+  while (inFlightCloudPull) {
     if (options?.force) {
       await inFlightCloudPull.catch(() => null);
     } else {
       return inFlightCloudPull;
     }
   }
+
+  const myPullVersion = ++cloudPullVersion;
 
   const task = (async (): Promise<CloudPullResult> => {
     try {
@@ -1580,9 +1587,12 @@ export async function pullFreshCloudStateToLocalStore(options?: {
       }
       const hasToken = Boolean(sessionCheck.session && hasActiveSessionToken(sessionCheck.session));
       if (!hasToken) {
-        if (sessionCheck.error) {
-          console.warn("[CloudSync] Session verification note; proceeding with cloud read queries:", sessionCheck.error.rawMessage);
-        }
+        // Strict auth guard: never execute unauthenticated cloud pulls that could overwrite local state
+        return {
+          synced: false,
+          updatedTables: [],
+          error: sessionCheck.error?.userMessage || null,
+        };
       }
 
       lastCloudPullAt = Date.now();
@@ -1602,119 +1612,102 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         );
       };
 
+      // Paginated fetches beyond PostgREST's 1,000-row cap; only fall back to reduced selects on genuine schema errors
       const fetchProductsSafe = async () => {
-        const full = await safeTimedQuery(
-          () =>
+        const full = await fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("products")
               .select(SUPABASE_TABLE_SELECTS.productsFull)
               .order("name", { ascending: true })
-              .limit(2000),
-          12000,
-          "Cloud pull products",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull products", timeoutMs: 12000 },
         );
-        if (!full.error && Array.isArray(full.data) && full.data.length > 0) return full;
-        const core = await safeTimedQuery(
-          () =>
+        if (!full.error || !isSchemaOrRelationError(full.error)) return full;
+        const core = await fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("products")
               .select(SUPABASE_TABLE_SELECTS.productsCoreFallback)
               .order("name", { ascending: true })
-              .limit(2000),
-          12000,
-          "Cloud pull products fallback",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull products fallback", timeoutMs: 12000 },
         );
-        if (!core.error && Array.isArray(core.data) && core.data.length > 0) return core;
-        return safeTimedQuery(
-          () =>
+        if (!core.error || !isSchemaOrRelationError(core.error)) return core;
+        return fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("products")
               .select(SUPABASE_TABLE_SELECTS.productsFlatFallback)
               .order("name", { ascending: true })
-              .limit(2000),
-          12000,
-          "Cloud pull products flat fallback",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull products flat fallback", timeoutMs: 12000 },
         );
       };
 
       const fetchOrdersSafe = async () => {
-        const full = await safeTimedQuery(
-          () =>
+        const full = await fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("orders")
               .select(SUPABASE_TABLE_SELECTS.ordersWithItemsAndCustomer)
               .order("order_date", { ascending: false })
-              .limit(2500),
-          10000,
-          "Cloud pull orders",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull orders", timeoutMs: 12000 },
         );
-        if (!full.error && Array.isArray(full.data) && full.data.length > 0) return full;
-        const core = await safeTimedQuery(
-          () =>
+        if (!full.error || !isSchemaOrRelationError(full.error)) return full;
+        const core = await fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("orders")
               .select(SUPABASE_TABLE_SELECTS.ordersCoreFallback)
               .order("order_date", { ascending: false })
-              .limit(2500),
-          10000,
-          "Cloud pull orders fallback",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull orders fallback", timeoutMs: 12000 },
         );
-        if (!core.error && Array.isArray(core.data) && core.data.length > 0) return core;
-        return safeTimedQuery(
-          () =>
+        if (!core.error || !isSchemaOrRelationError(core.error)) return core;
+        return fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("orders")
               .select(SUPABASE_TABLE_SELECTS.ordersFlatFallback)
               .order("order_date", { ascending: false })
-              .limit(2500),
-          10000,
-          "Cloud pull orders flat fallback",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull orders flat fallback", timeoutMs: 12000 },
         );
       };
 
       const fetchCollectionsSafe = async () => {
-        const full = await safeTimedQuery(
-          () =>
+        const full = await fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("collections")
               .select(SUPABASE_TABLE_SELECTS.collections)
               .order("collection_date", { ascending: false })
-              .limit(3000),
-          10000,
-          "Cloud pull collections",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull collections", timeoutMs: 12000 },
         );
-        if (!full.error && Array.isArray(full.data) && full.data.length > 0) return full;
-        return safeTimedQuery(
-          () =>
+        if (!full.error || !isSchemaOrRelationError(full.error)) return full;
+        return fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("collections")
               .select(SUPABASE_TABLE_SELECTS.collectionsCoreFallback)
               .order("collection_date", { ascending: false })
-              .limit(3000),
-          10000,
-          "Cloud pull collections fallback",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull collections fallback", timeoutMs: 12000 },
         );
       };
 
       const fetchCustomersSafe = async () => {
-        const full = await safeTimedQuery(
-          () =>
+        const full = await fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("customers")
               .select(SUPABASE_TABLE_SELECTS.customers)
               .order("name", { ascending: true })
-              .limit(2000),
-          10000,
-          "Cloud pull customers",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull customers", timeoutMs: 12000 },
         );
         if (!full.error) return full;
         if (isSchemaOrRelationError(full.error)) {
@@ -1979,18 +1972,25 @@ export async function pullFreshCloudStateToLocalStore(options?: {
       ]);
 
       await yieldToUI();
+      // Abort stale pull if a newer pull was initiated while this pull was in flight
+      if (cloudPullVersion !== myPullVersion) {
+        return { synced: false, updatedTables: [], error: null };
+      }
+
       const updatedTables: string[] = [];
       const tableErrors: Array<{ table: string; error: any }> = [];
 
-      // Self-deletion guardrail: never overwrite populated local caches with empty arrays
-      // on cold starts, transient session refreshes, or unauthenticated RLS rejects
+      // Self-deletion guardrail across ALL 18 tables: never overwrite populated local caches with empty arrays
+      // when session is absent or when an unexpected empty payload arrives for a populated core table
       const shouldPersist = (data: any[], storageKey?: string): boolean => {
         if (data.length > 0) return true;
         if (!hasToken) return false;
         if (storageKey) {
           const existing = getLocalData<any[]>(storageKey, []);
-          if (Array.isArray(existing) && existing.length >= 3) {
-            console.warn(`[CloudSync] Guardrail preserved ${existing.length} local records in "${storageKey}" against empty cloud response.`);
+          // Protect heavily-populated core tables (>= 5 rows) from transient empty RLS responses,
+          // while allowing legitimate deletion of the last 1–4 rows!
+          if (Array.isArray(existing) && existing.length >= 5) {
+            console.warn(`[CloudSync] Guardrail preserved ${existing.length} local records in "${storageKey}" against unexpected empty cloud response.`);
             return false;
           }
         }
@@ -2081,7 +2081,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
       try {
         const res = expRes.status === "fulfilled" ? expRes.value : { data: null, error: expRes.reason };
         if (!res.error && Array.isArray(res.data)) {
-          if (shouldPersist(res.data)) {
+          if (shouldPersist(res.data, STORAGE_KEYS.EXPENSES)) {
             reconcileExpensesWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("expenses");
           }
@@ -2097,7 +2097,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
       try {
         const res = visitsRes.status === "fulfilled" ? visitsRes.value : { data: null, error: visitsRes.reason };
         if (!res.error && Array.isArray(res.data)) {
-          if (shouldPersist(res.data)) {
+          if (shouldPersist(res.data, STORAGE_KEYS.VISITS)) {
             reconcileVisitsWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("visits");
           }
@@ -2113,7 +2113,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
       try {
         const res = terrRes.status === "fulfilled" ? terrRes.value : { data: null, error: terrRes.reason };
         if (!res.error && Array.isArray(res.data)) {
-          if (shouldPersist(res.data)) {
+          if (shouldPersist(res.data, STORAGE_KEYS.AREAS)) {
             reconcileAreasWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("territories");
           }
@@ -2129,7 +2129,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
       try {
         const res = invRes.status === "fulfilled" ? invRes.value : { data: null, error: invRes.reason };
         if (!res.error && Array.isArray(res.data)) {
-          if (shouldPersist(res.data)) {
+          if (shouldPersist(res.data, STORAGE_KEYS.INVENTORY)) {
             reconcileInventoryWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("inventory");
           }
@@ -2145,12 +2145,15 @@ export async function pullFreshCloudStateToLocalStore(options?: {
       try {
         const res = supRes.status === "fulfilled" ? supRes.value : { data: null, error: supRes.reason };
         if (!res.error && Array.isArray(res.data)) {
-          if (shouldPersist(res.data)) {
+          if (shouldPersist(res.data, STORAGE_KEYS.SUPPLIERS)) {
             reconcileSuppliersWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("suppliers");
           }
+        } else if (res.error) {
+          tableErrors.push({ table: "suppliers", error: res.error });
         }
       } catch (e) {
+        tableErrors.push({ table: "suppliers", error: e });
         console.warn("[CloudSync] Suppliers reconcile notice:", e);
       }
 
@@ -2158,12 +2161,15 @@ export async function pullFreshCloudStateToLocalStore(options?: {
       try {
         const res = piRes.status === "fulfilled" ? piRes.value : { data: null, error: piRes.reason };
         if (!res.error && Array.isArray(res.data)) {
-          if (shouldPersist(res.data)) {
+          if (shouldPersist(res.data, STORAGE_KEYS.PURCHASE_INVOICES)) {
             reconcilePurchaseInvoicesWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("purchase_invoices");
           }
+        } else if (res.error) {
+          tableErrors.push({ table: "purchase_invoices", error: res.error });
         }
       } catch (e) {
+        tableErrors.push({ table: "purchase_invoices", error: e });
         console.warn("[CloudSync] Purchase invoices reconcile notice:", e);
       }
 
@@ -2171,12 +2177,15 @@ export async function pullFreshCloudStateToLocalStore(options?: {
       try {
         const res = spRes.status === "fulfilled" ? spRes.value : { data: null, error: spRes.reason };
         if (!res.error && Array.isArray(res.data)) {
-          if (shouldPersist(res.data)) {
+          if (shouldPersist(res.data, STORAGE_KEYS.SUPPLIER_PAYMENTS)) {
             reconcileSupplierPaymentsWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("supplier_payments");
           }
+        } else if (res.error) {
+          tableErrors.push({ table: "supplier_payments", error: res.error });
         }
       } catch (e) {
+        tableErrors.push({ table: "supplier_payments", error: e });
         console.warn("[CloudSync] Supplier payments reconcile notice:", e);
       }
 
@@ -2184,7 +2193,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
       try {
         const res = targetsRes.status === "fulfilled" ? targetsRes.value : { data: null, error: targetsRes.reason };
         if (!res.error && Array.isArray(res.data)) {
-          if (shouldPersist(res.data)) {
+          if (shouldPersist(res.data, STORAGE_KEYS.TARGETS)) {
             reconcileSalesTargetsWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("sales_targets");
           }
@@ -2200,12 +2209,15 @@ export async function pullFreshCloudStateToLocalStore(options?: {
       try {
         const res = usersRes.status === "fulfilled" ? usersRes.value : { data: null, error: usersRes.reason };
         if (!res.error && Array.isArray(res.data)) {
-          if (shouldPersist(res.data)) {
+          if (shouldPersist(res.data, STORAGE_KEYS.USERS)) {
             reconcileUsersWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("users");
           }
+        } else if (res.error) {
+          tableErrors.push({ table: "users", error: res.error });
         }
       } catch (e) {
+        tableErrors.push({ table: "users", error: e });
         console.warn("[CloudSync] Users reconcile notice:", e);
       }
 
@@ -2213,12 +2225,15 @@ export async function pullFreshCloudStateToLocalStore(options?: {
       try {
         const res = notifsRes.status === "fulfilled" ? notifsRes.value : { data: null, error: notifsRes.reason };
         if (!res.error && Array.isArray(res.data)) {
-          if (shouldPersist(res.data)) {
+          if (shouldPersist(res.data, STORAGE_KEYS.NOTIFICATIONS)) {
             reconcileNotificationsWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("notifications");
           }
+        } else if (res.error) {
+          tableErrors.push({ table: "notifications", error: res.error });
         }
       } catch (e) {
+        tableErrors.push({ table: "notifications", error: e });
         console.warn("[CloudSync] Notifications reconcile notice:", e);
       }
 
@@ -2226,7 +2241,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
       try {
         const res = txRes.status === "fulfilled" ? txRes.value : { data: null, error: txRes.reason };
         if (!res.error && Array.isArray(res.data)) {
-          if (shouldPersist(res.data)) {
+          if (shouldPersist(res.data, STORAGE_KEYS.TRANSACTIONS)) {
             reconcileStockTransactionsWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("stock_transactions");
           }
@@ -2242,11 +2257,11 @@ export async function pullFreshCloudStateToLocalStore(options?: {
       try {
         const res = routePlanRes.status === "fulfilled" ? routePlanRes.value : { data: null, error: routePlanRes.reason };
         if (!res.error && Array.isArray(res.data)) {
-          if (shouldPersist(res.data)) {
+          if (shouldPersist(res.data, STORAGE_KEYS.ROUTE_PLAN)) {
             reconcileRoutePlanWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("route_plan");
           }
-        } else if (res.error && res.error.code !== "PGRST205" && res.error.code !== "42P01" && !String(res.error.message || "").includes("schema cache")) {
+        } else if (res.error && res.error.code !== "PGRST205" && res.error.code !== "42P01") {
           tableErrors.push({ table: "route_plan", error: res.error });
         }
       } catch (e) {
@@ -2257,11 +2272,11 @@ export async function pullFreshCloudStateToLocalStore(options?: {
       try {
         const res = handoversRes.status === "fulfilled" ? handoversRes.value : { data: null, error: handoversRes.reason };
         if (!res.error && Array.isArray(res.data)) {
-          if (shouldPersist(res.data)) {
+          if (shouldPersist(res.data, STORAGE_KEYS.HANDOVERS)) {
             reconcileHandoversWithRemote(res.data as any, { persist: true, silent: true });
             updatedTables.push("handovers");
           }
-        } else if (res.error && res.error.code !== "PGRST205" && res.error.code !== "42P01" && !String(res.error.message || "").includes("schema cache")) {
+        } else if (res.error && res.error.code !== "PGRST205" && res.error.code !== "42P01") {
           tableErrors.push({ table: "handovers", error: res.error });
         }
       } catch (e) {
@@ -2282,7 +2297,7 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         const firstErr = tableErrors[0].error;
         const classified = classifySupabaseError(firstErr);
         if (classified.kind === "auth") {
-          void ensureValidSession(true);
+          void ensureValidSession(true).catch(() => {});
         }
         const failedTableList = tableErrors.map((t) => t.table).join(", ");
         const errorMessage = `Cloud synchronization incomplete. Failed to fetch: ${failedTableList}. (${classified.userMessage || String(firstErr?.message || firstErr)})`;

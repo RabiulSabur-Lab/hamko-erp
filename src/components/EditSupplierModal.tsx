@@ -5,6 +5,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "sonner";
+import { supabase } from "@/lib/supabase";
+import { sanitizeSupplierPayload, executeWithSchemaResilience, isValidUuid } from "@/lib/payloadSanitizer";
 import { saveSupplier, type Supplier } from "@/utils/localStore";
 import { Building2, Phone, MapPin, User, Mail, Loader2, Save } from "lucide-react";
 
@@ -57,7 +59,7 @@ export function EditSupplierModal({
     }
   }, [open, supplier?.id]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!supplier || saving) return;
 
@@ -69,7 +71,8 @@ export function EditSupplierModal({
 
     setSaving(true);
     try {
-      const updated = saveSupplier({
+      const nowIso = new Date().toISOString();
+      const updatedFields: Supplier = {
         ...supplier,
         id: supplier.id,
         name: trimmedName,
@@ -78,8 +81,27 @@ export function EditSupplierModal({
         contact_person: contactPerson.trim() || null,
         email: email.trim() || null,
         company_name: companyName.trim() || null,
-      });
+        updated_at: nowIso,
+      };
 
+      // Await authoritative Supabase confirmation FIRST before updating local cache or toasting success
+      if (isValidUuid(supplier.id)) {
+        const cleanSupplier = sanitizeSupplierPayload(updatedFields, false);
+        const res = await executeWithSchemaResilience("suppliers", cleanSupplier, (p) =>
+          supabase.from("suppliers").update(p).eq("id", supplier.id).select("id")
+        );
+        if (res.error) {
+          toast.error(`Failed to update supplier in database: ${res.error.message}`);
+          return;
+        }
+        if (!Array.isArray(res.data) || res.data.length === 0) {
+          toast.error("Update blocked by database permissions or supplier no longer exists (0 rows updated).");
+          return;
+        }
+      }
+
+      const updated = saveSupplier(updatedFields, { skipCloudSync: true, synced: true });
+      isDirtyRef.current = false;
       toast.success(`Supplier profile for "${updated.name}" updated successfully.`);
       onSuccess?.(updated);
       onClose();
