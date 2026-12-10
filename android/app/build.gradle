@@ -18,13 +18,13 @@ def resolveAppVersionInfo() {
 
     def propVerName = project.hasProperty("VERSION_NAME") ? project.property("VERSION_NAME")?.toString()?.trim() : null
     def envVerName = System.getenv("APP_VERSION_NAME")?.trim()
-    def resolvedName = propVerName ?: envVerName ?: extractJsonString(verFile, "version") ?: extractJsonString(pkgFile, "version") ?: "1.2.2"
+    def resolvedName = propVerName ?: envVerName ?: extractJsonString(verFile, "version") ?: extractJsonString(pkgFile, "version") ?: "1.2.3"
 
     def propVerCode = project.hasProperty("VERSION_CODE") ? project.property("VERSION_CODE")?.toString()?.trim() : null
     def envVerCode = System.getenv("APP_VERSION_CODE")?.trim()
     def verJsonCode = extractJsonInt(verFile, "versionCode")
     def pkgJsonCode = extractJsonInt(pkgFile, "versionCode")
-    def resolvedCode = 122
+    def resolvedCode = 123
     if (propVerCode && propVerCode.isInteger()) {
         resolvedCode = propVerCode.toInteger()
     } else if (envVerCode && envVerCode.isInteger()) {
@@ -69,16 +69,42 @@ android {
             if (ksPropsFile.exists()) {
                 ksPropsFile.withInputStream { ksProps.load(it) }
             }
-            def resolvedStoreFile = System.getenv("KEYSTORE_PATH") ?: System.getenv("ANDROID_KEYSTORE_PATH") ?: ksProps.getProperty("storeFile")
-            def resolvedStorePassword = System.getenv("KEYSTORE_PASSWORD") ?: System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ksProps.getProperty("storePassword")
-            def resolvedKeyAlias = System.getenv("KEY_ALIAS") ?: System.getenv("ANDROID_KEY_ALIAS") ?: ksProps.getProperty("keyAlias")
-            def resolvedKeyPassword = System.getenv("KEY_PASSWORD") ?: System.getenv("ANDROID_KEY_PASSWORD") ?: ksProps.getProperty("keyPassword")
+            def readSigningProp = { String propName, String primaryEnv, String fallbackEnv, String ksPropKey ->
+                def raw = (project.hasProperty(propName) ? project.property(propName)?.toString() : null)
+                    ?: System.getenv(primaryEnv)
+                    ?: System.getenv(fallbackEnv)
+                    ?: ksProps.getProperty(ksPropKey)
+                return raw != null ? raw.replaceAll(/[\r\n]+$/, "") : null
+            }
+
+            def resolvedStoreFile = readSigningProp("KEYSTORE_PATH", "KEYSTORE_PATH", "ANDROID_KEYSTORE_PATH", "storeFile")?.trim()
+            def resolvedStorePassword = readSigningProp("KEYSTORE_PASSWORD", "KEYSTORE_PASSWORD", "ANDROID_KEYSTORE_PASSWORD", "storePassword")
+            def resolvedKeyAlias = readSigningProp("KEY_ALIAS", "KEY_ALIAS", "ANDROID_KEY_ALIAS", "keyAlias")?.trim()
+            def resolvedKeyPassword = readSigningProp("KEY_PASSWORD", "KEY_PASSWORD", "ANDROID_KEY_PASSWORD", "keyPassword")
+            def requireSigning = (
+                (project.hasProperty("REQUIRE_RELEASE_SIGNING") && project.property("REQUIRE_RELEASE_SIGNING")?.toString()?.equalsIgnoreCase("true"))
+                || "true".equalsIgnoreCase(System.getenv("REQUIRE_RELEASE_SIGNING"))
+            )
 
             if (resolvedStoreFile && resolvedStorePassword && resolvedKeyAlias && resolvedKeyPassword) {
-                storeFile file(resolvedStoreFile)
+                def ksFile = file(resolvedStoreFile)
+                if (!ksFile.exists()) {
+                    throw new GradleException("Release keystore file not found at: ${ksFile.absolutePath}")
+                }
+                storeFile ksFile
                 storePassword resolvedStorePassword
                 keyAlias resolvedKeyAlias
                 keyPassword resolvedKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                logger.lifecycle("Configured Android release signing using keystore: ${ksFile.name} (alias: ${resolvedKeyAlias})")
+            } else if (requireSigning) {
+                def missing = []
+                if (!resolvedStoreFile) missing << "KEYSTORE_PATH"
+                if (!resolvedStorePassword) missing << "KEYSTORE_PASSWORD"
+                if (!resolvedKeyAlias) missing << "KEY_ALIAS"
+                if (!resolvedKeyPassword) missing << "KEY_PASSWORD"
+                throw new GradleException("REQUIRE_RELEASE_SIGNING=true but missing release signing configuration: ${missing.join(', ')}")
             }
         }
     }
@@ -86,6 +112,8 @@ android {
         release {
             if (signingConfigs.release.storeFile != null && signingConfigs.release.storeFile.exists()) {
                 signingConfig signingConfigs.release
+            } else if ("true".equalsIgnoreCase(System.getenv("REQUIRE_RELEASE_SIGNING"))) {
+                throw new GradleException("Release signingConfig is not configured; refusing to produce an unsigned release APK.")
             }
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'

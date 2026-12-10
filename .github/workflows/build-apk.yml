@@ -146,9 +146,15 @@ jobs:
               echo "::error::Decoded keystore file is empty. Verify KEYSTORE_BASE64 secret."
               exit 1
             fi
+            CLEAN_ALIAS="$(printf '%s' "$KEY_ALIAS" | tr -d '\r\n')"
+            CLEAN_STORE_PASS="$(printf '%s' "$KEYSTORE_PASSWORD" | tr -d '\r\n')"
+            if ! keytool -list -keystore "$KEYSTORE_FILE" -alias "$CLEAN_ALIAS" -storepass "$CLEAN_STORE_PASS" >/dev/null 2>&1; then
+              echo "::error::Failed to open decoded keystore with KEYSTORE_PASSWORD / KEY_ALIAS. Verify GitHub Secrets."
+              exit 1
+            fi
             echo "mode=release" >> "$GITHUB_OUTPUT"
             echo "keystore_path=$KEYSTORE_FILE" >> "$GITHUB_OUTPUT"
-            echo "Release keystore decoded successfully — building signed Release APK."
+            echo "Release keystore decoded & verified successfully — building signed Release APK."
           else
             echo "mode=debug" >> "$GITHUB_OUTPUT"
             echo "keystore_path=" >> "$GITHUB_OUTPUT"
@@ -164,10 +170,11 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          REQUIRE_RELEASE_SIGNING: ${{ steps.signing.outputs.mode == 'release' && 'true' || 'false' }}
         run: |
           cd android
           if [ "$SIGNING_MODE" = "release" ]; then
-            ./gradlew clean assembleRelease -PVERSION_NAME="${APP_VERSION_NAME}" -PVERSION_CODE="${APP_VERSION_CODE}" --no-build-cache --no-daemon
+            ./gradlew clean assembleRelease -PVERSION_NAME="${APP_VERSION_NAME}" -PVERSION_CODE="${APP_VERSION_CODE}" -PREQUIRE_RELEASE_SIGNING=true --no-build-cache --no-daemon
           else
             ./gradlew clean assembleDebug -PVERSION_NAME="${APP_VERSION_NAME}" -PVERSION_CODE="${APP_VERSION_CODE}" --no-build-cache --no-daemon
           fi
@@ -177,9 +184,18 @@ jobs:
           SIGNING_MODE: ${{ steps.signing.outputs.mode }}
         run: |
           if [ "$SIGNING_MODE" = "release" ]; then
+            if [ -f "android/app/build/outputs/apk/release/app-release-unsigned.apk" ]; then
+              echo "::error::Gradle produced app-release-unsigned.apk instead of signed app-release.apk!"
+              exit 1
+            fi
             SRC_APK="android/app/build/outputs/apk/release/app-release.apk"
           else
             SRC_APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          fi
+          if [ ! -f "$SRC_APK" ]; then
+            echo "::error::Expected APK not found at ${SRC_APK}. Available files:"
+            find android/app/build/outputs/apk -type f || true
+            exit 1
           fi
           mkdir -p android/app/build/outputs/apk/final
           cp "$SRC_APK" android/app/build/outputs/apk/final/app-release.apk
@@ -187,12 +203,33 @@ jobs:
           rm -f "${GITHUB_WORKSPACE}/android/app/hamko-release.jks"
           unzip -l android/app/build/outputs/apk/final/app-release.apk | grep "assets/public/assets/index-"
           echo "=== APK Build Mode: ${SIGNING_MODE} ==="
-          echo "=== Android App Links Signing Certificate SHA-256 ==="
-          CERT_OUT="$(keytool -printcert -jarfile android/app/build/outputs/apk/final/app-release.apk)"
-          echo "$CERT_OUT" | grep "SHA256:" || true
-          if [ "$SIGNING_MODE" = "release" ] && ! echo "$CERT_OUT" | grep -q "SHA256:"; then
-            echo "::error::Release APK is unsigned! Check KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD."
-            exit 1
+          echo "=== Verifying APK Signature (apksigner v1/v2/v3) & App Links SHA-256 ==="
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_DIR/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+            VERIFY_OUT="$("$APKSIGNER" verify --verbose --print-certs android/app/build/outputs/apk/final/app-release.apk)"
+            echo "$VERIFY_OUT"
+            RAW_SHA256="$(echo "$VERIFY_OUT" | sed -n 's/.*SHA-256 digest: *\([0-9a-fA-F]\{64\}\).*/\1/p' | head -n 1)"
+            FORMATTED_SHA256="$(echo "$RAW_SHA256" | tr 'a-f' 'A-F' | sed 's/\(..\)/\1:/g; s/:$//')"
+            echo "Formatted App Links SHA-256: ${FORMATTED_SHA256}"
+            if [ "$SIGNING_MODE" = "release" ] && [ -z "$FORMATTED_SHA256" ]; then
+              echo "::error::apksigner could not read signing certificate SHA-256 from release APK!"
+              exit 1
+            fi
+            if [ "$SIGNING_MODE" = "release" ] && [ -f "public/.well-known/assetlinks.json" ]; then
+              if grep -qi "$FORMATTED_SHA256" public/.well-known/assetlinks.json; then
+                echo "Verified: APK SHA-256 matches public/.well-known/assetlinks.json!"
+              else
+                echo "::warning::APK SHA-256 (${FORMATTED_SHA256}) does not match public/.well-known/assetlinks.json."
+              fi
+            fi
+          else
+            CERT_OUT="$(keytool -printcert -jarfile android/app/build/outputs/apk/final/app-release.apk)"
+            echo "$CERT_OUT" | grep "SHA256:" || true
+            if [ "$SIGNING_MODE" = "release" ] && ! echo "$CERT_OUT" | grep -q "SHA256:"; then
+              echo "::error::Release APK is unsigned! Check KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD."
+              exit 1
+            fi
           fi
 
       - name: Upload APK artifact
