@@ -25,7 +25,7 @@ jobs:
           cache: 'npm'
 
       - name: Sync APK Version Metadata & Release Notes
-        id: app_version
+        id: version_meta
         run: |
           node -e '
             const fs = require("fs");
@@ -90,8 +90,8 @@ jobs:
             fs.writeFileSync("release-notes.md", bodyMd, "utf8");
 
             fs.appendFileSync(
-              process.env.GITHUB_ENV,
-              `APP_VERSION_NAME=${versionName}\nAPP_VERSION_CODE=${versionCode}\nRELEASE_TAG=v${versionName}\n`
+              process.env.GITHUB_OUTPUT,
+              `app_version_name=${versionName}\napp_version_code=${versionCode}\nrelease_tag=v${versionName}\n`
             );
             console.log(`Synced APK version: v${versionName} (code ${versionCode})`);
           '
@@ -141,11 +141,13 @@ jobs:
       #     echo "ANDROID_KEYSTORE_PATH=$GITHUB_WORKSPACE/android/app/release.keystore" >> "$GITHUB_ENV"
 
       - name: Clean & Build Android APK with Dynamic Version
-        # When Release Keystore secrets are configured above, also uncomment these env lines:
-        # env:
-        #   ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-        #   ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-        #   ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        env:
+          APP_VERSION_NAME: ${{ steps.version_meta.outputs.app_version_name }}
+          APP_VERSION_CODE: ${{ steps.version_meta.outputs.app_version_code }}
+          # When Release Keystore secrets are configured above, also uncomment these env lines:
+          # ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          # ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          # ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           cd android
           ./gradlew clean assembleDebug -PVERSION_NAME="${APP_VERSION_NAME}" -PVERSION_CODE="${APP_VERSION_CODE}" --no-build-cache --no-daemon
@@ -169,8 +171,8 @@ jobs:
       - name: Publish GitHub Release with app-release.apk
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          name: Hamko ERP ${{ env.RELEASE_TAG }} (Build ${{ env.APP_VERSION_CODE }})
+          tag_name: ${{ steps.version_meta.outputs.release_tag }}
+          name: Hamko ERP ${{ steps.version_meta.outputs.release_tag }} (Build ${{ steps.version_meta.outputs.app_version_code }})
           body_path: release-notes.md
           files: android/app/build/outputs/apk/final/app-release.apk
           draft: false
