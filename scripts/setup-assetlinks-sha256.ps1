@@ -5,7 +5,7 @@
 
 .EXAMPLES
   # 1. From a built APK (e.g. downloaded from GitHub Actions or Android Studio):
-  .\scripts\setup-assetlinks-sha256.ps1 -ApkPath "C:\path\to\Hamko-ERP.apk"
+  .\scripts\setup-assetlinks-sha256.ps1 -ApkPath "C:\path\to\Hamko Erp.apk"
 
   # 2. From a release/debug keystore (.jks / .keystore):
   .\scripts\setup-assetlinks-sha256.ps1 -KeystorePath "android\app\hamko-release.jks" -Alias "hamko-erp"

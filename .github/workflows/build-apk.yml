@@ -56,7 +56,7 @@ jobs:
             } catch {}
             const releaseNotes = String(pubVer.releaseNotes || commitLog).trim();
             const nowIso = new Date().toISOString();
-            const apkUrl = "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/app-release.apk";
+            const apkUrl = "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk";
 
             pkg.version = versionName;
             pkg.versionCode = versionCode;
@@ -179,7 +179,7 @@ jobs:
             ./gradlew clean assembleDebug -PVERSION_NAME="${APP_VERSION_NAME}" -PVERSION_CODE="${APP_VERSION_CODE}" --no-build-cache --no-daemon
           fi
 
-      - name: Verify fresh web bundle inside APK, Print App Links SHA-256 & package app-release.apk
+      - name: Verify fresh web bundle inside APK, Print App Links SHA-256 & package Hamko Erp.apk
         env:
           SIGNING_MODE: ${{ steps.signing.outputs.mode }}
         run: |
@@ -198,16 +198,16 @@ jobs:
             exit 1
           fi
           mkdir -p android/app/build/outputs/apk/final
-          cp "$SRC_APK" android/app/build/outputs/apk/final/app-release.apk
-          cp "$SRC_APK" android/app/build/outputs/apk/final/Hamko-ERP.apk
+          FINAL_APK="android/app/build/outputs/apk/final/Hamko Erp.apk"
+          cp "$SRC_APK" "$FINAL_APK"
           rm -f "${GITHUB_WORKSPACE}/android/app/hamko-release.jks"
-          unzip -l android/app/build/outputs/apk/final/app-release.apk | grep "assets/public/assets/index-"
+          unzip -l "$FINAL_APK" | grep "assets/public/assets/index-"
           echo "=== APK Build Mode: ${SIGNING_MODE} ==="
           echo "=== Verifying APK Signature (apksigner v1/v2/v3) & App Links SHA-256 ==="
           SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           APKSIGNER="$(find "$SDK_DIR/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
           if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
-            VERIFY_OUT="$("$APKSIGNER" verify --verbose --print-certs android/app/build/outputs/apk/final/app-release.apk)"
+            VERIFY_OUT="$("$APKSIGNER" verify --verbose --print-certs "$FINAL_APK")"
             echo "$VERIFY_OUT"
             RAW_SHA256="$(echo "$VERIFY_OUT" | sed -n 's/.*SHA-256 digest: *\([0-9a-fA-F]\{64\}\).*/\1/p' | head -n 1)"
             FORMATTED_SHA256="$(echo "$RAW_SHA256" | tr 'a-f' 'A-F' | sed 's/\(..\)/\1:/g; s/:$//')"
@@ -224,7 +224,7 @@ jobs:
               fi
             fi
           else
-            CERT_OUT="$(keytool -printcert -jarfile android/app/build/outputs/apk/final/app-release.apk)"
+            CERT_OUT="$(keytool -printcert -jarfile "$FINAL_APK")"
             echo "$CERT_OUT" | grep "SHA256:" || true
             if [ "$SIGNING_MODE" = "release" ] && ! echo "$CERT_OUT" | grep -q "SHA256:"; then
               echo "::error::Release APK is unsigned! Check KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD."
@@ -235,17 +235,81 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: app-release.apk
-          path: android/app/build/outputs/apk/final/app-release.apk
+          name: Hamko Erp.apk
+          path: android/app/build/outputs/apk/final/Hamko Erp.apk
           if-no-files-found: error
 
-      - name: Publish GitHub Release with app-release.apk
+      - name: Publish GitHub Release with Hamko Erp.apk
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version_meta.outputs.release_tag }}
           name: Hamko ERP ${{ steps.version_meta.outputs.release_tag }} (Build ${{ steps.version_meta.outputs.app_version_code }})
           body_path: release-notes.md
-          files: android/app/build/outputs/apk/final/app-release.apk
+          files: |
+            android/app/build/outputs/apk/final/Hamko Erp.apk
           draft: false
           prerelease: false
           make_latest: 'true'
+
+      - name: Verify Live Release Download URL & Sync version.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.version_meta.outputs.release_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          RELEASE_JSON="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${REPO}/releases/tags/${RELEASE_TAG}")"
+          ASSET_INFO="$(printf '%s' "$RELEASE_JSON" | node -e '
+            const data = JSON.parse(require("fs").readFileSync(0, "utf8"));
+            const assets = Array.isArray(data.assets) ? data.assets : [];
+            const apk = assets.find((a) => /hamko.*\.apk$/i.test(a.name || "")) || assets.find((a) => /\.apk$/i.test(a.name || ""));
+            if (!apk) {
+              console.error("No APK asset found on published release!");
+              process.exit(1);
+            }
+            const encodedName = encodeURIComponent(apk.name).replace(/%2E/gi, ".");
+            const latestUrl = `https://github.com/${process.env.REPO}/releases/latest/download/${encodedName}`;
+            console.log(JSON.stringify({ name: apk.name, browserUrl: apk.browser_download_url, latestUrl }));
+          ')"
+          echo "Published Release Asset Info: ${ASSET_INFO}"
+          LATEST_URL="$(printf '%s' "$ASSET_INFO" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0, "utf8")).latestUrl)')"
+          BROWSER_URL="$(printf '%s' "$ASSET_INFO" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0, "utf8")).browserUrl)')"
+
+          VERIFIED_URL=""
+          if curl -fsIL --retry 3 --retry-delay 2 "$LATEST_URL" >/dev/null 2>&1; then
+            VERIFIED_URL="$LATEST_URL"
+            echo "Verified 200 OK on latest download URL: ${VERIFIED_URL}"
+          elif curl -fsIL --retry 3 --retry-delay 2 "$BROWSER_URL" >/dev/null 2>&1; then
+            VERIFIED_URL="$BROWSER_URL"
+            echo "Verified 200 OK on browser_download_url: ${VERIFIED_URL}"
+          else
+            echo "::error::Neither latest URL (${LATEST_URL}) nor browser_download_url (${BROWSER_URL}) returned HTTP 200!"
+            exit 1
+          fi
+
+          # Sync public/version.json & version.json on main ONLY if apkUrl differs from the live verified URL
+          git checkout -- package.json public/version.json version.json
+          CHANGED="$(VERIFIED_URL="$VERIFIED_URL" node -e '
+            const fs = require("fs");
+            let changed = false;
+            for (const p of ["public/version.json", "version.json"]) {
+              if (!fs.existsSync(p)) continue;
+              const obj = JSON.parse(fs.readFileSync(p, "utf8"));
+              if (obj.apkUrl !== process.env.VERIFIED_URL) {
+                obj.apkUrl = process.env.VERIFIED_URL;
+                fs.writeFileSync(p, JSON.stringify(obj, null, 2) + "\n");
+                changed = true;
+              }
+            }
+            console.log(changed ? "true" : "false");
+          ')"
+          if [ "$CHANGED" = "true" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add public/version.json version.json
+            git commit -m "chore(release): sync verified APK download URL [skip ci]"
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+            echo "Synced version.json files with live URL: ${VERIFIED_URL}"
+          else
+            echo "public/version.json and version.json already match verified URL: ${VERIFIED_URL}"
+          fi

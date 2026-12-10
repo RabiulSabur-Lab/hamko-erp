@@ -46,7 +46,7 @@ export const HOSTED_VERSION_URL =
 export const GITHUB_PAGES_VERSION_URL =
   "https://rabiulsabur-lab.github.io/hamko-erp/version.json";
 export const GITHUB_LATEST_RELEASE_APK =
-  "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/app-release.apk";
+  "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk";
 
 export const DEFAULT_FALLBACK_METADATA: AppVersionMetadata = {
   version: BUNDLED_APP_VERSION,
@@ -383,7 +383,7 @@ export function triggerApkDownload(apkUrl: string): void {
         link.href = cleanUrl;
         link.target = "_system";
         link.rel = "noopener noreferrer";
-        link.setAttribute("download", "hamko-erp-release.apk");
+        link.setAttribute("download", "Hamko Erp.apk");
         document.body.appendChild(link);
         link.click();
         setTimeout(() => {
@@ -400,7 +400,7 @@ export function triggerApkDownload(apkUrl: string): void {
     link.href = cleanUrl;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
-    link.setAttribute("download", "hamko-erp-release.apk");
+    link.setAttribute("download", "Hamko Erp.apk");
     document.body.appendChild(link);
     link.click();
     setTimeout(() => {
