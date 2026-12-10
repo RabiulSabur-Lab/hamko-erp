@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -21,24 +24,35 @@ jobs:
           node-version: 22
           cache: 'npm'
 
-      - name: Compute Dynamic APK Version & Commit Changelog
+      - name: Sync APK Version Metadata & Release Notes
         id: app_version
         run: |
           node -e '
             const fs = require("fs");
             const { execSync } = require("child_process");
             const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            const baseParts = String(pkg.version || "1.2.0").split(".");
-            const major = parseInt(baseParts[0] || "1", 10);
-            const minor = parseInt(baseParts[1] || "2", 10);
-            const runNum = parseInt(process.env.GITHUB_RUN_NUMBER || "1", 10);
-            const versionName = `${major}.${minor}.${runNum}`;
-            const versionCode = (major * 10000) + (minor * 100) + runNum;
-            let changelog = "• Real-time cloud sync & mobile ERP enhancements";
+            const pubVer = fs.existsSync("public/version.json")
+              ? JSON.parse(fs.readFileSync("public/version.json", "utf8"))
+              : {};
+
+            const versionName = String(pubVer.version || pkg.version || "1.2.3").trim();
+            const parsedCode = Number(pubVer.versionCode || pkg.versionCode);
+            let versionCode = Number.isFinite(parsedCode) && parsedCode > 0 ? Math.floor(parsedCode) : 123;
+            if (!Number.isFinite(parsedCode) || parsedCode <= 0) {
+              const parts = versionName.replace(/[^0-9.]/g, "").split(".");
+              const major = parseInt(parts[0] || "1", 10);
+              const minor = parseInt(parts[1] || "2", 10);
+              const patch = parseInt(parts[2] || "3", 10);
+              versionCode = (major * 100) + (minor * 10) + patch;
+            }
+
+            let commitLog = "• Real-time cloud sync & mobile ERP enhancements";
             try {
-              changelog = execSync("git log -5 --pretty=format:\"• %s (%h)\"").toString().trim() || changelog;
+              commitLog = execSync("git log -5 --pretty=format:\"• %s (%h)\"").toString().trim() || commitLog;
             } catch {}
+            const releaseNotes = String(pubVer.releaseNotes || commitLog).trim();
             const nowIso = new Date().toISOString();
+            const apkUrl = "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/app-release.apk";
 
             pkg.version = versionName;
             pkg.versionCode = versionCode;
@@ -54,14 +68,32 @@ jobs:
               vObj.versionCode = versionCode;
               vObj.minSupportedVersion = vObj.minSupportedVersion || "1.0.0";
               vObj.forceUpdate = Boolean(vObj.forceUpdate);
-              vObj.apkUrl = vObj.apkUrl || "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/app-release.apk";
-              vObj.releaseNotes = changelog;
-              vObj.releasedAt = nowIso;
+              vObj.apkUrl = apkUrl;
+              vObj.releaseNotes = releaseNotes;
+              vObj.releasedAt = vObj.releasedAt || nowIso;
               fs.writeFileSync(targetPath, JSON.stringify(vObj, null, 2) + "\n");
             }
 
-            fs.appendFileSync(process.env.GITHUB_ENV, `APP_VERSION_NAME=${versionName}\nAPP_VERSION_CODE=${versionCode}\n`);
-            console.log(`Synced dynamic APK version: v${versionName} (code ${versionCode})`);
+            const bodyMd = [
+              `## Hamko ERP Android v${versionName} (Build ${versionCode})`,
+              "",
+              `- **Direct APK Download:** ${apkUrl}`,
+              `- **Released At (UTC):** ${nowIso}`,
+              "",
+              "### Release Highlights",
+              releaseNotes,
+              "",
+              "### Recent Commits",
+              commitLog,
+              "",
+            ].join("\n");
+            fs.writeFileSync("release-notes.md", bodyMd, "utf8");
+
+            fs.appendFileSync(
+              process.env.GITHUB_ENV,
+              `APP_VERSION_NAME=${versionName}\nAPP_VERSION_CODE=${versionCode}\nRELEASE_TAG=v${versionName}\n`
+            );
+            console.log(`Synced APK version: v${versionName} (code ${versionCode})`);
           '
 
       - name: Install npm dependencies
@@ -118,17 +150,29 @@ jobs:
           cd android
           ./gradlew clean assembleDebug -PVERSION_NAME="${APP_VERSION_NAME}" -PVERSION_CODE="${APP_VERSION_CODE}" --no-build-cache --no-daemon
 
-      - name: Verify fresh web bundle inside APK, Print App Links SHA-256 & rename output
+      - name: Verify fresh web bundle inside APK, Print App Links SHA-256 & package app-release.apk
         run: |
           mkdir -p android/app/build/outputs/apk/final
+          cp android/app/build/outputs/apk/debug/app-debug.apk android/app/build/outputs/apk/final/app-release.apk
           cp android/app/build/outputs/apk/debug/app-debug.apk android/app/build/outputs/apk/final/Hamko-ERP.apk
-          unzip -l android/app/build/outputs/apk/final/Hamko-ERP.apk | grep "assets/public/assets/index-"
+          unzip -l android/app/build/outputs/apk/final/app-release.apk | grep "assets/public/assets/index-"
           echo "=== Android App Links Signing Certificate SHA-256 ==="
-          keytool -printcert -jarfile android/app/build/outputs/apk/final/Hamko-ERP.apk | grep "SHA256:" || true
+          keytool -printcert -jarfile android/app/build/outputs/apk/final/app-release.apk | grep "SHA256:" || true
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Hamko-ERP.apk
-          path: android/app/build/outputs/apk/final/Hamko-ERP.apk
+          name: app-release.apk
+          path: android/app/build/outputs/apk/final/app-release.apk
           if-no-files-found: error
+
+      - name: Publish GitHub Release with app-release.apk
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Hamko ERP ${{ env.RELEASE_TAG }} (Build ${{ env.APP_VERSION_CODE }})
+          body_path: release-notes.md
+          files: android/app/build/outputs/apk/final/app-release.apk
+          draft: false
+          prerelease: false
+          make_latest: 'true'

@@ -1,10 +1,10 @@
 {
   "platform": "android",
-  "version": "1.2.2",
-  "versionCode": 122,
+  "version": "1.2.3",
+  "versionCode": 123,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/app-release.apk",
-  "releaseNotes": "• Clean APK rebuild with 5-column 3-tier chain discount Dynamic Price Tiers\n• Disabled stale Capgo auto-override and Android Auto Backup cache restoration\n• Strict Supabase Auth UID/email session verification & v21 SW cache sync",
-  "releasedAt": "2026-11-26T04:50:00Z"
+  "releaseNotes": "• Hardened cloud sync engine, optimistic rollbacks, in-flight delete locks & Realtime debouncing\n• Added atomic Postgres lifecycle & deletion RPCs on live production database\n• Enabled Android App Links (https://hamko-erp.vercel.app) and Evening Handover MFS schema alignment",
+  "releasedAt": "2026-12-10T08:15:00Z"
 }
