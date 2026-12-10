@@ -22,8 +22,12 @@
   ],
   "java.errors.incompleteClasspath.severity": "ignore",
   "java.import.gradle.enabled": false,
+  "java.import.maven.enabled": false,
+  "java.autobuild.enabled": false,
+  "java.configuration.updateBuildConfiguration": "disabled",
   "java.diagnostic.filter": [
-    "**/android/**"
+    "**/android/**",
+    "**/node_modules/**"
   ],
   "java.import.exclusions": [
     "**/node_modules/**",
