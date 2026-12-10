@@ -1020,25 +1020,16 @@ export async function updateManagedUser(
   let warning: string | undefined;
 
   // 1. Supabase Auth Credentials Update (if password or email changed)
-  const emailChanged = updates.email.toLowerCase() !== editingUser.email.toLowerCase();
+  const originalEmail = (editingUser.email || "").trim().toLowerCase();
+  const requestedEmail = (updates.email || "").trim().toLowerCase();
+  const emailChanged = Boolean(requestedEmail && requestedEmail !== originalEmail);
   const passwordChanged = Boolean(updates.newPassword && updates.newPassword.trim().length >= 6);
-  let credentialsUpdated = emailChanged || passwordChanged;
-
-  // Always sync local/mock auth credentials store so immediate login succeeds
-  syncAuthCredential({
-    id: targetId,
-    email: updates.email,
-    password: updates.newPassword,
-    full_name: updates.fullName,
-    role: canonicalRole,
-    role_name: roleLabel,
-    is_active: updates.is_active,
-    oldEmail: editingUser.email,
-  });
+  let credentialsUpdated = false;
+  let effectiveEmail = originalEmail || requestedEmail;
 
   // Attempt live Supabase Auth update (sync full_name metadata on self-edits so auth metadata never drifts)
   const nameChanged = updates.fullName.trim() !== String(editingUser.full_name || "").trim();
-  if (credentialsUpdated || (isEditingSelf && nameChanged)) {
+  if (emailChanged || passwordChanged || (isEditingSelf && nameChanged)) {
     try {
       if (isEditingSelf) {
         const payload: { email?: string; password?: string; data?: Record<string, any> } = {
@@ -1048,34 +1039,59 @@ export async function updateManagedUser(
           },
         };
         if (passwordChanged) payload.password = updates.newPassword!.trim();
-        if (emailChanged) payload.email = updates.email;
+        if (emailChanged) payload.email = requestedEmail;
         const { error } = await supabase.auth.updateUser(payload);
         if (error) {
           console.warn("Supabase auth.updateUser notice:", error.message);
-          if (credentialsUpdated) {
-            warning = `Auth update notice: ${error.message}`;
+          if (emailChanged || passwordChanged) {
+            warning = `Auth update notice: ${error.message}. Login email was kept unchanged to prevent login lockout.`;
+          }
+        } else {
+          if (emailChanged) {
+            effectiveEmail = requestedEmail;
+            credentialsUpdated = true;
+          }
+          if (passwordChanged) {
+            credentialsUpdated = true;
           }
         }
       } else {
-        // Browser anon client cannot invoke auth.admin.updateUserById without a server-side service role key
-        if (passwordChanged || emailChanged) {
+        // Browser anon client cannot invoke auth.admin.updateUserById without a server-side service role key.
+        // CRITICAL: Never overwrite public.users.email for another user when auth.users.email cannot be updated,
+        // otherwise auth.tsx's email-match check locks that user out of logging in!
+        if (emailChanged || passwordChanged) {
+          effectiveEmail = originalEmail;
           credentialsUpdated = false;
-          warning =
-            "Profile updated in database. To change another user's login password/email in Supabase Auth, use the password reset email link or Supabase Dashboard.";
+          warning = emailChanged
+            ? "Profile saved, but login email was kept unchanged to prevent Auth login lockout. Change another user's login email/password via Supabase Auth Dashboard or password reset."
+            : "Profile updated in database. To change another user's login password in Supabase Auth, use the password reset email link or Supabase Dashboard.";
         }
       }
     } catch (authErr: any) {
+      effectiveEmail = originalEmail;
       credentialsUpdated = false;
-      warning = `Auth update notice: ${authErr?.message || "unable to update auth credentials"}`;
+      warning = `Auth update notice: ${authErr?.message || "unable to update auth credentials"}. Login email was kept unchanged to prevent lockout.`;
       console.warn("Auth update exception (RLS / admin limit):", authErr?.message);
     }
   }
+
+  // Keep local auth credentials mirror aligned strictly with effectiveEmail (never desync from auth.users)
+  syncAuthCredential({
+    id: targetId,
+    email: effectiveEmail,
+    password: isEditingSelf && credentialsUpdated ? updates.newPassword : undefined,
+    full_name: updates.fullName,
+    role: canonicalRole,
+    role_name: roleLabel,
+    is_active: updates.is_active,
+    oldEmail: editingUser.email,
+  });
 
   // 2. Persist to Supabase `public.users` FIRST before mutating localStorage (no phantom unconfirmed edits!)
   const updatedUser: ManagedUser = {
     ...editingUser,
     id: targetId,
-    email: updates.email.trim().toLowerCase(),
+    email: effectiveEmail,
     full_name: updates.fullName.trim(),
     phone: updates.phone ? updates.phone.trim() : null,
     role: canonicalRole,
@@ -1195,7 +1211,51 @@ export async function deleteManagedUser(
     }
   }
 
-  // 3. Database removal/deactivation confirmed — now persist tombstones and purge local cache
+  // 3. Database removal/deactivation confirmed — update local directory cleanly
+  if (mode === "deactivated") {
+    // Soft-deactivation: NEVER add to DELETED_USERS tombstones (otherwise the inactive user disappears
+    // on the next sync and Super Admin can never inspect or reactivate them!).
+    removeDeletedId(STORAGE_KEYS.DELETED_USERS, user.id);
+    if (cleanEmail) {
+      removeDeletedId(STORAGE_KEYS.DELETED_USERS, cleanEmail);
+    }
+    const deactivatedAt = new Date().toISOString();
+    const deactivatedUser: ManagedUser = {
+      ...user,
+      is_active: false,
+      updated_at: deactivatedAt,
+      _modifiedAt: Date.now(),
+      _unsynced: false,
+      is_offline: false,
+    };
+    syncAuthCredential({
+      id: user.id,
+      email: cleanEmail,
+      full_name: user.full_name,
+      role: normalizeSystemRole(user.role_name || user.role).role,
+      role_name: user.role_name || normalizeSystemRole(user.role).role_name,
+      is_active: false,
+    });
+
+    const currentList = getStoredUsers();
+    let updatedExisting = false;
+    const nextList = currentList.map((u) => {
+      if (u.id === user.id || (cleanEmail && u.email.toLowerCase() === cleanEmail)) {
+        updatedExisting = true;
+        return deactivatedUser;
+      }
+      return u;
+    });
+    if (!updatedExisting) {
+      nextList.unshift(deactivatedUser);
+    }
+    saveStoredUsers(nextList, true);
+    broadcastUserDirectoryMutation("user_updated", user.id, deactivatedUser);
+
+    return { success: true, mode };
+  }
+
+  // Confirmed hard delete — persist tombstones and purge local cache
   saveDeletedId(STORAGE_KEYS.DELETED_USERS, user.id);
   if (cleanEmail) {
     saveDeletedId(STORAGE_KEYS.DELETED_USERS, cleanEmail);
@@ -1236,50 +1296,54 @@ export async function createManagedUser(formData: {
   removeDeletedId(STORAGE_KEYS.DELETED_USERS, email);
 
   // 1. Isolated Supabase Auth Client for sign-up without clearing admin session
+  //    CRITICAL: Never insert a `public.users` row if Supabase Auth `signUp` fails or returns
+  //    no valid auth user UUID — otherwise it creates an unusable ghost user with `auth_user_id: null`.
   const secondaryAuthClient = createSecondaryAuthClient();
 
-  let newUserId: string = generateUUID();
+  let newUserId: string | null = null;
   let linkedAuthUserId: string | null = null;
-  try {
-    const { data: authData, error: authError } = await withQueryTimeout(
-      secondaryAuthClient.auth.signUp({
-        email,
-        password,
-        options: {
-          data: {
-            full_name: name,
-            phone: phone || null,
-            role: role,
-            role_name: roleLabel,
-          },
+  const { data: authData, error: authError } = await withQueryTimeout(
+    secondaryAuthClient.auth.signUp({
+      email,
+      password,
+      options: {
+        data: {
+          full_name: name,
+          phone: phone || null,
+          role: role,
+          role_name: roleLabel,
         },
-      }),
-      6500,
-      "Secondary auth sign-up",
-    );
+      },
+    }),
+    8500,
+    "Secondary auth sign-up",
+  );
 
-    if (authError) {
-      if (
-        authError.message.toLowerCase().includes("already registered") ||
-        authError.message.toLowerCase().includes("taken")
-      ) {
-        // Check if already in active local users
-        const existingLocal = getStoredUsers().find((u) => u.email.toLowerCase() === email);
-        if (existingLocal) {
-          throw new Error("This email is already registered in the system.");
-        }
-      }
-      console.warn("Supabase auth.signUp notice:", authError.message);
-    } else if (authData?.user?.id && !isPlaceholderUUID(authData.user.id)) {
-      newUserId = authData.user.id;
-      linkedAuthUserId = authData.user.id;
+  if (authError) {
+    const errLower = (authError.message || "").toLowerCase();
+    if (errLower.includes("already registered") || errLower.includes("taken") || errLower.includes("already exists")) {
+      throw new Error("This email is already registered in Supabase Auth.");
     }
-  } catch (err: any) {
-    if (err?.message?.includes("already registered in the system")) {
-      throw err;
-    }
-    console.warn("Secondary auth client notice:", err?.message || err);
+    throw new Error(`Authentication account creation failed: ${authError.message}. User was not created.`);
   }
+
+  // Supabase returns a user with empty identities[] when email confirmation is enabled and the email already exists
+  if (
+    authData?.user &&
+    Array.isArray(authData.user.identities) &&
+    authData.user.identities.length === 0
+  ) {
+    throw new Error("This email is already registered in Supabase Auth.");
+  }
+
+  if (!authData?.user?.id || isPlaceholderUUID(authData.user.id)) {
+    throw new Error(
+      "Authentication account could not be verified (missing Auth user ID). User was not created to prevent an unusable ghost account.",
+    );
+  }
+
+  newUserId = authData.user.id;
+  linkedAuthUserId = authData.user.id;
 
   // Remove potential tombstone on the new UUID
   removeDeletedId(STORAGE_KEYS.DELETED_USERS, newUserId);

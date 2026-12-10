@@ -1343,25 +1343,35 @@ export function UserManagement() {
               </div>
             </div>
 
-            {/* Email Address: Fully Editable */}
+            {/* Email Address: Editable only for self; locked for other users to prevent Supabase Auth lockout */}
             <div className="space-y-1.5">
-              <Label htmlFor="edit-user-email" className="text-xs font-semibold">
-                Email Address <span className="text-destructive">*</span>
-              </Label>
+              <div className="flex items-center justify-between">
+                <Label htmlFor="edit-user-email" className="text-xs font-semibold">
+                  Email Address <span className="text-destructive">*</span>
+                </Label>
+                {!isEditingSelf && (
+                  <Badge variant="outline" className="text-[10px] text-amber-600 border-amber-300 dark:border-amber-700">
+                    Auth Login Locked
+                  </Badge>
+                )}
+              </div>
               <div className="relative">
                 <Mail className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
                 <Input
                   id="edit-user-email"
                   type="email"
                   required
+                  disabled={!isEditingSelf}
                   value={editForm.email}
                   onChange={(e) => setEditForm({ ...editForm, email: e.target.value })}
-                  className="pl-9 h-9 text-xs"
+                  className={`pl-9 h-9 text-xs ${!isEditingSelf ? "bg-muted/50 cursor-not-allowed opacity-80" : ""}`}
                   placeholder="e.g. tanvir@hamko.com.bd"
                 />
               </div>
               <p className="text-[11px] text-muted-foreground">
-                Email serves as the unique login credential.
+                {isEditingSelf
+                  ? "Email serves as your unique Supabase Auth login credential."
+                  : "Login email is locked when editing other users so it stays synced with Supabase Auth (change via Supabase Auth Dashboard)."}
               </p>
             </div>
 

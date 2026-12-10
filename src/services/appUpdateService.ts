@@ -177,19 +177,16 @@ export async function fetchLatestAppVersion(): Promise<AppVersionMetadata | null
     GITHUB_PAGES_VERSION_URL,
   ];
 
-  // 1. Primary: Query hosted dynamic endpoints with timeout
+  // 1. Primary: Query hosted dynamic endpoints with timeout (no custom headers to avoid cross-origin CORS preflight failures)
   for (const endpoint of candidateEndpoints) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 4500);
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 4500);
-
       const url = `${endpoint}${endpoint.includes("?") ? "&" : "?"}_t=${Date.now()}`;
       const res = await fetch(url, {
         signal: controller.signal,
-        cache: "no-cache",
-        headers: { "Cache-Control": "no-cache, no-store, must-revalidate" },
+        cache: "no-store",
       });
-      clearTimeout(timeoutId);
 
       if (res.ok) {
         const json = await res.json();
@@ -210,6 +207,8 @@ export async function fetchLatestAppVersion(): Promise<AppVersionMetadata | null
     } catch (err) {
       // Continue to next candidate endpoint
       console.debug(`[AppUpdate] Endpoint ${endpoint} failed, trying next:`, err);
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
 

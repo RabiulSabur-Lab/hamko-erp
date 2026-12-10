@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -127,39 +131,69 @@ jobs:
       - name: Grant Gradle wrapper execute permission
         run: chmod +x android/gradlew
 
-      # Optional Release Keystore Signing:
-      # Once you add ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD,
-      # ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD in GitHub Repo Settings ->
-      # Secrets and variables -> Actions, uncomment the block below and change
-      # `assembleDebug` to `assembleRelease` (and `debug/app-debug.apk` to `release/app-release.apk`).
-      #
-      # - name: Decode Release Keystore
-      #   env:
-      #     ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-      #   run: |
-      #     echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$GITHUB_WORKSPACE/android/app/release.keystore"
-      #     echo "ANDROID_KEYSTORE_PATH=$GITHUB_WORKSPACE/android/app/release.keystore" >> "$GITHUB_ENV"
+      - name: Decode Release Keystore from GitHub Secrets
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KEYSTORE_FILE="${GITHUB_WORKSPACE}/android/app/hamko-release.jks"
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_FILE"
+            if [ ! -s "$KEYSTORE_FILE" ]; then
+              echo "::error::Decoded keystore file is empty. Verify KEYSTORE_BASE64 secret."
+              exit 1
+            fi
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+            echo "keystore_path=$KEYSTORE_FILE" >> "$GITHUB_OUTPUT"
+            echo "Release keystore decoded successfully — building signed Release APK."
+          else
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+            echo "keystore_path=" >> "$GITHUB_OUTPUT"
+            echo "::notice::Release keystore secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD) not yet configured — falling back to assembleDebug."
+          fi
 
       - name: Clean & Build Android APK with Dynamic Version
         env:
           APP_VERSION_NAME: ${{ steps.version_meta.outputs.app_version_name }}
           APP_VERSION_CODE: ${{ steps.version_meta.outputs.app_version_code }}
-          # When Release Keystore secrets are configured above, also uncomment these env lines:
-          # ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          # ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          # ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           cd android
-          ./gradlew clean assembleDebug -PVERSION_NAME="${APP_VERSION_NAME}" -PVERSION_CODE="${APP_VERSION_CODE}" --no-build-cache --no-daemon
+          if [ "$SIGNING_MODE" = "release" ]; then
+            ./gradlew clean assembleRelease -PVERSION_NAME="${APP_VERSION_NAME}" -PVERSION_CODE="${APP_VERSION_CODE}" --no-build-cache --no-daemon
+          else
+            ./gradlew clean assembleDebug -PVERSION_NAME="${APP_VERSION_NAME}" -PVERSION_CODE="${APP_VERSION_CODE}" --no-build-cache --no-daemon
+          fi
 
       - name: Verify fresh web bundle inside APK, Print App Links SHA-256 & package app-release.apk
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
         run: |
+          if [ "$SIGNING_MODE" = "release" ]; then
+            SRC_APK="android/app/build/outputs/apk/release/app-release.apk"
+          else
+            SRC_APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          fi
           mkdir -p android/app/build/outputs/apk/final
-          cp android/app/build/outputs/apk/debug/app-debug.apk android/app/build/outputs/apk/final/app-release.apk
-          cp android/app/build/outputs/apk/debug/app-debug.apk android/app/build/outputs/apk/final/Hamko-ERP.apk
+          cp "$SRC_APK" android/app/build/outputs/apk/final/app-release.apk
+          cp "$SRC_APK" android/app/build/outputs/apk/final/Hamko-ERP.apk
+          rm -f "${GITHUB_WORKSPACE}/android/app/hamko-release.jks"
           unzip -l android/app/build/outputs/apk/final/app-release.apk | grep "assets/public/assets/index-"
+          echo "=== APK Build Mode: ${SIGNING_MODE} ==="
           echo "=== Android App Links Signing Certificate SHA-256 ==="
-          keytool -printcert -jarfile android/app/build/outputs/apk/final/app-release.apk | grep "SHA256:" || true
+          CERT_OUT="$(keytool -printcert -jarfile android/app/build/outputs/apk/final/app-release.apk)"
+          echo "$CERT_OUT" | grep "SHA256:" || true
+          if [ "$SIGNING_MODE" = "release" ] && ! echo "$CERT_OUT" | grep -q "SHA256:"; then
+            echo "::error::Release APK is unsigned! Check KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD."
+            exit 1
+          fi
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

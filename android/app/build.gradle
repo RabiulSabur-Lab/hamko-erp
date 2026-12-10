@@ -69,10 +69,10 @@ android {
             if (ksPropsFile.exists()) {
                 ksPropsFile.withInputStream { ksProps.load(it) }
             }
-            def resolvedStoreFile = System.getenv("ANDROID_KEYSTORE_PATH") ?: ksProps.getProperty("storeFile")
-            def resolvedStorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ksProps.getProperty("storePassword")
-            def resolvedKeyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: ksProps.getProperty("keyAlias")
-            def resolvedKeyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: ksProps.getProperty("keyPassword")
+            def resolvedStoreFile = System.getenv("KEYSTORE_PATH") ?: System.getenv("ANDROID_KEYSTORE_PATH") ?: ksProps.getProperty("storeFile")
+            def resolvedStorePassword = System.getenv("KEYSTORE_PASSWORD") ?: System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ksProps.getProperty("storePassword")
+            def resolvedKeyAlias = System.getenv("KEY_ALIAS") ?: System.getenv("ANDROID_KEY_ALIAS") ?: ksProps.getProperty("keyAlias")
+            def resolvedKeyPassword = System.getenv("KEY_PASSWORD") ?: System.getenv("ANDROID_KEY_PASSWORD") ?: ksProps.getProperty("keyPassword")
 
             if (resolvedStoreFile && resolvedStorePassword && resolvedKeyAlias && resolvedKeyPassword) {
                 storeFile file(resolvedStoreFile)

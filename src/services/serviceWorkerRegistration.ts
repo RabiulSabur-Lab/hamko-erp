@@ -1,7 +1,7 @@
 import { toast } from "sonner";
 
-export const ACTIVE_SW_CACHE_NAME = "hamko-erp-cache-v27-20261204";
-export const APP_BUNDLE_VERSION = "v27-20261204";
+export const ACTIVE_SW_CACHE_NAME = "hamko-erp-cache-v28-20261206";
+export const APP_BUNDLE_VERSION = "v28-20261206";
 const BUNDLE_VERSION_STORAGE_KEY = "hamko_erp_bundle_version";
 const RELOAD_GUARD_SESSION_KEY = "hamko_sw_reloaded_version";
 const SW_UPDATE_COOLDOWN_MS = 5 * 60 * 1000; // Debounce SW update probes to at most once per 5 minutes
@@ -76,7 +76,7 @@ export function registerServiceWorker(): void {
       // Wildcard purge of ALL non-current caches on load so stale desktop/mobile bundles never persist
       purgeStaleWebViewAndBrowserCaches();
 
-      const registration = await navigator.serviceWorker.register("/sw.js?v=27", {
+      const registration = await navigator.serviceWorker.register("/sw.js?v=28", {
         scope: "/",
         updateViaCache: "none",
       });
