@@ -1,6 +1,7 @@
 {
   "short_name": "Hamko ERP",
   "name": "Hamko ERP - Sales & Distribution",
+  "author": "Rabiul Sabur (রবিউল সবুর)",
   "icons": [
     {
       "src": "/favicon.png",

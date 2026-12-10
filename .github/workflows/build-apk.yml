@@ -74,6 +74,8 @@ jobs:
               vObj.forceUpdate = Boolean(vObj.forceUpdate);
               vObj.apkUrl = apkUrl;
               vObj.releaseNotes = releaseNotes;
+              vObj.developer = vObj.developer || "Rabiul Sabur";
+              vObj.developerBn = vObj.developerBn || "রবিউল সবুর";
               vObj.releasedAt = vObj.releasedAt || nowIso;
               fs.writeFileSync(targetPath, JSON.stringify(vObj, null, 2) + "\n");
             }

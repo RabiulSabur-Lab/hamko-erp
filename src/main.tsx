@@ -19,8 +19,27 @@ import {
   registerServiceWorker,
 } from "./services/serviceWorkerRegistration";
 
+// Non-visible technical developer metadata
+const APP_DEVELOPER_META = Object.freeze({
+  app: "Hamko ERP",
+  developer: "Rabiul Sabur",
+  developerBn: "রবিউল সবুর",
+});
+
 // Run lightweight storage cleanup & WebView/PWA cache purge on boot
 if (typeof window !== "undefined") {
+  try {
+    Object.defineProperty(window, "__HAMKO_ERP_META__", {
+      value: APP_DEVELOPER_META,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+    console.info("Hamko ERP — Developed by Rabiul Sabur (রবিউল সবুর)");
+  } catch {
+    // Ignore if already defined
+  }
+
   // Global safety net for unhandled async promise rejections
   window.addEventListener("unhandledrejection", (event) => {
     const reason = event.reason;

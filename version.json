@@ -6,5 +6,7 @@
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
   "releaseNotes": "• Hardened cloud sync engine, optimistic rollbacks, in-flight delete locks & Realtime debouncing\n• Added atomic Postgres lifecycle & deletion RPCs on live production database\n• Enabled Android App Links (https://hamko-erp.vercel.app) and Evening Handover MFS schema alignment",
+  "developer": "Rabiul Sabur",
+  "developerBn": "রবিউল সবুর",
   "releasedAt": "2026-12-10T08:15:00Z"
 }

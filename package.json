@@ -2,6 +2,7 @@
   "name": "sales_erp_pro",
   "version": "1.2.3",
   "versionCode": 123,
+  "author": "Rabiul Sabur (রবিউল সবুর)",
   "private": true,
   "sideEffects": false,
   "type": "module",
