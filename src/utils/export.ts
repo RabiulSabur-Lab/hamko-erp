@@ -754,9 +754,437 @@ export async function buildStandalonePrintableHtml(
 }
 
 /**
+ * Checks whether a CSS border string represents a visible, non-zero border.
+ */
+function hasVisibleCssBorder(borderVal: string | null | undefined): boolean {
+  if (!borderVal) return false;
+  const v = borderVal.trim().toLowerCase();
+  if (!v || v === "none" || v === "0" || v === "0px" || v.startsWith("0px ") || v.includes(" none")) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Inspects all tables inside the isolated PDF capture iframe and converts bordered data tables
+ * into `html2canvas`-safe non-overlapping grid borders (since html2canvas does not implement
+ * `border-collapse: collapse` or `<tr>` borders cleanly), reinforces summary card boxes and
+ * signature lines, and guarantees generous vertical breathing room so descenders (`By`) and
+ * bottom borders are never clipped.
+ */
+function normalizeTablesAndBoxesForHtml2Canvas(frameDoc: Document, targetNode: HTMLElement): void {
+  const frameWin = frameDoc.defaultView;
+
+  // 1. Ensure no wrapper/card/table container clips bottom borders or overflow
+  targetNode.querySelectorAll<HTMLElement>("*").forEach((el) => {
+    const cls = typeof el.className === "string" ? el.className : "";
+    if (
+      el.style.overflow === "hidden" ||
+      el.style.overflow === "auto" ||
+      el.style.overflowY === "auto" ||
+      el.style.overflowY === "hidden" ||
+      el.style.overflowX === "auto" ||
+      cls.includes("overflow-hidden") ||
+      cls.includes("overflow-auto") ||
+      cls.includes("max-h-")
+    ) {
+      // Preserve barcode fixed-height strip clipping only
+      if (!cls.includes("pi-barcode")) {
+        el.style.setProperty("overflow", "visible", "important");
+        el.style.setProperty("max-height", "none", "important");
+      }
+    }
+  });
+
+  // 2. Reinforce bordered boxes / metadata cards / summary cards / signature dividers
+  targetNode.querySelectorAll<HTMLElement>("div").forEach((div) => {
+    const inlineBorder = div.style.border || "";
+    const inlineBorderTop = div.style.borderTop || "";
+    const inlineBorderBottom = div.style.borderBottom || "";
+    const text = (div.textContent || "").trim();
+
+    // Darken overly faint gray borders (#e5e7eb / #d1d5db / #ccc) so they stay crisp in PDF
+    if (inlineBorder && /(#e5e7eb|#d1d5db|#ccc|rgb\(229,\s*231,\s*235\)|rgba\(255,\s*255,\s*255)/i.test(inlineBorder)) {
+      div.style.borderColor = "#64748b";
+    }
+    if (inlineBorderTop && /(#e5e7eb|#d1d5db|#94a3b8|#4b5563|#000|#0f172a)/i.test(inlineBorderTop)) {
+      const styleType = inlineBorderTop.toLowerCase().includes("dotted")
+        ? "dotted"
+        : inlineBorderTop.toLowerCase().includes("dashed")
+        ? "dashed"
+        : "solid";
+      div.style.borderTop = `1.5px ${styleType} #1e293b`;
+      if (
+        /prepared by|checked|verified|authorized|signature|collected by|signatory/i.test(text)
+      ) {
+        div.style.setProperty("padding-top", "6px", "important");
+        div.style.setProperty("padding-bottom", "12px", "important");
+        div.style.setProperty("line-height", "1.65", "important");
+        div.style.setProperty("overflow", "visible", "important");
+      }
+    }
+    if (inlineBorderBottom && /(#e5e7eb|#d1d5db)/i.test(inlineBorderBottom)) {
+      div.style.borderBottomColor = "#64748b";
+    }
+  });
+
+  // 3. Process every <table> cleanly by category (Summary Cards / Bordered Data Tables / Layout & Signatures)
+  const tables = Array.from(targetNode.querySelectorAll("table"));
+  for (const table of tables) {
+    const cls = typeof table.className === "string" ? table.className : "";
+    const isInsideManual = Boolean(table.closest("#manual-a4-root"));
+    const isInsideCollection = Boolean(table.closest("#print-collection-receipt"));
+    const isInsideHandover = Boolean(table.closest("#print-handover-slip"));
+    const isInsideReport = Boolean(table.closest("#report-content"));
+
+    // Direct rows of this table ONLY (never touch rows belonging to nested sub-tables)
+    const directRows = Array.from(table.querySelectorAll("tr")).filter(
+      (row) => row.closest("table") === table,
+    );
+    const directCells = directRows.flatMap((row) =>
+      Array.from(row.children).filter(
+        (child): child is HTMLTableCellElement =>
+          child.tagName === "TH" || child.tagName === "TD",
+      ),
+    );
+
+    const hasDirectThead = Boolean(
+      Array.from(table.children).some((c) => c.tagName === "THEAD") ||
+        directCells.some((c) => c.tagName === "TH"),
+    );
+
+    // Category A: Summary Stat Card Tables (border-collapse: separate with border-spacing)
+    const inlineSpacing = table.style.borderSpacing || "";
+    const isSummaryCardTable =
+      cls.includes("summary-cards-block") ||
+      (table.style.borderCollapse === "separate" &&
+        inlineSpacing !== "" &&
+        inlineSpacing !== "0px" &&
+        inlineSpacing !== "0px 0px");
+
+    if (isSummaryCardTable) {
+      table.style.setProperty("border-collapse", "separate", "important");
+      table.style.setProperty("width", "100%", "important");
+      table.style.setProperty("overflow", "visible", "important");
+      for (const cell of directCells) {
+        cell.style.setProperty("border", "1.5px solid #1e293b", "important");
+        cell.style.setProperty("padding", "8px 6px", "important");
+        cell.style.setProperty("line-height", "1.5", "important");
+        cell.style.setProperty("vertical-align", "middle", "important");
+        cell.style.setProperty("overflow", "visible", "important");
+      }
+      continue;
+    }
+
+    // Category C-1: Explicit Header / Signature Layout Tables (must stay borderless, with crisp signature top-lines)
+    const isBrandOrSignatureTable =
+      cls.includes("brand-header-block") ||
+      cls.includes("signature-section") ||
+      (!hasDirectThead &&
+        directCells.length > 0 &&
+        directCells.every((c) => {
+          const hasSideBorder =
+            hasVisibleCssBorder(c.style.borderLeft) ||
+            hasVisibleCssBorder(c.style.borderRight) ||
+            hasVisibleCssBorder(c.style.borderBottom);
+          return !hasSideBorder;
+        }) &&
+        !hasVisibleCssBorder(table.style.border) &&
+        !directRows.some((r) => hasVisibleCssBorder(r.style.borderBottom)));
+
+    if (isBrandOrSignatureTable) {
+      for (const cell of directCells) {
+        const text = (cell.textContent || "").trim();
+        if (
+          hasVisibleCssBorder(cell.style.borderTop) ||
+          /prepared by|checked|verified|authorized|signature|collected by|signatory/i.test(text)
+        ) {
+          if (hasVisibleCssBorder(cell.style.borderTop)) {
+            cell.style.setProperty("border-top", "1.5px solid #1e293b", "important");
+          }
+          cell.style.setProperty("padding-top", "6px", "important");
+          cell.style.setProperty("padding-bottom", "14px", "important");
+          cell.style.setProperty("line-height", "1.65", "important");
+          cell.style.setProperty("font-size", "10.5px", "important");
+          cell.style.setProperty("overflow", "visible", "important");
+        }
+      }
+      continue;
+    }
+
+    // Manual callout/tip boxes (no thead, custom colored cell borders): preserve tinted box borders cleanly
+    if (isInsideManual && !hasDirectThead) {
+      table.style.setProperty("border-collapse", "separate", "important");
+      table.style.setProperty("border-spacing", "0", "important");
+      for (const cell of directCells) {
+        if (!hasVisibleCssBorder(cell.style.border)) {
+          cell.style.setProperty("border", "1px solid #64748b", "important");
+        }
+        cell.style.setProperty("line-height", "1.5", "important");
+        cell.style.setProperty("overflow", "visible", "important");
+      }
+      continue;
+    }
+
+    // Category B: Bordered Data Tables (Invoices, Customer Ledger, Supplier Ledger, Collection Receipt, Handover, Reports, Manual data tables)
+    const isKnownDataTable =
+      cls.includes("pi-items-table") ||
+      cls.includes("clean-ledger-table") ||
+      cls.includes("ledger-table") ||
+      cls.includes("supplier-ledger-table") ||
+      isInsideCollection ||
+      isInsideHandover ||
+      isInsideReport ||
+      hasDirectThead ||
+      hasVisibleCssBorder(table.style.border) ||
+      directRows.some((r) => hasVisibleCssBorder(r.style.borderBottom)) ||
+      directCells.filter((c) => hasVisibleCssBorder(c.style.border)).length >= 2;
+
+    if (!isKnownDataTable) {
+      continue;
+    }
+
+    const isStrongDarkGrid =
+      cls.includes("pi-items-table") ||
+      cls.includes("clean-ledger-table") ||
+      cls.includes("ledger-table") ||
+      isInsideHandover;
+
+    const gridColor = isStrongDarkGrid ? "#1e293b" : "#475569";
+    const headerBorderColor = isStrongDarkGrid ? "#1e293b" : "#334155";
+
+    // Use border-collapse: separate + border-spacing: 0 with table top/left & cell right/bottom borders
+    // so html2canvas draws 100% of outer, inner, and bottom borders with zero collapsed-border loss!
+    table.style.setProperty("border-collapse", "separate", "important");
+    table.style.setProperty("border-spacing", "0", "important");
+    table.style.setProperty("width", "100%", "important");
+    table.style.setProperty("border-top", `1.25px solid ${headerBorderColor}`, "important");
+    table.style.setProperty("border-left", `1.25px solid ${gridColor}`, "important");
+    table.style.setProperty("border-right", "0", "important");
+    table.style.setProperty("border-bottom", "0", "important");
+    table.style.setProperty("overflow", "visible", "important");
+
+    for (const row of directRows) {
+      const rowCls = typeof row.className === "string" ? row.className : "";
+      const isTotalRow = rowCls.includes("row-total");
+      // Clear <tr> border since html2canvas ignores/misaligns <tr> borders; cells own all grid lines
+      row.style.setProperty("border", "0", "important");
+
+      const rowCells = Array.from(row.children).filter(
+        (child): child is HTMLTableCellElement =>
+          child.tagName === "TH" || child.tagName === "TD",
+      );
+
+      for (const cell of rowCells) {
+        const isHeaderCell = cell.tagName === "TH";
+        const cellBorderColor = isHeaderCell ? headerBorderColor : gridColor;
+
+        cell.style.setProperty(
+          "border-top",
+          isTotalRow ? "2px solid #0f172a" : "0",
+          "important",
+        );
+        cell.style.setProperty("border-left", "0", "important");
+        cell.style.setProperty("border-right", `1.25px solid ${cellBorderColor}`, "important");
+        cell.style.setProperty("border-bottom", `1.25px solid ${cellBorderColor}`, "important");
+        cell.style.setProperty("overflow", "visible", "important");
+        cell.style.setProperty("line-height", "1.48", "important");
+
+        const cs = frameWin ? frameWin.getComputedStyle(cell) : null;
+        const padTop = cs ? parseFloat(cs.paddingTop) || 0 : 0;
+        const padBottom = cs ? parseFloat(cs.paddingBottom) || 0 : 0;
+        if (padTop < 6) {
+          cell.style.setProperty("padding-top", "6px", "important");
+        }
+        if (padBottom < 7) {
+          cell.style.setProperty("padding-bottom", "7px", "important");
+        }
+
+        if (isHeaderCell) {
+          const curBg = cell.style.backgroundColor || "";
+          if (!curBg || curBg === "transparent" || curBg === "rgba(0, 0, 0, 0)") {
+            cell.style.setProperty("background-color", "#f1f5f9", "important");
+          }
+          cell.style.setProperty("color", "#0f172a", "important");
+          cell.style.setProperty("font-weight", "700", "important");
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Protects Bengali Taka currency symbols (`৳`, `(+৳)`, `(-৳)`, `(৳)`, `+৳`, `-৳`) inside text
+ * nodes of the PDF capture DOM so `html2canvas` never clips or distorts `৳` into `৮` and never
+ * splits currency badges across lines.
+ */
+function protectCurrencyGlyphsForHtml2Canvas(frameDoc: Document, targetNode: HTMLElement): void {
+  const walker = frameDoc.createTreeWalker(targetNode, NodeFilter.SHOW_TEXT);
+  const matchingTextNodes: Text[] = [];
+  let current = walker.nextNode();
+  while (current) {
+    const parentTag = current.parentElement?.tagName?.toUpperCase() || "";
+    if (
+      parentTag !== "STYLE" &&
+      parentTag !== "SCRIPT" &&
+      parentTag !== "SVG" &&
+      !current.parentElement?.classList.contains("pdf-taka-glyph") &&
+      current.nodeValue &&
+      current.nodeValue.includes("৳")
+    ) {
+      matchingTextNodes.push(current as Text);
+    }
+    current = walker.nextNode();
+  }
+
+  const tokenRegex = /(\([+-]?৳\)|[+-]?৳)/g;
+
+  for (const textNode of matchingTextNodes) {
+    const text = textNode.nodeValue || "";
+    const parts = text.split(tokenRegex);
+    if (parts.length <= 1) continue;
+
+    const frag = frameDoc.createDocumentFragment();
+    for (const part of parts) {
+      if (!part) continue;
+      if (part.includes("৳")) {
+        const wrapper = frameDoc.createElement("span");
+        wrapper.className = "pdf-nowrap-token";
+        const idx = part.indexOf("৳");
+        const before = part.slice(0, idx);
+        const after = part.slice(idx + 1);
+        if (before) wrapper.appendChild(frameDoc.createTextNode(before));
+        const glyph = frameDoc.createElement("span");
+        glyph.className = "pdf-taka-glyph";
+        glyph.textContent = "৳";
+        wrapper.appendChild(glyph);
+        if (after) wrapper.appendChild(frameDoc.createTextNode(after));
+        frag.appendChild(wrapper);
+      } else {
+        frag.appendChild(frameDoc.createTextNode(part));
+      }
+    }
+    textNode.parentNode?.replaceChild(frag, textNode);
+  }
+}
+
+/**
+ * Injects PDF-capture-only fonts, non-clipping layout overrides, crisp table/box borders,
+ * and Bengali Taka glyph styling into the isolated PDF iframe (zero impact on PC print or
+ * Android PrintManager).
+ */
+function prepareDocumentForHtml2CanvasPdf(frameDoc: Document, targetNode: HTMLElement): void {
+  // 1. Mirror any loaded web font links (Hind Siliguri, Anek Bangla, Inter, Yellowtail) into the isolated iframe
+  if (typeof document !== "undefined" && frameDoc.head) {
+    const fontLinks = Array.from(
+      document.head.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"][href*="fonts.googleapis.com"]'),
+    );
+    for (const link of fontLinks) {
+      const clonedLink = frameDoc.createElement("link");
+      clonedLink.rel = "stylesheet";
+      clonedLink.href = link.href;
+      frameDoc.head.appendChild(clonedLink);
+    }
+  }
+
+  // 2. Inject PDF-capture-only override CSS
+  const overrideStyle = frameDoc.createElement("style");
+  overrideStyle.id = "hamko-pdf-capture-overrides";
+  overrideStyle.textContent = `
+    html, body {
+      font-family: 'Hind Siliguri', 'Noto Sans Bengali', 'Anek Bangla', 'Inter', Roboto, Arial, Helvetica, sans-serif !important;
+      background: #ffffff !important;
+      color: #000000 !important;
+      line-height: 1.5 !important;
+      overflow: visible !important;
+      height: auto !important;
+      -webkit-font-smoothing: antialiased;
+    }
+    #hamko-standalone-print-root {
+      padding: 4px 2px 32px 2px !important;
+      overflow: visible !important;
+      height: auto !important;
+    }
+    /* Remove redundant 10mm internal side padding on ledgers since jsPDF applies page margins */
+    #print-ledger,
+    #print-supplier-ledger,
+    .ledger-pdf-container,
+    .supplier-ledger-pdf-container {
+      width: 100% !important;
+      max-width: 100% !important;
+      padding-left: 2px !important;
+      padding-right: 2px !important;
+      margin-left: 0 !important;
+      margin-right: 0 !important;
+      overflow: visible !important;
+    }
+    .pdf-container table,
+    .pdf-container th,
+    .pdf-container td,
+    .ledger-pdf-container,
+    .supplier-ledger-pdf-container {
+      font-family: 'Hind Siliguri', 'Noto Sans Bengali', 'Anek Bangla', 'Inter', Roboto, Arial, Helvetica, sans-serif !important;
+    }
+    .pi-meta-grid {
+      border: 1.25px solid #1e293b !important;
+    }
+    .pi-meta-block {
+      border-right: 1.25px solid #1e293b !important;
+    }
+    .pi-meta-block:last-child {
+      border-right: none !important;
+    }
+    .pi-sum-grand,
+    .pi-sum-net {
+      border: 1.5px solid #1e293b !important;
+      padding: 5px 8px !important;
+      line-height: 1.5 !important;
+    }
+    .pi-signatures,
+    .pi-sig-block,
+    .pi-sig-block p,
+    .signature-section,
+    .signature-section td {
+      line-height: 1.65 !important;
+      overflow: visible !important;
+    }
+    .pi-sig-block p {
+      padding-bottom: 4px !important;
+    }
+    .pdf-nowrap-token {
+      white-space: nowrap !important;
+      display: inline !important;
+    }
+    .pdf-taka-glyph {
+      font-family: 'Noto Sans Bengali', 'Hind Siliguri', 'Anek Bangla', sans-serif !important;
+      font-weight: inherit !important;
+      line-height: 1.65 !important;
+      display: inline !important;
+      letter-spacing: 0 !important;
+    }
+    .digital-signature-font {
+      font-family: 'Yellowtail', 'Dancing Script', 'Caveat', cursive !important;
+      line-height: 1.3 !important;
+      padding-bottom: 4px !important;
+      overflow: visible !important;
+    }
+  `;
+  if (frameDoc.head) {
+    frameDoc.head.appendChild(overrideStyle);
+  }
+
+  // 3. Convert bordered data tables to non-overlapping crisp grids & guard signatures/boxes
+  normalizeTablesAndBoxesForHtml2Canvas(frameDoc, targetNode);
+
+  // 4. Protect Taka symbols & currency tokens against line breaks and glyph distortion
+  protectCurrencyGlyphsForHtml2Canvas(frameDoc, targetNode);
+}
+
+/**
  * Renders a standalone pure-Hex HTML document to A4 PDF bytes inside a completely isolated
  * off-screen `<iframe>` so Tailwind v4 `oklch()` / `color-mix()` stylesheets from the main
- * window can NEVER cause `html2canvas` ("Attempting to parse an unsupported color function") crashes.
+ * window can NEVER cause `html2canvas` ("Attempting to parse an unsupported color function") crashes,
+ * and applies PDF-capture-only table border, box border, and Bengali/Taka glyph hardening.
  */
 async function renderHtmlToPdfBytes(
   standaloneHtml: string,
@@ -770,7 +1198,7 @@ async function renderHtmlToPdfBytes(
     "left: -12000px",
     "top: 0",
     `width: ${stageWidthPx}px`,
-    "height: 1123px",
+    "height: 1400px",
     "border: 0",
     "background: #ffffff",
     "z-index: -9999",
@@ -788,30 +1216,51 @@ async function renderHtmlToPdfBytes(
     frameDoc.write(standaloneHtml);
     frameDoc.close();
 
-    if ((frameDoc as any).fonts?.ready) {
-      await Promise.race([
-        (frameDoc as any).fonts.ready.catch(() => null),
-        new Promise((resolve) => setTimeout(resolve, 1200)),
-      ]);
-    }
-    await waitForImagesLoaded(frameDoc.body, 2500);
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-
     const targetNode =
       frameDoc.getElementById("hamko-standalone-print-root") ||
       frameDoc.getElementById("manual-a4-root") ||
       frameDoc.body;
 
+    // Apply PDF-capture-only crisp table borders, box borders, non-clipping wrappers & Bengali/Taka protection
+    prepareDocumentForHtml2CanvasPdf(frameDoc, targetNode);
+
+    if ((frameDoc as any).fonts?.ready) {
+      await Promise.race([
+        (frameDoc as any).fonts.ready.catch(() => null),
+        new Promise((resolve) => setTimeout(resolve, 1500)),
+      ]);
+    }
+    await waitForImagesLoaded(frameDoc.body, 2500);
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+
+    // Expand iframe height dynamically to encompass the entire document so bottom borders & signatures never clip
+    const fullHeight = Math.max(
+      1123,
+      frameDoc.documentElement?.scrollHeight || 0,
+      frameDoc.body?.scrollHeight || 0,
+      targetNode.scrollHeight || 0,
+    ) + 160;
+    iframe.style.height = `${fullHeight}px`;
+
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+
+    // Use high-DPI lossless PNG for crisp 1px borders, Taka glyphs, and text descenders
+    // (cap scale at 2 for very tall multi-page manuals to prevent Android WebView canvas OOM)
+    const renderScale = fullHeight > 5000 ? 2 : 2.5;
+
     const arrayBuf = (await html2pdf()
       .set({
         margin: [8, 8, 8, 8],
         filename: "document.pdf",
-        image: { type: "jpeg", quality: 0.96 },
+        image: { type: "png", quality: 1 },
         html2canvas: {
-          scale: 2,
+          scale: renderScale,
           useCORS: true,
           backgroundColor: "#ffffff",
           windowWidth: stageWidthPx,
+          windowHeight: fullHeight,
           scrollX: 0,
           scrollY: 0,
         },
