@@ -50,11 +50,15 @@
         </provider>
     </application>
 
-    <!-- Package visibility for Android 11+ native APK installer intent -->
+    <!-- Package visibility for Android 11+ native APK installer & PDF viewer intents -->
     <queries>
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:mimeType="application/vnd.android.package-archive" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="application/pdf" />
         </intent>
     </queries>
 

@@ -1,6 +1,6 @@
 import * as XLSX from "xlsx";
 import html2pdf from "html2pdf.js";
-import { Capacitor } from "@capacitor/core";
+import { Capacitor, registerPlugin } from "@capacitor/core";
 import { Filesystem, Directory } from "@capacitor/filesystem";
 import { Share } from "@capacitor/share";
 import { toast } from "sonner";
@@ -9,6 +9,60 @@ import { sanitizeFormulaInput } from "@/lib/utils";
 const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const PDF_MIME = "application/pdf";
 const JSON_MIME = "application/json";
+
+export interface SavedNativePdfResult {
+  savedToDownloads: boolean;
+  contentUri: string;
+  cacheFileUri: string;
+  displayPath: string;
+  filename: string;
+  sizeBytes: number;
+}
+
+interface NativePrintPluginInterface {
+  printHtml(options: {
+    html: string;
+    jobName?: string;
+    orientation?: "portrait" | "landscape";
+    baseUrl?: string;
+  }): Promise<{ started: boolean; jobName: string }>;
+  savePdfToDownloads(options: {
+    filename: string;
+    base64Data: string;
+    mimeType?: string;
+  }): Promise<SavedNativePdfResult>;
+  openPdf(options: {
+    contentUri?: string;
+    cacheFileUri?: string;
+    mimeType?: string;
+  }): Promise<{ opened: boolean }>;
+}
+
+const NativePrint = registerPlugin<NativePrintPluginInterface>("NativePrint");
+
+export interface PrintActionRequest {
+  id: string;
+  title: string;
+  filename: string;
+  orientation: "portrait" | "landscape";
+  html: string;
+  resolve: () => void;
+}
+
+type PrintActionPresenter = (request: PrintActionRequest) => void;
+let activePrintActionPresenter: PrintActionPresenter | null = null;
+
+/**
+ * Registers the global mobile Print Action Popup presenter (mounted once in App.tsx).
+ */
+export function registerPrintActionPresenter(presenter: PrintActionPresenter): () => void {
+  activePrintActionPresenter = presenter;
+  return () => {
+    if (activePrintActionPresenter === presenter) {
+      activePrintActionPresenter = null;
+    }
+  };
+}
 
 /**
  * Detects whether the app is running inside a native Capacitor WebView (Android / iOS).
@@ -23,6 +77,21 @@ export function isCapacitorNative(): boolean {
       return true;
     }
     return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Checks whether our custom native Android NativePrint plugin is registered and available.
+ */
+export function isNativePrintAvailable(): boolean {
+  try {
+    return (
+      isCapacitorNative() &&
+      Capacitor.getPlatform() === "android" &&
+      Capacitor.isPluginAvailable("NativePrint")
+    );
   } catch {
     return false;
   }
@@ -85,6 +154,692 @@ function isUserShareCancelError(err: unknown): boolean {
   );
 }
 
+function escapeHtml(text: string): string {
+  return String(text || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+// =============================================================================
+// Pure-sRGB Color Normalization & Local Image Inlining (eliminates Tailwind v4
+// oklch() / oklab() / color-mix() crashes in html2canvas / html2pdf.js)
+// =============================================================================
+
+let colorNormalizerCtx: CanvasRenderingContext2D | null | undefined;
+const colorCache = new Map<string, string>();
+const localImageDataUriCache = new Map<string, string>();
+
+function getColorNormalizerContext(): CanvasRenderingContext2D | null {
+  if (colorNormalizerCtx !== undefined) return colorNormalizerCtx;
+  if (typeof document === "undefined") {
+    colorNormalizerCtx = null;
+    return null;
+  }
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = 1;
+    canvas.height = 1;
+    colorNormalizerCtx = canvas.getContext("2d", { willReadFrequently: true });
+  } catch {
+    colorNormalizerCtx = null;
+  }
+  return colorNormalizerCtx;
+}
+
+/**
+ * Resolves any modern CSS color (including Tailwind v4 `oklch()`, `oklab()`, `color-mix()`)
+ * into a safe sRGB `rgb(...)` / `rgba(...)` string that html2canvas and WebView always parse cleanly.
+ */
+function toSafeRgbColor(rawColor: string | null | undefined, fallback = "#000000"): string {
+  if (!rawColor) return fallback;
+  const trimmed = rawColor.trim();
+  if (!trimmed) return fallback;
+  if (
+    trimmed === "transparent" ||
+    trimmed === "none" ||
+    trimmed === "inherit" ||
+    trimmed === "currentcolor" ||
+    trimmed === "currentColor"
+  ) {
+    return trimmed;
+  }
+  if (/^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^rgba?\(\s*\d+(\.\d+)?\s*,\s*\d+(\.\d+)?\s*,\s*\d+(\.\d+)?(\s*,\s*[\d.]+)?\s*\)$/i.test(trimmed)) {
+    return trimmed;
+  }
+
+  const cached = colorCache.get(trimmed);
+  if (cached) return cached;
+
+  const ctx = getColorNormalizerContext();
+  if (!ctx) {
+    return /(oklch|oklab|color-mix|lab\(|lch\()/i.test(trimmed) ? fallback : trimmed;
+  }
+
+  try {
+    ctx.clearRect(0, 0, 1, 1);
+    ctx.fillStyle = "rgba(0, 0, 0, 0)";
+    ctx.fillStyle = trimmed;
+    ctx.fillRect(0, 0, 1, 1);
+    const data = ctx.getImageData(0, 0, 1, 1).data;
+    const [r, g, b, a] = data;
+    const normalized =
+      a === 0
+        ? "transparent"
+        : a === 255
+        ? `rgb(${r}, ${g}, ${b})`
+        : `rgba(${r}, ${g}, ${b}, ${(a / 255).toFixed(3)})`;
+    colorCache.set(trimmed, normalized);
+    return normalized;
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Scrubs unsupported Tailwind v4 color functions from an inline CSS string.
+ */
+function scrubUnsupportedCssColors(cssText: string): string {
+  if (!cssText || !/(oklch|oklab|color-mix|\blab\(|\blch\()/i.test(cssText)) {
+    return cssText;
+  }
+  // Replace nested/simple unsupported color expressions with safe neutral hex/rgb fallbacks
+  return cssText.replace(/(?:oklch|oklab|color-mix|lab|lch)\([^;{}]*\)/gi, (match) => {
+    return toSafeRgbColor(match, "#334155");
+  });
+}
+
+async function fetchLocalImageAsDataUri(src: string): Promise<string | null> {
+  if (!src || src.startsWith("data:") || src.startsWith("blob:")) return src;
+  const cached = localImageDataUriCache.get(src);
+  if (cached) return cached;
+
+  try {
+    const resolvedUrl = new URL(src, window.location.origin);
+    if (resolvedUrl.origin !== window.location.origin) {
+      return null;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1500);
+    try {
+      const res = await fetch(resolvedUrl.toString(), { signal: controller.signal });
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      const dataUri = await new Promise<string | null>((resolve) => {
+        const reader = new FileReader();
+        reader.onloadend = () => resolve(typeof reader.result === "string" ? reader.result : null);
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(blob);
+      });
+      if (dataUri) {
+        localImageDataUriCache.set(src, dataUri);
+      }
+      return dataUri;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
+async function inlineCloneImages(cloneRoot: HTMLElement): Promise<void> {
+  const imgs = Array.from(cloneRoot.querySelectorAll("img"));
+  if (imgs.length === 0) return;
+
+  await Promise.all(
+    imgs.map(async (img) => {
+      const rawSrc = img.getAttribute("src") || "";
+      if (!rawSrc || rawSrc.startsWith("data:")) return;
+      let dataUri = await fetchLocalImageAsDataUri(rawSrc);
+      if (!dataUri && rawSrc === "/logo.png") {
+        dataUri = await fetchLocalImageAsDataUri("/Hamko.png");
+      }
+      if (dataUri) {
+        img.setAttribute("src", dataUri);
+      }
+    }),
+  );
+}
+
+/**
+ * Copies safe computed layout & sRGB color styles from a visible on-screen Tailwind element
+ * onto its detached clone so Reports/Handover cards render accurately inside a pure-Hex document
+ * without relying on Tailwind v4 `oklch()` / `color-mix()` stylesheets.
+ */
+function bakeVisibleComputedStyles(origRoot: HTMLElement, cloneRoot: HTMLElement): void {
+  const origElements = [origRoot, ...Array.from(origRoot.querySelectorAll("*"))];
+  const cloneElements = [cloneRoot, ...Array.from(cloneRoot.querySelectorAll("*"))];
+
+  if (origElements.length !== cloneElements.length) {
+    return;
+  }
+
+  for (let i = 0; i < origElements.length; i++) {
+    const orig = origElements[i];
+    const clone = cloneElements[i];
+
+    // Handle SVG charts & QR icons
+    if (orig instanceof SVGElement && clone instanceof SVGElement) {
+      const cs = window.getComputedStyle(orig);
+      if (orig.tagName.toLowerCase() === "svg") {
+        const rect = orig.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          clone.setAttribute("width", String(Math.round(rect.width)));
+          clone.setAttribute("height", String(Math.round(rect.height)));
+          clone.style.maxWidth = "100%";
+        }
+      }
+      if (cs.fill && cs.fill !== "none") {
+        clone.style.fill = toSafeRgbColor(cs.fill, "#111827");
+      }
+      if (cs.stroke && cs.stroke !== "none") {
+        clone.style.stroke = toSafeRgbColor(cs.stroke, "#111827");
+      }
+      continue;
+    }
+
+    if (!(orig instanceof HTMLElement) || !(clone instanceof HTMLElement)) {
+      continue;
+    }
+
+    const cs = window.getComputedStyle(orig);
+    if (cs.display === "none") continue;
+
+    // Preserve layout & typography structure for Tailwind-styled cards/tables
+    if (!clone.style.display && cs.display && cs.display !== "inline") {
+      clone.style.display = cs.display;
+    }
+    if (cs.display === "flex" || cs.display === "inline-flex") {
+      if (!clone.style.flexDirection) clone.style.flexDirection = cs.flexDirection;
+      if (!clone.style.justifyContent) clone.style.justifyContent = cs.justifyContent;
+      if (!clone.style.alignItems) clone.style.alignItems = cs.alignItems;
+      if (!clone.style.flexWrap) clone.style.flexWrap = cs.flexWrap;
+      if (!clone.style.gap && cs.gap && cs.gap !== "normal") clone.style.gap = cs.gap;
+    } else if (cs.display === "grid" || cs.display === "inline-grid") {
+      if (!clone.style.gridTemplateColumns && cs.gridTemplateColumns && cs.gridTemplateColumns !== "none") {
+        clone.style.gridTemplateColumns = cs.gridTemplateColumns;
+      }
+      if (!clone.style.gap && cs.gap && cs.gap !== "normal") clone.style.gap = cs.gap;
+    }
+
+    if (!clone.style.padding && cs.padding && cs.padding !== "0px") {
+      clone.style.padding = cs.padding;
+    }
+    if (!clone.style.margin && cs.margin && cs.margin !== "0px") {
+      clone.style.margin = cs.margin;
+    }
+    if (!clone.style.fontSize && cs.fontSize) {
+      clone.style.fontSize = cs.fontSize;
+    }
+    if (!clone.style.fontWeight && cs.fontWeight) {
+      clone.style.fontWeight = cs.fontWeight;
+    }
+    if (!clone.style.textAlign && cs.textAlign) {
+      clone.style.textAlign = cs.textAlign;
+    }
+    if (!clone.style.borderRadius && cs.borderRadius && cs.borderRadius !== "0px") {
+      clone.style.borderRadius = cs.borderRadius;
+    }
+
+    // Force readable light-mode colors converted strictly to sRGB
+    const bg = toSafeRgbColor(cs.backgroundColor, "transparent");
+    if (bg !== "transparent" && bg !== "rgba(0, 0, 0, 0)") {
+      // Avoid dark-theme black backgrounds on white paper printouts
+      const rgbMatch = bg.match(/^rgb\((\d+),\s*(\d+),\s*(\d+)\)$/);
+      const isDarkCardBg =
+        rgbMatch &&
+        Number(rgbMatch[1]) < 45 &&
+        Number(rgbMatch[2]) < 55 &&
+        Number(rgbMatch[3]) < 70 &&
+        !orig.classList.contains("bg-primary") &&
+        !orig.classList.contains("collection-badge");
+      clone.style.backgroundColor = isDarkCardBg ? "#ffffff" : bg;
+    }
+
+    const fg = toSafeRgbColor(cs.color, "#000000");
+    const fgMatch = fg.match(/^rgb\((\d+),\s*(\d+),\s*(\d+)\)$/);
+    const isNearWhiteText =
+      fgMatch &&
+      Number(fgMatch[1]) > 225 &&
+      Number(fgMatch[2]) > 225 &&
+      Number(fgMatch[3]) > 225 &&
+      !orig.closest(".collection-badge") &&
+      !orig.closest(".bg-primary") &&
+      !orig.classList.contains("bg-primary");
+    clone.style.color = isNearWhiteText ? "#111827" : fg;
+
+    if (cs.borderTopWidth && cs.borderTopWidth !== "0px" && cs.borderTopStyle !== "none") {
+      clone.style.borderTop = `${cs.borderTopWidth} ${cs.borderTopStyle} ${toSafeRgbColor(cs.borderTopColor, "#cbd5e1")}`;
+    }
+    if (cs.borderRightWidth && cs.borderRightWidth !== "0px" && cs.borderRightStyle !== "none") {
+      clone.style.borderRight = `${cs.borderRightWidth} ${cs.borderRightStyle} ${toSafeRgbColor(cs.borderRightColor, "#cbd5e1")}`;
+    }
+    if (cs.borderBottomWidth && cs.borderBottomWidth !== "0px" && cs.borderBottomStyle !== "none") {
+      clone.style.borderBottom = `${cs.borderBottomWidth} ${cs.borderBottomStyle} ${toSafeRgbColor(cs.borderBottomColor, "#cbd5e1")}`;
+    }
+    if (cs.borderLeftWidth && cs.borderLeftWidth !== "0px" && cs.borderLeftStyle !== "none") {
+      clone.style.borderLeft = `${cs.borderLeftWidth} ${cs.borderLeftStyle} ${toSafeRgbColor(cs.borderLeftColor, "#cbd5e1")}`;
+    }
+  }
+}
+
+/**
+ * Pure-Hex A4 print CSS matching `src/styles.css` print templates without any Tailwind v4
+ * `oklch()` / `oklab()` / `color-mix()` declarations.
+ */
+function buildStandalonePureHexPrintCss(orientation: "portrait" | "landscape"): string {
+  return `
+    @page {
+      size: A4 ${orientation};
+      margin: 10mm 12mm 10mm 12mm;
+    }
+    * {
+      box-sizing: border-box;
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #ffffff !important;
+      color: #000000 !important;
+      font-family: Arial, Helvetica, 'Noto Sans Bengali', 'Hind Siliguri', sans-serif;
+      font-size: 12px;
+      line-height: 1.35;
+      width: 100%;
+    }
+    #hamko-standalone-print-root {
+      width: 100%;
+      max-width: 100%;
+      margin: 0 auto;
+      padding: 4px 2px;
+      background: #ffffff;
+      color: #000000;
+    }
+    .no-print, button, [data-bolt] {
+      display: none !important;
+    }
+    img {
+      max-width: 100%;
+      height: auto;
+    }
+    hr, .pi-header-divider {
+      border: none;
+      border-top: 2px solid #000000 !important;
+      margin: 8px 0;
+      width: 100%;
+      opacity: 1;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    thead {
+      display: table-header-group;
+    }
+    tr {
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    .print-invoice-root,
+    .pdf-container,
+    .print-container,
+    .ledger-pdf-container {
+      display: block !important;
+      visibility: visible !important;
+      width: 100% !important;
+      max-width: 100% !important;
+      margin: 0 auto !important;
+      background: #ffffff !important;
+      color: #000000 !important;
+      font-family: Arial, Helvetica, 'Noto Sans Bengali', sans-serif !important;
+    }
+    .pi-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      width: 100%;
+      margin-bottom: 6px;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    .pi-logo {
+      height: 40px;
+      max-height: 40px;
+      width: auto;
+      object-fit: contain;
+      display: block;
+    }
+    .pi-title {
+      font-family: Georgia, 'Times New Roman', Times, serif !important;
+      font-size: 18px;
+      font-weight: 700;
+      color: #000000;
+      margin: 0 0 2px 0;
+      line-height: 1.2;
+      text-align: center;
+    }
+    .pi-subtitle {
+      font-family: Arial, Helvetica, sans-serif !important;
+      font-size: 12px;
+      font-weight: 500;
+      color: #333333;
+      margin: 0;
+      line-height: 1.2;
+      text-align: center;
+    }
+    .pi-meta-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      border: 1px solid #000000;
+      margin: 8px 0;
+      width: 100%;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    .pi-meta-block {
+      padding: 6px 10px;
+      border-right: 1px solid #000000;
+    }
+    .pi-meta-block:last-child {
+      border-right: none;
+    }
+    .pi-meta-row {
+      display: flex;
+      font-size: 11.5px;
+      padding: 1px 0;
+      gap: 6px;
+    }
+    .pi-meta-label {
+      font-weight: 700;
+      min-width: 80px;
+    }
+    .pi-barcode {
+      display: flex;
+      align-items: flex-end;
+      height: 22px;
+      max-height: 22px;
+      overflow: hidden;
+      margin: 2px 0;
+    }
+    .pi-bar {
+      display: inline-block;
+      height: 22px;
+    }
+    .pi-items-table {
+      width: 100%;
+      border-collapse: collapse;
+      border: 1.5px solid #000000;
+      margin-bottom: 4px;
+    }
+    .pi-items-table th {
+      border: 1px solid #000000;
+      background: #f0f0f0;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 5px 6px;
+      text-align: center;
+      color: #000000;
+    }
+    .pi-items-table td {
+      border: 1px solid #000000;
+      font-size: 11.5px;
+      padding: 4px 6px;
+      color: #000000;
+    }
+    .pi-col-sr { width: 46px; text-align: center; }
+    .pi-col-desc { text-align: left; }
+    .pi-col-qty { width: 58px; text-align: center; }
+    .pi-col-rate { width: 80px; text-align: right; }
+    .pi-col-amount { width: 92px; text-align: right; }
+    .pi-tier-tag { font-size: 10.5px; color: #555555; margin-left: 4px; }
+    .pi-empty-row td { height: 14px; }
+    .pi-summary {
+      display: flex;
+      justify-content: space-between;
+      margin-bottom: 6px;
+      gap: 8px;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    .pi-summary-left { flex: 1; }
+    .pi-summary-qty { font-size: 13px; font-weight: 700; padding: 2px 0; }
+    .pi-summary-right { flex: 1; max-width: 280px; }
+    .pi-sum-row {
+      display: flex;
+      justify-content: space-between;
+      font-size: 13px;
+      font-weight: 700;
+      padding: 4px 6px;
+      border-bottom: 1px dotted #999999;
+    }
+    .pi-sum-grand {
+      font-weight: 700;
+      font-size: 13px;
+      border: 1.5px solid #000000;
+      padding: 4px 6px;
+      margin-top: 2px;
+      background: #f5f5f5;
+    }
+    .pi-sum-net {
+      font-weight: 700;
+      font-size: 13px;
+      border: 1.5px solid #000000;
+      padding: 4px 6px;
+      margin-top: 2px;
+      background: #e8e8e8;
+    }
+    .pi-signatures, .signature-section, .ledger-signature-footer {
+      display: flex;
+      justify-content: space-between;
+      margin-top: 14px;
+      padding-top: 4px;
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    .pi-sig-block p { font-size: 11.5px; margin: 6px 0; }
+    .pi-sig-right { text-align: right; }
+    .ledger-table, .clean-ledger-table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    .ledger-table th, .ledger-table td,
+    .clean-ledger-table th, .clean-ledger-table td {
+      border: 1px solid #000000;
+      padding: 5px 7px;
+      font-size: 10.5px;
+      vertical-align: top;
+      word-break: break-word;
+    }
+    .ledger-table th, .clean-ledger-table th {
+      background: #f2f2f2;
+      font-weight: 700;
+    }
+    .collection-badge, .collection-badge * {
+      background-color: #059669 !important;
+      color: #ffffff !important;
+    }
+    .font-bold, strong, b { font-weight: 700; }
+    .font-semibold { font-weight: 600; }
+    .font-mono { font-family: 'Courier New', Courier, monospace; }
+    .text-right { text-align: right; }
+    .text-center { text-align: center; }
+    .text-left { text-align: left; }
+    .uppercase { text-transform: uppercase; }
+    .space-y-4 > * + * { margin-top: 12px; }
+    .space-y-3 > * + * { margin-top: 9px; }
+    .space-y-2 > * + * { margin-top: 6px; }
+  `;
+}
+
+/**
+ * Converts a target DOM element (hidden print portal OR visible Tailwind report/slip)
+ * into a self-contained pure-Hex HTML document free of Tailwind v4 `oklch()` / `color-mix()`.
+ */
+export async function buildStandalonePrintableHtml(
+  sourceEl: HTMLElement,
+  options?: {
+    title?: string;
+    orientation?: "portrait" | "landscape";
+  },
+): Promise<string> {
+  const orientation = options?.orientation || "portrait";
+  const docTitle = options?.title || "Hamko ERP Document";
+
+  const isSourceVisible =
+    typeof window !== "undefined" &&
+    window.getComputedStyle(sourceEl).display !== "none" &&
+    !sourceEl.classList.contains("hidden");
+
+  const clone = sourceEl.cloneNode(true) as HTMLElement;
+
+  // For visible Tailwind-styled containers (e.g., #report-content), bake sRGB computed styles BEFORE removing buttons/classes
+  if (isSourceVisible) {
+    bakeVisibleComputedStyles(sourceEl, clone);
+  }
+
+  // Strip interactive controls, hidden utility guards, and scripts
+  clone.classList.remove("hidden", "print:block");
+  clone.style.display = "block";
+  clone.style.visibility = "visible";
+  clone.style.position = "static";
+  clone.style.width = "100%";
+  clone.style.maxWidth = "100%";
+  clone.style.backgroundColor = "#ffffff";
+  if (!isSourceVisible) {
+    clone.style.color = "#000000";
+  }
+
+  clone.querySelectorAll(".no-print, button, script, iframe").forEach((node) => {
+    node.remove();
+  });
+
+  clone.querySelectorAll(".hidden").forEach((el) => {
+    if (el.classList.contains("print:block") || el.classList.contains("print-container")) {
+      el.classList.remove("hidden");
+      (el as HTMLElement).style.display = "block";
+    }
+  });
+
+  // Scrub any inline oklch() / oklab() / color-mix() tokens from the entire cloned subtree
+  const allCloned = [clone, ...Array.from(clone.querySelectorAll("*"))];
+  for (const node of allCloned) {
+    const rawStyle = node.getAttribute("style");
+    if (rawStyle && /(oklch|oklab|color-mix|\blab\(|\blch\()/i.test(rawStyle)) {
+      node.setAttribute("style", scrubUnsupportedCssColors(rawStyle));
+    }
+  }
+
+  // Inline local logos/images as base64 data URIs so Android PrintManager & iframe always render them
+  await inlineCloneImages(clone);
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escapeHtml(docTitle)}</title>
+  <style>${buildStandalonePureHexPrintCss(orientation)}</style>
+</head>
+<body>
+  <div id="hamko-standalone-print-root">${clone.outerHTML}</div>
+</body>
+</html>`;
+}
+
+/**
+ * Renders a standalone pure-Hex HTML document to A4 PDF bytes inside a completely isolated
+ * off-screen `<iframe>` so Tailwind v4 `oklch()` / `color-mix()` stylesheets from the main
+ * window can NEVER cause `html2canvas` ("Attempting to parse an unsupported color function") crashes.
+ */
+async function renderHtmlToPdfBytes(
+  standaloneHtml: string,
+  orientation: "portrait" | "landscape" = "portrait",
+): Promise<Uint8Array> {
+  const stageWidthPx = orientation === "landscape" ? 1122 : 794;
+  const iframe = document.createElement("iframe");
+  iframe.setAttribute("aria-hidden", "true");
+  iframe.style.cssText = [
+    "position: fixed",
+    "left: -12000px",
+    "top: 0",
+    `width: ${stageWidthPx}px`,
+    "height: 1123px",
+    "border: 0",
+    "background: #ffffff",
+    "z-index: -9999",
+    "pointer-events: none",
+  ].join(";");
+  document.body.appendChild(iframe);
+
+  try {
+    const frameDoc = iframe.contentDocument || iframe.contentWindow?.document;
+    if (!frameDoc) {
+      throw new Error("Could not initialize isolated PDF render frame");
+    }
+
+    frameDoc.open();
+    frameDoc.write(standaloneHtml);
+    frameDoc.close();
+
+    if ((frameDoc as any).fonts?.ready) {
+      await Promise.race([
+        (frameDoc as any).fonts.ready.catch(() => null),
+        new Promise((resolve) => setTimeout(resolve, 1200)),
+      ]);
+    }
+    await waitForImagesLoaded(frameDoc.body, 2500);
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+
+    const targetNode =
+      frameDoc.getElementById("hamko-standalone-print-root") ||
+      frameDoc.getElementById("manual-a4-root") ||
+      frameDoc.body;
+
+    const arrayBuf = (await html2pdf()
+      .set({
+        margin: [8, 8, 8, 8],
+        filename: "document.pdf",
+        image: { type: "jpeg", quality: 0.96 },
+        html2canvas: {
+          scale: 2,
+          useCORS: true,
+          backgroundColor: "#ffffff",
+          windowWidth: stageWidthPx,
+          scrollX: 0,
+          scrollY: 0,
+        },
+        jsPDF: { unit: "mm", format: "a4", orientation },
+        pagebreak: { mode: ["css", "legacy"] },
+      } as any)
+      .from(targetNode)
+      .outputPdf("arraybuffer")) as ArrayBuffer;
+
+    return new Uint8Array(arrayBuf);
+  } finally {
+    if (iframe.parentNode) {
+      iframe.parentNode.removeChild(iframe);
+    }
+  }
+}
+
+/**
+ * Clones a target DOM element into an isolated pure-Hex HTML document and renders A4 PDF bytes.
+ */
+async function renderElementToPdfBytes(
+  sourceEl: HTMLElement,
+  orientation: "portrait" | "landscape" = "portrait",
+): Promise<Uint8Array> {
+  const standaloneHtml = await buildStandalonePrintableHtml(sourceEl, { orientation });
+  return renderHtmlToPdfBytes(standaloneHtml, orientation);
+}
+
 function triggerBrowserDownload(
   blob: Blob,
   filename: string,
@@ -136,9 +891,161 @@ function triggerBrowserDownload(
 }
 
 /**
+ * Launches Android's native PrintManager dialog for a pure-Hex standalone HTML document.
+ */
+export async function executeNativePrintHtml(
+  html: string,
+  title: string,
+  orientation: "portrait" | "landscape" = "portrait",
+): Promise<void> {
+  if (!isNativePrintAvailable()) {
+    throw new Error("Native Android print service is unavailable on this app build");
+  }
+  const baseUrl = typeof window !== "undefined" ? `${window.location.origin}/` : "https://localhost/";
+  const res = await NativePrint.printHtml({
+    html,
+    jobName: title || "Hamko_ERP_Document",
+    orientation,
+    baseUrl,
+  });
+  if (!res?.started) {
+    throw new Error("Android print dialog failed to start");
+  }
+}
+
+/**
+ * Generates an A4 PDF from standalone pure-Hex HTML and saves it directly to Android
+ * `Downloads/HamkoERP/` via MediaStore.Downloads (plus cache copy for instant Open/Share).
+ */
+export async function executeNativeDownloadPdf(
+  html: string,
+  filename: string,
+  orientation: "portrait" | "landscape" = "portrait",
+  title?: string,
+): Promise<SavedNativePdfResult> {
+  const safeFilename = sanitizeFileName(filename, ".pdf");
+  const pdfBytes = await renderHtmlToPdfBytes(html, orientation);
+  const base64Data = uint8ArrayToBase64(pdfBytes);
+
+  if (isNativePrintAvailable()) {
+    return await NativePrint.savePdfToDownloads({
+      filename: safeFilename,
+      base64Data,
+      mimeType: PDF_MIME,
+    });
+  }
+
+  // Fallback for older native builds without NativePrintPlugin
+  const cacheWrite = await Filesystem.writeFile({
+    path: safeFilename,
+    data: base64Data,
+    directory: Directory.Cache,
+    recursive: true,
+  });
+
+  let savedToDocs = false;
+  try {
+    await Filesystem.writeFile({
+      path: `HamkoERP/${safeFilename}`,
+      data: base64Data,
+      directory: Directory.Documents,
+      recursive: true,
+    });
+    savedToDocs = true;
+  } catch {
+    // Scoped storage fallback
+  }
+
+  try {
+    await Share.share({
+      title: title || safeFilename,
+      text: safeFilename,
+      files: [cacheWrite.uri],
+      dialogTitle: `Save or Share ${safeFilename}`,
+    });
+  } catch (err) {
+    if (!isUserShareCancelError(err)) {
+      console.warn("[Export] Legacy share notice:", err);
+    }
+  }
+
+  return {
+    savedToDownloads: savedToDocs,
+    contentUri: "",
+    cacheFileUri: cacheWrite.uri,
+    displayPath: savedToDocs ? `Documents/HamkoERP/${safeFilename}` : safeFilename,
+    filename: safeFilename,
+    sizeBytes: pdfBytes.length,
+  };
+}
+
+/**
+ * Opens a saved native PDF using Android's default PDF viewer, falling back to Share sheet if none exists.
+ */
+export async function openSavedNativePdf(
+  saved: SavedNativePdfResult,
+  title?: string,
+): Promise<void> {
+  if (isNativePrintAvailable()) {
+    try {
+      await NativePrint.openPdf({
+        contentUri: saved.contentUri,
+        cacheFileUri: saved.cacheFileUri,
+        mimeType: PDF_MIME,
+      });
+      return;
+    } catch (err: any) {
+      const code = String(err?.code || "");
+      if (code !== "NO_PDF_VIEWER") {
+        console.warn("[Export] Native openPdf notice, trying Share:", err);
+      }
+    }
+  }
+  await shareSavedNativePdf(saved, title);
+}
+
+/**
+ * Opens Android's native Share sheet for a saved PDF file.
+ */
+export async function shareSavedNativePdf(
+  saved: SavedNativePdfResult,
+  title?: string,
+): Promise<void> {
+  const fileUri = saved.cacheFileUri || saved.contentUri;
+  if (!fileUri) {
+    toast.error("PDF file path is unavailable to share");
+    return;
+  }
+  try {
+    await Share.share({
+      title: title || saved.filename,
+      text: saved.filename,
+      files: [fileUri],
+      dialogTitle: `Share ${saved.filename}`,
+    });
+  } catch (err) {
+    if (!isUserShareCancelError(err)) {
+      try {
+        await Share.share({
+          title: title || saved.filename,
+          text: saved.filename,
+          url: fileUri,
+          dialogTitle: `Share ${saved.filename}`,
+        });
+      } catch (fallbackErr) {
+        if (!isUserShareCancelError(fallbackErr)) {
+          toast.error("Unable to open Share sheet for this PDF");
+        }
+      }
+    }
+  }
+}
+
+/**
  * Unified cross-platform binary file exporter:
- * - On Capacitor Native (`Capacitor.isNativePlatform()`): writes to `Directory.Cache` (and `Directory.Documents`
- *   best-effort) via `@capacitor/filesystem`, then opens the native OS share/open/print sheet via `@capacitor/share`.
+ * - On Capacitor Native (`Capacitor.isNativePlatform()`): for PDFs with NativePrint available, saves directly
+ *   to `Downloads/HamkoERP/` via MediaStore.Downloads and notifies with Open/Share actions; for other binaries
+ *   (Excel/JSON), writes via `@capacitor/filesystem` and opens native OS Share sheet via `@capacitor/share`.
  * - On Mobile Web Browsers: attempts Web Share API Level 2 (`navigator.share({ files })`) when supported,
  *   gracefully falling back to PDF viewer tab / Blob download + fresh-gesture toast action.
  * - On Desktop Browsers: triggers immediate `<a download>` file save.
@@ -156,7 +1063,25 @@ export async function saveOrShareBinaryFile(
   if (Capacitor.isNativePlatform() || isCapacitorNative()) {
     const base64Data = uint8ArrayToBase64(bytes);
 
-    // 1. Write to Directory.Cache (always permitted on Android 10–15 & iOS without storage permission prompts)
+    if (mimeType === PDF_MIME && isNativePrintAvailable()) {
+      const saved = await NativePrint.savePdfToDownloads({
+        filename: sanitizeFileName(filename, ".pdf"),
+        base64Data,
+        mimeType: PDF_MIME,
+      });
+      toast.success(`PDF saved: ${saved.displayPath}`, {
+        duration: 8000,
+        action: {
+          label: "Open / Share",
+          onClick: () => {
+            void openSavedNativePdf(saved, options?.title || saved.filename);
+          },
+        },
+      });
+      return;
+    }
+
+    // 1. Write to Directory.Cache (always permitted on Android 10–16 & iOS without storage permission prompts)
     const cacheWrite = await Filesystem.writeFile({
       path: filename,
       data: base64Data,
@@ -176,7 +1101,7 @@ export async function saveOrShareBinaryFile(
       // Scoped storage on certain Android versions may restrict public Documents; Cache URI handles Share cleanly
     }
 
-    // 3. Launch native Share / Open / Print sheet
+    // 3. Launch native Share / Open sheet
     try {
       const canShareRes = await Share.canShare().catch(() => ({ value: true }));
       if (canShareRes.value) {
@@ -333,154 +1258,6 @@ export async function exportJsonBackup(filename: string, jsonContent: string): P
 }
 
 /**
- * Clones a target DOM element (including hidden `@media print` portal elements like `#print-invoice`
- * or `.hidden.print:block` templates) into an off-screen light-mode A4 stage and renders PDF bytes.
- */
-async function renderElementToPdfBytes(
-  sourceEl: HTMLElement,
-  orientation: "portrait" | "landscape" = "portrait",
-): Promise<Uint8Array> {
-  const stageWidthPx = orientation === "landscape" ? 1122 : 794;
-
-  const stage = document.createElement("div");
-  stage.setAttribute("aria-hidden", "true");
-  stage.style.cssText = [
-    "position: fixed",
-    "left: -10000px",
-    "top: 0",
-    `width: ${stageWidthPx}px`,
-    "background: #ffffff",
-    "color: #000000",
-    "padding: 16px",
-    "margin: 0",
-    "z-index: -9999",
-    "pointer-events: none",
-    "overflow: visible",
-    "font-family: Arial, Helvetica, sans-serif",
-  ].join(";");
-
-  const clone = sourceEl.cloneNode(true) as HTMLElement;
-
-  // Rename IDs & strip `hidden` utility classes so screen CSS `display: none` or duplicate IDs never affect capture
-  if (clone.id) {
-    clone.id = `pdf-render-${clone.id}`;
-  }
-  clone.classList.remove("hidden", "print:block");
-  clone.style.display = "block";
-  clone.style.visibility = "visible";
-  clone.style.backgroundColor = "#ffffff";
-  clone.style.color = "#000000";
-  clone.style.width = "100%";
-  clone.style.maxWidth = "100%";
-
-  // Remove interactive `.no-print` controls and unhide any nested print-only blocks inside clone
-  clone.querySelectorAll(".no-print, button").forEach((btn) => {
-    btn.remove();
-  });
-  clone.querySelectorAll("[id]").forEach((el) => {
-    const htmlEl = el as HTMLElement;
-    if (htmlEl.id === "print-invoice") {
-      htmlEl.style.display = "block";
-    }
-    htmlEl.id = `pdf-render-${htmlEl.id}`;
-  });
-  clone.querySelectorAll(".hidden").forEach((el) => {
-    if (el.classList.contains("print:block") || el.classList.contains("print-container")) {
-      el.classList.remove("hidden");
-      (el as HTMLElement).style.display = "block";
-    }
-  });
-
-  // Apply light-mode CSS theme tokens, crisp print table borders, & `@media print` typography rules
-  const printShimStyle = document.createElement("style");
-  printShimStyle.textContent = `
-    .pdf-stage-root {
-      color-scheme: light;
-      --background: 0 0% 100%;
-      --foreground: 222 47% 11%;
-      --card: 0 0% 100%;
-      --card-foreground: 222 47% 11%;
-      --popover: 0 0% 100%;
-      --popover-foreground: 222 47% 11%;
-      --primary: 199 89% 48%;
-      --primary-foreground: 0 0% 100%;
-      --secondary: 210 40% 96%;
-      --secondary-foreground: 222 47% 11%;
-      --muted: 210 40% 96%;
-      --muted-foreground: 215 16% 47%;
-      --accent: 199 89% 96%;
-      --accent-foreground: 199 89% 30%;
-      --border: 214 32% 91%;
-      --input: 214 32% 91%;
-    }
-    .pdf-stage-root, .pdf-stage-root * {
-      color: #000000;
-      box-sizing: border-box;
-    }
-    .pdf-stage-root .collection-badge,
-    .pdf-stage-root .collection-badge * {
-      background-color: #059669 !important;
-      color: #ffffff !important;
-    }
-    .pdf-stage-root table {
-      width: 100%;
-      border-collapse: collapse;
-    }
-    .pdf-stage-root .clean-ledger-table th,
-    .pdf-stage-root .clean-ledger-table td,
-    .pdf-stage-root .ledger-table th,
-    .pdf-stage-root .ledger-table td,
-    .pdf-stage-root .pi-items-table th,
-    .pdf-stage-root .pi-items-table td {
-      border: 1px solid #000000;
-      padding: 6px 8px;
-      font-size: 11px;
-    }
-    .pdf-stage-root .clean-ledger-table th,
-    .pdf-stage-root .ledger-table th,
-    .pdf-stage-root .pi-items-table th {
-      background-color: #f2f2f2;
-      font-weight: 700;
-    }
-  `;
-
-  clone.classList.add("pdf-stage-root");
-  stage.appendChild(printShimStyle);
-  stage.appendChild(clone);
-  document.body.appendChild(stage);
-
-  try {
-    // Wait for embedded logos/images to finish loading & decoding before canvas snapshot
-    await waitForImagesLoaded(clone, 2500);
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-
-    const arrayBuf = (await html2pdf()
-      .set({
-        margin: [8, 8, 8, 8],
-        filename: "document.pdf",
-        image: { type: "jpeg", quality: 0.98 },
-        html2canvas: {
-          scale: 2,
-          useCORS: true,
-          backgroundColor: "#ffffff",
-          windowWidth: stageWidthPx,
-          scrollX: 0,
-          scrollY: 0,
-        },
-        jsPDF: { unit: "mm", format: "a4", orientation },
-      })
-      .from(clone)
-      .outputPdf("arraybuffer")) as ArrayBuffer;
-
-    return new Uint8Array(arrayBuf);
-  } finally {
-    if (stage.parentNode) {
-      stage.parentNode.removeChild(stage);
-    }
-  }
-}
-
-/**
  * Waits for every <img> inside `container` to finish loading and decoding before
  * invoking `html2canvas` PDF generation or `window.print()` (CRUD-11).
  */
@@ -517,7 +1294,6 @@ async function waitForImagesLoaded(container: ParentNode, timeoutMs = 2500): Pro
               decodeAndFinish();
               return;
             }
-            // If primary logo failed before clone mounted, apply fallback logo and wait for it
             if (img.getAttribute("src") === "/logo.png" && !img.dataset.fallbackApplied) {
               img.dataset.fallbackApplied = "1";
               img.addEventListener("load", decodeAndFinish, { once: true });
@@ -588,21 +1364,51 @@ export async function exportToPdf(
   }
 }
 
+/**
+ * Generates an A4 PDF directly from standalone pure-Hex HTML (used by UserManualPage on native Android).
+ */
+export async function exportHtmlToPdf(
+  standaloneHtml: string,
+  filename: string,
+  orientation: "portrait" | "landscape" = "portrait",
+  title?: string,
+): Promise<void> {
+  const safeFilename = sanitizeFileName(filename, ".pdf");
+  const toastId = `html-pdf-export-${Date.now()}`;
+  try {
+    toast.loading("Generating A4 PDF (পিডিএফ তৈরি হচ্ছে)...", { id: toastId });
+    const pdfBytes = await renderHtmlToPdfBytes(standaloneHtml, orientation);
+    toast.dismiss(toastId);
+
+    await saveOrShareBinaryFile(safeFilename, pdfBytes, PDF_MIME, {
+      title: title || safeFilename,
+      dialogTitle: "Save or Share PDF",
+      openInTabOnMobileFallback: true,
+    });
+  } catch (err: any) {
+    toast.dismiss(toastId);
+    console.error("[Export] HTML PDF export error:", err);
+    toast.error(err?.message || "Failed to generate PDF file");
+  }
+}
+
 export interface CrossPlatformPrintOptions {
-  /** Target DOM element ID to render into PDF when running on Mobile / Capacitor */
+  /** Target DOM element ID to render into standalone HTML/PDF */
   elementId?: string;
-  /** Output PDF filename when sharing/printing on Mobile / Capacitor */
+  /** Optional pre-built standalone pure-Hex HTML document (e.g. UserManualPage on Android) */
+  rawHtml?: string;
+  /** Output PDF filename when downloading/sharing on Mobile / Capacitor */
   filename?: string;
   /** Optional class temporarily added to `document.body` during desktop `window.print()` */
   bodyPrintClass?: string;
-  /** PDF page orientation for mobile fallback (defaults to `"portrait"`) */
+  /** PDF/Print page orientation (defaults to `"portrait"`) */
   orientation?: "portrait" | "landscape";
-  /** Optional share sheet title on mobile */
+  /** Optional title for the Print dialog & Action popup */
   title?: string;
 }
 
 /**
- * Opens a standalone printable HTML view in a new tab as a mobile browser fallback
+ * Opens a standalone printable HTML view in a new tab as a mobile web browser fallback
  * if PDF canvas generation is unavailable.
  */
 function openPrintableHtmlView(targetEl: HTMLElement, docTitle: string): boolean {
@@ -655,25 +1461,47 @@ function openPrintableHtmlView(targetEl: HTMLElement, docTitle: string): boolean
   return true;
 }
 
+function locatePrintableElement(elementId?: string): HTMLElement {
+  const candidateIds = [
+    elementId,
+    "print-invoice",
+    "print-collection-receipt",
+    "print-ledger",
+    "print-supplier-ledger",
+    "print-handover-slip",
+    "report-content",
+  ].filter(Boolean) as string[];
+
+  for (const id of candidateIds) {
+    const found = document.getElementById(id);
+    if (found) return found;
+  }
+
+  return (document.querySelector(".print-container") as HTMLElement | null) || document.body;
+}
+
 /**
  * Cross-platform Print handler:
- * - On Desktop Browsers: uses native `window.print()` with `bodyPrintClass` isolation & `afterprint` cleanup.
- * - On Capacitor WebViews & Mobile Browsers (where `window.print()` is a no-op or breaks portal layouts):
- *   renders the target print container into a crisp A4 PDF and opens the native OS Print / Share sheet
- *   (Android Print Spooler / AirPrint / WhatsApp / Save to Files), with clean printable view fallback.
+ * - On Desktop Browsers (`!isMobileEnvironment()`): uses native `window.print()` unchanged
+ *   with `bodyPrintClass` isolation & `afterprint` cleanup.
+ * - On Capacitor Native Android (`isCapacitorNative()`): snapshots the printable document into
+ *   pure-Hex standalone HTML and opens the lightweight Print Action Popup ("Print" via Android
+ *   PrintManager or "Download PDF" via MediaStore.Downloads + Open/Share).
+ * - On Mobile Web Browsers: generates an isolated pure-Hex A4 PDF and shares/opens cleanly.
  */
 export async function printElementOrDocument(options: CrossPlatformPrintOptions = {}): Promise<void> {
   if (typeof window === "undefined" || typeof document === "undefined") return;
 
   const {
     elementId,
+    rawHtml,
     filename = `Hamko_ERP_Print_${new Date().toISOString().slice(0, 10)}`,
     bodyPrintClass,
     orientation = "portrait",
     title,
   } = options;
 
-  // Desktop browsers with native print support
+  // 1. Desktop browsers: keep existing native window.print() behavior 100% unchanged
   if (!isMobileEnvironment() && typeof window.print === "function") {
     const printTarget = elementId ? document.getElementById(elementId) : null;
     if (printTarget) {
@@ -692,54 +1520,74 @@ export async function printElementOrDocument(options: CrossPlatformPrintOptions 
     return;
   }
 
-  // Mobile / Capacitor path: locate printable element and generate shareable/printable PDF
-  const candidateIds = [
-    elementId,
-    "print-invoice",
-    "print-collection-receipt",
-    "print-ledger",
-    "print-supplier-ledger",
-    "print-handover-slip",
-    "report-content",
-  ].filter(Boolean) as string[];
+  const safeFilename = sanitizeFileName(filename, ".pdf");
+  const resolvedTitle = title || safeFilename.replace(/\.pdf$/i, "");
 
-  let targetEl: HTMLElement | null = null;
-  for (const id of candidateIds) {
-    const found = document.getElementById(id);
-    if (found) {
-      targetEl = found;
-      break;
+  // 2. Capacitor Native Android/iOS: snapshot standalone HTML immediately & open Print Action Popup
+  if (isCapacitorNative()) {
+    try {
+      const html = rawHtml
+        ? rawHtml
+        : await buildStandalonePrintableHtml(locatePrintableElement(elementId), {
+            title: resolvedTitle,
+            orientation,
+          });
+
+      if (activePrintActionPresenter) {
+        await new Promise<void>((resolve) => {
+          activePrintActionPresenter!({
+            id: `print-req-${Date.now()}`,
+            title: resolvedTitle,
+            filename: safeFilename,
+            orientation,
+            html,
+            resolve,
+          });
+        });
+        return;
+      }
+
+      // Direct fallback if global PrintActionModal presenter is not mounted
+      if (isNativePrintAvailable()) {
+        await executeNativePrintHtml(html, resolvedTitle, orientation);
+        return;
+      }
+      const saved = await executeNativeDownloadPdf(html, safeFilename, orientation, resolvedTitle);
+      toast.success(`PDF ready: ${saved.displayPath}`);
+      return;
+    } catch (err: any) {
+      console.error("[Print] Native print action preparation error:", err);
+      toast.error(err?.message || "প্রিন্ট বা পিডিএফ প্রস্তুত করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।");
+      return;
     }
   }
 
-  if (!targetEl) {
-    targetEl = (document.querySelector(".print-container") as HTMLElement | null) || document.body;
-  }
-
-  const safeFilename = sanitizeFileName(filename, ".pdf");
+  // 3. Mobile Web Browser path (non-Capacitor): generate oklch-safe A4 PDF & share/download
+  const targetEl = locatePrintableElement(elementId);
   const toastId = `mobile-print-${Date.now()}`;
 
   try {
     toast.loading("Preparing printable PDF...", { id: toastId });
-    const pdfBytes = await renderElementToPdfBytes(targetEl, orientation);
+    const pdfBytes = rawHtml
+      ? await renderHtmlToPdfBytes(rawHtml, orientation)
+      : await renderElementToPdfBytes(targetEl, orientation);
     toast.dismiss(toastId);
 
     await saveOrShareBinaryFile(safeFilename, pdfBytes, PDF_MIME, {
-      title: title || safeFilename,
+      title: resolvedTitle,
       dialogTitle: "Print or Share Document",
       openInTabOnMobileFallback: true,
     });
   } catch (err: any) {
     toast.dismiss(toastId);
-    console.error("[Print] Mobile print/PDF fallback error:", err);
-    if (!isCapacitorNative() && openPrintableHtmlView(targetEl, title || safeFilename)) {
+    console.error("[Print] Mobile web print/PDF fallback error:", err);
+    if (openPrintableHtmlView(targetEl, resolvedTitle)) {
       return;
     }
-    if (typeof window.print === "function" && !isCapacitorNative()) {
+    if (typeof window.print === "function") {
       window.print();
     } else {
       toast.error(err?.message || "Unable to prepare printable document on this device");
     }
   }
 }
-

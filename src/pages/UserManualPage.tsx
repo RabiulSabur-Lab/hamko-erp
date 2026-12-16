@@ -1,6 +1,7 @@
 import { useState, useMemo, useCallback } from "react";
 import html2pdf from "html2pdf.js";
 import { toast } from "sonner";
+import { isCapacitorNative, printElementOrDocument, exportHtmlToPdf } from "@/lib/export";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -2818,6 +2819,21 @@ export function UserManualPage() {
     if (typeof window === "undefined" || typeof document === "undefined") return;
     if (isPreparingPrint) return;
 
+    // On Native Android Capacitor app: route through the unified Print Action Popup ("Print" / "Download PDF")
+    if (isCapacitorNative()) {
+      setIsPreparingPrint(true);
+      const nativeHtml = buildStandaloneA4ManualHtml(filteredChapters, langMode, false, orientationMode);
+      void printElementOrDocument({
+        rawHtml: nativeHtml,
+        filename: "Hamko_Sales_ERP_User_Manual_A4",
+        orientation: orientationMode === "landscape" ? "landscape" : "portrait",
+        title: "Hamko ERP User Manual (A4)",
+      }).finally(() => {
+        setIsPreparingPrint(false);
+      });
+      return;
+    }
+
     setIsPreparingPrint(true);
     const htmlContent = buildStandaloneA4ManualHtml(filteredChapters, langMode, true, orientationMode);
 
@@ -2915,6 +2931,23 @@ export function UserManualPage() {
   const handleDirectDownloadPdf = useCallback(async () => {
     if (typeof window === "undefined" || typeof document === "undefined") return;
     if (isDownloadingPdf) return;
+
+    // On Native Android Capacitor app: save cleanly to Downloads/HamkoERP via MediaStore instead of unsupported WebView blob <a download>
+    if (isCapacitorNative()) {
+      setIsDownloadingPdf(true);
+      try {
+        const nativeHtml = buildStandaloneA4ManualHtml(filteredChapters, langMode, false, orientationMode);
+        await exportHtmlToPdf(
+          nativeHtml,
+          "Hamko_Sales_ERP_User_Manual_A4",
+          orientationMode === "landscape" ? "landscape" : "portrait",
+          "Hamko ERP User Manual (A4)",
+        );
+      } finally {
+        setIsDownloadingPdf(false);
+      }
+      return;
+    }
 
     setIsDownloadingPdf(true);
     const toastId = `manual-pdf-${Date.now()}`;

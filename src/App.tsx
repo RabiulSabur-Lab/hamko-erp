@@ -26,6 +26,7 @@ import { Capacitor } from "@capacitor/core";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { initRealtimeSync, reconnectRealtimeSync } from "./services/realtimeSync";
 import { AppUpdateModal } from "./components/AppUpdateModal";
+import { PrintActionModal } from "./components/PrintActionModal";
 import { checkForAppUpdate, type AppUpdateCheckResult } from "./services/appUpdateService";
 
 function ProtectedRoute({
@@ -409,6 +410,7 @@ export function App() {
         updateInfo={updateInfo}
         onClose={() => setShowUpdateModal(false)}
       />
+      <PrintActionModal />
     </>
   );
 }

@@ -3,6 +3,7 @@
     <external-path name="my_images" path="." />
     <cache-path name="my_cache_images" path="." />
     <cache-path name="apk_updates" path="updates/" />
+    <cache-path name="pdf_exports" path="exports/" />
     <external-cache-path name="external_apk_updates" path="updates/" />
     <files-path name="internal_files" path="." />
 </paths>
