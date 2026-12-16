@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.4",
-  "versionCode": 124,
+  "version": "1.2.5",
+  "versionCode": 125,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• Fixed in-app update CORS check, aligned PWA cache & hardened user account management\n• Signed Release APK (v1/v2) verified with Android App Links SHA-256 & Hamko Erp.apk download\n• Added technical metadata & updated release pipeline for seamless in-app updates",
+  "releaseNotes": "• Added native Android Print & Download PDF action popup across all Print buttons (Invoices, Receipts, Ledgers, Reports, Handover & Manual)\n• Added Android PrintManager support, direct Downloads/HamkoERP PDF saving with Open/Share, and oklch-safe PDF rendering\n• Added native in-app APK updater with live download progress (%) and direct Android install dialog",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-16T09:53:00Z"
+  "releasedAt": "2026-12-16T10:52:00Z"
 }

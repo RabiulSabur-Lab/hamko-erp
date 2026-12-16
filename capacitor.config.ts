@@ -11,7 +11,7 @@ const config: CapacitorConfig = {
     CapacitorUpdater: {
       autoUpdate: false,
       resetWhenUpdate: true,
-      version: '1.2.4',
+      version: '1.2.5',
     },
   },
 };
