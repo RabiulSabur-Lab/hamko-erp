@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.3",
-  "versionCode": 123,
+  "version": "1.2.4",
+  "versionCode": 124,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• Hardened cloud sync engine, optimistic rollbacks, in-flight delete locks & Realtime debouncing\n• Added atomic Postgres lifecycle & deletion RPCs on live production database\n• Enabled Android App Links (https://hamko-erp.vercel.app) and Evening Handover MFS schema alignment",
+  "releaseNotes": "• Fixed in-app update CORS check, aligned PWA cache & hardened user account management\n• Signed Release APK (v1/v2) verified with Android App Links SHA-256 & Hamko Erp.apk download\n• Added technical metadata & updated release pipeline for seamless in-app updates",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-10T08:15:00Z"
+  "releasedAt": "2026-12-16T09:53:00Z"
 }
