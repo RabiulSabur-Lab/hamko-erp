@@ -1,5 +1,6 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
+import { App as CapacitorApp } from "@capacitor/app";
 import { Capacitor } from "@capacitor/core";
 import {
   Download,
@@ -11,12 +12,23 @@ import {
   X,
   CheckCircle2,
   RefreshCw,
+  Loader2,
+  ShieldAlert,
+  Settings,
+  PackageCheck,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { useI18n } from "@/lib/i18n";
 import {
   type AppUpdateCheckResult,
+  type ApkDownloadProgress,
+  downloadAndInstallNativeApk,
+  cancelNativeApkDownload,
+  requestUnknownSourcesAndInstall,
+  retryInstallNativeApk,
+  getPendingDownloadedApk,
+  formatDownloadBytes,
   triggerApkDownload,
   exitMobileApp,
 } from "@/services/appUpdateService";
@@ -27,21 +39,51 @@ interface AppUpdateModalProps {
   onClose: () => void;
 }
 
+type UpdatePhase =
+  | "idle"
+  | "downloading"
+  | "needs_permission"
+  | "installing"
+  | "fallback_browser";
+
+const INITIAL_PROGRESS: ApkDownloadProgress = {
+  percent: 0,
+  downloadedBytes: 0,
+  totalBytes: -1,
+  indeterminate: true,
+};
+
 export function AppUpdateModal({ open, updateInfo, onClose }: AppUpdateModalProps) {
   const { lang } = useI18n();
-  const [downloadStarted, setDownloadStarted] = useState(false);
+  const [phase, setPhase] = useState<UpdatePhase>("idle");
+  const [progress, setProgress] = useState<ApkDownloadProgress>(INITIAL_PROGRESS);
+  const [downloadedFilePath, setDownloadedFilePath] = useState<string | null>(null);
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
+  const settingsOpeningRef = useRef(false);
+  const mountedRef = useRef(true);
 
   const isForced = Boolean(updateInfo?.isForced);
   const metadata = updateInfo?.metadata;
+  const isDownloading = phase === "downloading";
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) {
-      setDownloadStarted(false);
+      setPhase("idle");
+      setProgress(INITIAL_PROGRESS);
+      setDownloadedFilePath(null);
+      setFallbackNotice(null);
+      settingsOpeningRef.current = false;
       return;
     }
 
-    if (isForced) {
-      // Prevent body scrolling when forced
+    if (isForced || isDownloading) {
       document.body.style.overflow = "hidden";
       return () => {
         document.body.style.overflow = "";
@@ -49,7 +91,7 @@ export function AppUpdateModal({ open, updateInfo, onClose }: AppUpdateModalProp
     }
 
     const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !isForced) {
+      if (e.key === "Escape" && !isForced && !isDownloading) {
         onClose();
       }
     };
@@ -59,7 +101,66 @@ export function AppUpdateModal({ open, updateInfo, onClose }: AppUpdateModalProp
       window.removeEventListener("keydown", handler);
       document.body.style.overflow = "";
     };
-  }, [open, isForced, onClose]);
+  }, [open, isForced, isDownloading, onClose]);
+
+  // If the APK was already downloaded before returning from Settings / OS restart, detect it cleanly
+  useEffect(() => {
+    if (!open || !updateInfo?.hasUpdate || !Capacitor.isNativePlatform()) return;
+    let active = true;
+    void getPendingDownloadedApk(updateInfo.latestVersion, updateInfo.latestVersionCode).then(
+      (cachedPath) => {
+        if (!active || !mountedRef.current || !cachedPath) return;
+        setDownloadedFilePath(cachedPath);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [open, updateInfo?.hasUpdate, updateInfo?.latestVersion, updateInfo?.latestVersionCode]);
+
+  // Auto-resume native APK installation if user enabled "Install unknown apps" and returned to foreground
+  useEffect(() => {
+    if (
+      !open ||
+      phase !== "needs_permission" ||
+      !downloadedFilePath ||
+      !metadata ||
+      !Capacitor.isNativePlatform()
+    ) {
+      return;
+    }
+
+    let listenerHandle: { remove: () => Promise<void> } | null = null;
+    let active = true;
+
+    CapacitorApp.addListener("appStateChange", (state) => {
+      if (!active || !state.isActive || settingsOpeningRef.current) return;
+      void retryInstallNativeApk(downloadedFilePath, metadata.apkUrl).then((outcome) => {
+        if (!active || !mountedRef.current) return;
+        if (outcome.status === "installing") {
+          setPhase("installing");
+        } else if (outcome.status === "fallback_browser") {
+          setFallbackNotice(outcome.reason || null);
+          setPhase("fallback_browser");
+        }
+      });
+    })
+      .then((handle) => {
+        if (!active) {
+          void handle.remove();
+          return;
+        }
+        listenerHandle = handle;
+      })
+      .catch(() => null);
+
+    return () => {
+      active = false;
+      if (listenerHandle) {
+        void listenerHandle.remove();
+      }
+    };
+  }, [open, phase, downloadedFilePath, metadata]);
 
   // APK updates are strictly targeted at native Capacitor Android/iOS builds
   if (!open || !updateInfo || !updateInfo.hasUpdate || !metadata || !Capacitor.isNativePlatform()) {
@@ -68,11 +169,8 @@ export function AppUpdateModal({ open, updateInfo, onClose }: AppUpdateModalProp
 
   const isNative = Capacitor.isNativePlatform();
 
-  const handleUpdateAction = () => {
-    if (isNative) {
-      setDownloadStarted(true);
-      triggerApkDownload(metadata.apkUrl);
-    } else {
+  const handleUpdateAction = async () => {
+    if (!isNative) {
       if (typeof window !== "undefined") {
         if ("serviceWorker" in navigator) {
           navigator.serviceWorker.getRegistrations().then((regs) => {
@@ -84,11 +182,96 @@ export function AppUpdateModal({ open, updateInfo, onClose }: AppUpdateModalProp
         }
         window.location.reload();
       }
+      return;
+    }
+
+    if (isDownloading) return;
+
+    // If user is in permission-needed state, open Android Settings directly
+    if (phase === "needs_permission" && downloadedFilePath) {
+      await handleOpenPermissionSettings();
+      return;
+    }
+
+    // If APK is already downloaded & waiting for install dialog re-open
+    if (phase === "installing" && downloadedFilePath) {
+      const outcome = await retryInstallNativeApk(downloadedFilePath, metadata.apkUrl);
+      if (!mountedRef.current) return;
+      if (outcome.status === "needs_permission") {
+        setPhase("needs_permission");
+      } else if (outcome.status === "fallback_browser") {
+        setFallbackNotice(outcome.reason || null);
+        setPhase("fallback_browser");
+      }
+      return;
+    }
+
+    setFallbackNotice(null);
+    setProgress(INITIAL_PROGRESS);
+    setPhase("downloading");
+
+    const outcome = await downloadAndInstallNativeApk(metadata.apkUrl, {
+      version: updateInfo.latestVersion,
+      versionCode: updateInfo.latestVersionCode,
+      onProgress: (nextProgress) => {
+        if (!mountedRef.current) return;
+        setProgress(nextProgress);
+      },
+    });
+
+    if (!mountedRef.current) return;
+
+    if (outcome.status === "installing") {
+      setDownloadedFilePath(outcome.filePath);
+      setProgress((prev) => ({ ...prev, percent: 100, indeterminate: false }));
+      setPhase("installing");
+    } else if (outcome.status === "needs_permission") {
+      setDownloadedFilePath(outcome.filePath);
+      setProgress((prev) => ({ ...prev, percent: 100, indeterminate: false }));
+      setPhase("needs_permission");
+    } else if (outcome.status === "cancelled") {
+      setPhase("idle");
+      setProgress(INITIAL_PROGRESS);
+    } else if (outcome.status === "fallback_browser") {
+      setFallbackNotice(outcome.reason || null);
+      setPhase("fallback_browser");
     }
   };
 
+  const handleOpenPermissionSettings = async () => {
+    if (!downloadedFilePath) return;
+    settingsOpeningRef.current = true;
+    try {
+      const outcome = await requestUnknownSourcesAndInstall(downloadedFilePath, metadata.apkUrl);
+      if (!mountedRef.current) return;
+      if (outcome.status === "installing") {
+        setPhase("installing");
+      } else if (outcome.status === "needs_permission") {
+        setPhase("needs_permission");
+      } else if (outcome.status === "fallback_browser") {
+        setFallbackNotice(outcome.reason || null);
+        setPhase("fallback_browser");
+      }
+    } finally {
+      settingsOpeningRef.current = false;
+    }
+  };
+
+  const handleCancelDownload = async () => {
+    await cancelNativeApkDownload();
+    if (!mountedRef.current) return;
+    setPhase("idle");
+    setProgress(INITIAL_PROGRESS);
+  };
+
+  const handleBrowserFallback = () => {
+    setFallbackNotice(null);
+    setPhase("fallback_browser");
+    triggerApkDownload(metadata.apkUrl);
+  };
+
   const handleDismiss = () => {
-    if (isForced) return;
+    if (isForced || isDownloading) return;
     try {
       localStorage.setItem("hamko_app_update_dismissed_version", updateInfo.latestVersion);
       localStorage.setItem("hamko_app_update_dismissed_at", Date.now().toString());
@@ -107,12 +290,21 @@ export function AppUpdateModal({ open, updateInfo, onClose }: AppUpdateModalProp
     .map((line) => line.trim())
     .filter(Boolean);
 
+  const progressSizeLabel =
+    progress.totalBytes > 0
+      ? `${formatDownloadBytes(progress.downloadedBytes)} / ${formatDownloadBytes(progress.totalBytes)}`
+      : progress.downloadedBytes > 0
+      ? `${formatDownloadBytes(progress.downloadedBytes)}`
+      : lang === "bn"
+      ? "সার্ভারের সাথে সংযোগ হচ্ছে..."
+      : "Connecting to release server...";
+
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 print:hidden animate-in fade-in duration-200">
       {/* Backdrop */}
       <div
         className="absolute inset-0 bg-black/60 backdrop-blur-sm"
-        onClick={isForced ? undefined : handleDismiss}
+        onClick={isForced || isDownloading ? undefined : handleDismiss}
       />
 
       {/* Modal Dialog Card */}
@@ -121,8 +313,8 @@ export function AppUpdateModal({ open, updateInfo, onClose }: AppUpdateModalProp
         aria-modal="true"
         className="relative z-50 w-full max-w-md rounded-2xl border bg-card p-6 shadow-2xl overflow-hidden animate-in zoom-in-95 duration-200"
       >
-        {/* Close Button (Hidden if Forced) */}
-        {!isForced && (
+        {/* Close Button (Hidden if Forced or Actively Downloading) */}
+        {!isForced && !isDownloading && (
           <button
             type="button"
             onClick={handleDismiss}
@@ -199,7 +391,7 @@ export function AppUpdateModal({ open, updateInfo, onClose }: AppUpdateModalProp
         )}
 
         {/* Release Notes */}
-        <div className="space-y-2 mb-5">
+        <div className="space-y-2 mb-4">
           <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
             {lang === "bn" ? "নতুন যা থাকছে" : "What's New in this Version"}
           </h4>
@@ -219,15 +411,86 @@ export function AppUpdateModal({ open, updateInfo, onClose }: AppUpdateModalProp
           </div>
         </div>
 
-        {/* Download State Notification */}
-        {downloadStarted && (
-          <div className="flex items-center gap-2 rounded-xl bg-emerald-500/10 border border-emerald-500/20 p-2.5 mb-4 text-xs text-emerald-800 dark:text-emerald-300">
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+        {/* Live In-App Download Progress */}
+        {phase === "downloading" && (
+          <div className="rounded-xl border border-primary/20 bg-primary/5 p-3 mb-4 space-y-2">
+            <div className="flex items-center justify-between text-xs font-medium">
+              <span className="flex items-center gap-2 text-primary">
+                <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                {lang === "bn" ? "অ্যাপের ভেতরে ডাউনলোড হচ্ছে..." : "Downloading update in app..."}
+              </span>
+              <span className="font-mono font-bold text-primary">
+                {progress.indeterminate ? "..." : `${progress.percent}%`}
+              </span>
+            </div>
+
+            <div className="h-2 w-full overflow-hidden rounded-full bg-primary/15">
+              {progress.indeterminate ? (
+                <div className="h-full w-1/2 rounded-full bg-primary animate-pulse" />
+              ) : (
+                <div
+                  className="h-full rounded-full bg-primary transition-all duration-150 ease-out"
+                  style={{ width: `${Math.max(4, Math.min(100, progress.percent))}%` }}
+                />
+              )}
+            </div>
+
+            <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+              <span>{progressSizeLabel}</span>
+              <span>
+                {lang === "bn"
+                  ? "ডাউনলোড শেষ হলে ইনস্টল পপ-আপ আসবে"
+                  : "Install prompt opens automatically"}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* First-time Android "Install Unknown Apps" Permission Prompt */}
+        {phase === "needs_permission" && (
+          <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 mb-4 text-xs text-amber-900 dark:text-amber-200 space-y-1.5">
+            <div className="flex items-center gap-2 font-semibold">
+              <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>
+                {lang === "bn"
+                  ? "ইনস্টল পারমিশন প্রয়োজন (একবার)"
+                  : "Install Permission Required (One-Time)"}
+              </span>
+            </div>
+            <p className="leading-relaxed opacity-90">
+              {lang === "bn"
+                ? "আপডেট ফাইল ডাউনলোড সম্পন্ন হয়েছে। Android সেটিংসে 'Allow from this source' চালু করে ফিরে এলেই ইনস্টল ডায়ালগ চালু হবে।"
+                : "Update downloaded! Enable 'Allow from this source' in Android Settings, then return to launch the installer automatically."}
+            </p>
+          </div>
+        )}
+
+        {/* Native Installer Opened Confirmation */}
+        {phase === "installing" && (
+          <div className="flex items-start gap-2 rounded-xl bg-emerald-500/10 border border-emerald-500/20 p-3 mb-4 text-xs text-emerald-800 dark:text-emerald-300">
+            <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
             <span>
               {lang === "bn"
-                ? "ডাউনলোড শুরু হয়েছে! নোটিফিকেশন বার অথবা ডাউনলোড ফোল্ডার থেকে APK ফাইলটি ওপেন করে ইনস্টল করুন।"
-                : "APK download initiated! When complete, open the file from your notifications to install."}
+                ? "ডাউনলোড সম্পন্ন (১০০%)! Android ইনস্টল ডায়ালগ ওপেন হয়েছে — আপডেট সম্পূর্ণ করতে 'Install' চাপুন।"
+                : "Download complete (100%)! The Android install dialog is open — tap 'Install' to complete the update."}
             </span>
+          </div>
+        )}
+
+        {/* Browser Download Fallback Notification */}
+        {phase === "fallback_browser" && (
+          <div className="flex items-start gap-2 rounded-xl bg-emerald-500/10 border border-emerald-500/20 p-3 mb-4 text-xs text-emerald-800 dark:text-emerald-300">
+            <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
+            <div className="space-y-0.5">
+              <p>
+                {lang === "bn"
+                  ? "ব্রাউজারে APK ডাউনলোড শুরু হয়েছে! ডাউনলোড শেষ হলে নোটিফিকেশন বার বা Downloads ফোল্ডার থেকে ফাইলটি ওপেন করে ইনস্টল করুন।"
+                  : "Browser APK download started as fallback! When finished, open the downloaded file from notifications to install."}
+              </p>
+              {fallbackNotice && (
+                <p className="text-[10px] opacity-75 break-words">{fallbackNotice}</p>
+              )}
+            </div>
           </div>
         )}
 
@@ -235,15 +498,40 @@ export function AppUpdateModal({ open, updateInfo, onClose }: AppUpdateModalProp
         <div className="flex flex-col gap-2">
           <Button
             type="button"
-            onClick={handleUpdateAction}
+            disabled={isDownloading}
+            onClick={() => void handleUpdateAction()}
             className="w-full h-11 text-sm font-semibold gap-2 shadow-md"
           >
             {isNative ? (
-              <>
-                <Download className="h-4 w-4" />
-                {lang === "bn" ? "সর্বশেষ APK ডাউনলোড করুন" : "Download Latest APK"}
-                <ExternalLink className="h-3.5 w-3.5 opacity-70 ml-auto" />
-              </>
+              phase === "downloading" ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  {lang === "bn"
+                    ? `ডাউনলোড হচ্ছে... ${progress.indeterminate ? "" : `${progress.percent}%`}`
+                    : `Downloading... ${progress.indeterminate ? "" : `${progress.percent}%`}`}
+                </>
+              ) : phase === "needs_permission" ? (
+                <>
+                  <Settings className="h-4 w-4" />
+                  {lang === "bn" ? "সেটিংস খুলুন ও অনুমতি দিন" : "Open Settings & Allow"}
+                </>
+              ) : phase === "installing" ? (
+                <>
+                  <PackageCheck className="h-4 w-4" />
+                  {lang === "bn" ? "আবার ইনস্টল ডায়ালগ খুলুন" : "Open Installer Again"}
+                </>
+              ) : (
+                <>
+                  <Download className="h-4 w-4" />
+                  {downloadedFilePath
+                    ? lang === "bn"
+                      ? "এখনই ইনস্টল করুন"
+                      : "Install Now"
+                    : lang === "bn"
+                    ? "এখনই আপডেট করুন"
+                    : "Update Now"}
+                </>
+              )
             ) : (
               <>
                 <RefreshCw className="h-4 w-4 animate-spin-hover" />
@@ -252,26 +540,50 @@ export function AppUpdateModal({ open, updateInfo, onClose }: AppUpdateModalProp
             )}
           </Button>
 
-          {isForced ? (
+          {phase === "downloading" && (
             <Button
               type="button"
               variant="outline"
-              onClick={handleExit}
-              className="w-full text-xs text-muted-foreground gap-1.5"
-            >
-              <LogOut className="h-3.5 w-3.5" />
-              {lang === "bn" ? "অ্যাপ বন্ধ করুন" : "Exit App"}
-            </Button>
-          ) : (
-            <Button
-              type="button"
-              variant="ghost"
-              onClick={handleDismiss}
+              onClick={() => void handleCancelDownload()}
               className="w-full text-xs text-muted-foreground"
             >
-              {lang === "bn" ? "পরে মনে করিয়ে দিন" : "Remind Me Later"}
+              {lang === "bn" ? "ডাউনলোড বাতিল করুন" : "Cancel Download"}
             </Button>
           )}
+
+          {(phase === "needs_permission" || phase === "installing") && (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={handleBrowserFallback}
+              className="w-full text-xs text-muted-foreground gap-1.5"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              {lang === "bn" ? "ব্রাউজারে APK ডাউনলোড করুন" : "Download APK via Browser"}
+            </Button>
+          )}
+
+          {!isDownloading &&
+            (isForced ? (
+              <Button
+                type="button"
+                variant="outline"
+                onClick={handleExit}
+                className="w-full text-xs text-muted-foreground gap-1.5"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                {lang === "bn" ? "অ্যাপ বন্ধ করুন" : "Exit App"}
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={handleDismiss}
+                className="w-full text-xs text-muted-foreground"
+              >
+                {lang === "bn" ? "পরে মনে করিয়ে দিন" : "Remind Me Later"}
+              </Button>
+            ))}
         </div>
       </div>
     </div>,
@@ -280,4 +592,3 @@ export function AppUpdateModal({ open, updateInfo, onClose }: AppUpdateModalProp
 }
 
 export default AppUpdateModal;
-

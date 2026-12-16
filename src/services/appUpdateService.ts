@@ -1,7 +1,40 @@
 import { App } from "@capacitor/app";
-import { Capacitor } from "@capacitor/core";
+import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import { supabase } from "@/lib/supabase";
 import pkgJson from "../../package.json";
+
+export interface ApkDownloadProgress {
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  indeterminate: boolean;
+}
+
+export type InAppUpdateOutcome =
+  | { status: "installing"; filePath: string }
+  | { status: "needs_permission"; filePath: string }
+  | { status: "cancelled" }
+  | { status: "fallback_browser"; reason?: string };
+
+interface NativeApkInstallerPlugin {
+  canRequestPackageInstalls(): Promise<{ granted: boolean }>;
+  openUnknownSourcesSettings(): Promise<{ granted: boolean }>;
+  hasCachedApk(options: { filePath: string }): Promise<{ exists: boolean; sizeBytes: number }>;
+  downloadApk(options: { url: string; fileName?: string }): Promise<{ filePath: string; sizeBytes: number }>;
+  cancelDownload(): Promise<{ cancelled: boolean }>;
+  installApk(options: { filePath: string }): Promise<{
+    started: boolean;
+    needsPermission: boolean;
+    filePath: string;
+  }>;
+  addListener(
+    eventName: "downloadProgress",
+    listenerFunc: (progress: ApkDownloadProgress) => void,
+  ): Promise<PluginListenerHandle>;
+}
+
+const NativeApkInstaller = registerPlugin<NativeApkInstallerPlugin>("ApkInstaller");
+const PENDING_APK_STORAGE_KEY = "hamko_pending_native_apk_install";
 
 const BUNDLED_APP_VERSION = String((pkgJson as any)?.version || "1.2.3").trim();
 const BUNDLED_APP_VERSION_CODE = Number((pkgJson as any)?.versionCode) || 123;
@@ -367,8 +400,282 @@ export async function checkForAppUpdate(options?: { allowWeb?: boolean }): Promi
 }
 
 /**
+ * Formats byte counts cleanly for in-app APK download progress display.
+ */
+export function formatDownloadBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(0)} KB`;
+  const mb = kb / 1024;
+  return `${mb.toFixed(1)} MB`;
+}
+
+/**
+ * Checks whether the custom native Android ApkInstaller plugin is registered and available.
+ */
+export function isNativeApkInstallerAvailable(): boolean {
+  try {
+    return (
+      Capacitor.isNativePlatform() &&
+      Capacitor.getPlatform() === "android" &&
+      Capacitor.isPluginAvailable("ApkInstaller")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function savePendingDownloadedApk(version: string, versionCode: number, filePath: string): void {
+  try {
+    localStorage.setItem(
+      PENDING_APK_STORAGE_KEY,
+      JSON.stringify({ version, versionCode, filePath, savedAt: Date.now() }),
+    );
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+export function clearPendingDownloadedApk(): void {
+  try {
+    localStorage.removeItem(PENDING_APK_STORAGE_KEY);
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+/**
+ * Checks if a previously downloaded APK for this exact target version is still cached on device.
+ */
+export async function getPendingDownloadedApk(
+  version: string,
+  versionCode: number,
+): Promise<string | null> {
+  if (!isNativeApkInstallerAvailable()) return null;
+  try {
+    const raw = localStorage.getItem(PENDING_APK_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      version?: string;
+      versionCode?: number;
+      filePath?: string;
+      savedAt?: number;
+    };
+    const isFresh = typeof parsed.savedAt === "number" && Date.now() - parsed.savedAt < 24 * 60 * 60 * 1000;
+    if (
+      !isFresh ||
+      !parsed.filePath ||
+      parsed.version !== version ||
+      Number(parsed.versionCode) !== Number(versionCode)
+    ) {
+      clearPendingDownloadedApk();
+      return null;
+    }
+
+    const check = await NativeApkInstaller.hasCachedApk({ filePath: parsed.filePath });
+    if (check?.exists) {
+      return parsed.filePath;
+    }
+    clearPendingDownloadedApk();
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Downloads the signed APK natively inside the Android app with progress callbacks,
+ * then immediately triggers the native Android PackageInstaller dialog.
+ * Automatically falls back to opening the download URL in the system browser on any native failure.
+ */
+export async function downloadAndInstallNativeApk(
+  apkUrl: string,
+  options?: {
+    version?: string;
+    versionCode?: number;
+    onProgress?: (progress: ApkDownloadProgress) => void;
+  },
+): Promise<InAppUpdateOutcome> {
+  const cleanUrl = sanitizeApkUrl(apkUrl);
+  if (!cleanUrl) {
+    return { status: "fallback_browser", reason: "Invalid APK URL" };
+  }
+
+  if (!isNativeApkInstallerAvailable()) {
+    triggerApkDownload(cleanUrl);
+    return { status: "fallback_browser", reason: "Native APK installer plugin not available" };
+  }
+
+  const version = options?.version || "";
+  const versionCode = Number(options?.versionCode) || 0;
+  let progressHandle: PluginListenerHandle | null = null;
+
+  try {
+    // Reuse already-downloaded APK for this exact version if present on disk
+    let filePath = version && versionCode > 0
+      ? await getPendingDownloadedApk(version, versionCode)
+      : null;
+
+    if (filePath) {
+      options?.onProgress?.({
+        percent: 100,
+        downloadedBytes: 0,
+        totalBytes: 0,
+        indeterminate: false,
+      });
+    } else {
+      if (options?.onProgress) {
+        progressHandle = await NativeApkInstaller.addListener("downloadProgress", (progress) => {
+          options.onProgress?.({
+            percent: Number(progress?.percent) || 0,
+            downloadedBytes: Number(progress?.downloadedBytes) || 0,
+            totalBytes: Number(progress?.totalBytes) || -1,
+            indeterminate: Boolean(progress?.indeterminate),
+          });
+        });
+      }
+
+      const safeVer = (version || "latest").replace(/[^A-Za-z0-9._-]/g, "-");
+      const safeCode = versionCode > 0 ? `-${versionCode}` : "";
+      const fileName = `Hamko-Erp-v${safeVer}${safeCode}.apk`;
+
+      const downloaded = await NativeApkInstaller.downloadApk({
+        url: cleanUrl,
+        fileName,
+      });
+
+      filePath = downloaded?.filePath;
+      if (!filePath) {
+        throw new Error("Native download completed without filePath");
+      }
+
+      if (version && versionCode > 0) {
+        savePendingDownloadedApk(version, versionCode, filePath);
+      }
+    }
+
+    const installResult = await NativeApkInstaller.installApk({ filePath });
+    if (installResult?.needsPermission) {
+      return { status: "needs_permission", filePath };
+    }
+    if (installResult?.started) {
+      return { status: "installing", filePath };
+    }
+
+    throw new Error("Android installer intent did not start");
+  } catch (err: any) {
+    const code = String(err?.code || "");
+    const message = String(err?.message || err || "");
+    if (code === "DOWNLOAD_CANCELLED" || message.toLowerCase().includes("cancel")) {
+      return { status: "cancelled" };
+    }
+
+    if (code === "INVALID_APK") {
+      clearPendingDownloadedApk();
+    }
+
+    console.warn("[AppUpdate] Native in-app APK install failed, falling back to browser:", err);
+    triggerApkDownload(cleanUrl);
+    return { status: "fallback_browser", reason: message || "Native update failed" };
+  } finally {
+    if (progressHandle) {
+      try {
+        await progressHandle.remove();
+      } catch {
+        // Ignore listener removal error
+      }
+    }
+  }
+}
+
+/**
+ * Cancels an active native in-app APK download if one is running.
+ */
+export async function cancelNativeApkDownload(): Promise<void> {
+  if (!isNativeApkInstallerAvailable()) return;
+  try {
+    await NativeApkInstaller.cancelDownload();
+  } catch (err) {
+    console.warn("[AppUpdate] Cancel download notice:", err);
+  }
+}
+
+/**
+ * Opens Android "Install unknown apps" settings for Hamko ERP, and immediately
+ * launches the native install dialog upon return if permission was granted.
+ */
+export async function requestUnknownSourcesAndInstall(
+  filePath: string,
+  fallbackApkUrl?: string,
+): Promise<InAppUpdateOutcome> {
+  if (!isNativeApkInstallerAvailable()) {
+    if (fallbackApkUrl) triggerApkDownload(fallbackApkUrl);
+    return { status: "fallback_browser", reason: "Native APK installer plugin not available" };
+  }
+
+  try {
+    const perm = await NativeApkInstaller.openUnknownSourcesSettings();
+    if (!perm?.granted) {
+      return { status: "needs_permission", filePath };
+    }
+
+    const installResult = await NativeApkInstaller.installApk({ filePath });
+    if (installResult?.needsPermission) {
+      return { status: "needs_permission", filePath };
+    }
+    if (installResult?.started) {
+      return { status: "installing", filePath };
+    }
+
+    throw new Error("Android installer did not launch after permission grant");
+  } catch (err: any) {
+    console.warn("[AppUpdate] Permission/install flow failed, falling back to browser:", err);
+    if (fallbackApkUrl) {
+      triggerApkDownload(fallbackApkUrl);
+    }
+    return { status: "fallback_browser", reason: err?.message || String(err) };
+  }
+}
+
+/**
+ * Re-checks install permission and triggers the Android PackageInstaller dialog
+ * for an already-downloaded APK file (used when returning from Settings or re-tapping Install).
+ */
+export async function retryInstallNativeApk(
+  filePath: string,
+  fallbackApkUrl?: string,
+): Promise<InAppUpdateOutcome> {
+  if (!isNativeApkInstallerAvailable()) {
+    if (fallbackApkUrl) triggerApkDownload(fallbackApkUrl);
+    return { status: "fallback_browser", reason: "Native APK installer plugin not available" };
+  }
+
+  try {
+    const installResult = await NativeApkInstaller.installApk({ filePath });
+    if (installResult?.needsPermission) {
+      return { status: "needs_permission", filePath };
+    }
+    if (installResult?.started) {
+      return { status: "installing", filePath };
+    }
+
+    throw new Error("Android installer intent did not start");
+  } catch (err: any) {
+    if (String(err?.code || "") === "INVALID_APK") {
+      clearPendingDownloadedApk();
+    }
+    console.warn("[AppUpdate] Retry native APK install failed, falling back to browser:", err);
+    if (fallbackApkUrl) {
+      triggerApkDownload(fallbackApkUrl);
+    }
+    return { status: "fallback_browser", reason: err?.message || String(err) };
+  }
+}
+
+/**
  * Triggers APK download directly in the system browser / download manager.
- * In Capacitor Android, opens via _system browser intent and fallback anchor.
+ * Used as fallback if the native in-app APK installer is unavailable or fails.
  */
 export function triggerApkDownload(apkUrl: string): void {
   const cleanUrl = sanitizeApkUrl(apkUrl);
