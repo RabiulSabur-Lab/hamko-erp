@@ -28,6 +28,7 @@ import {
   requestUnknownSourcesAndInstall,
   retryInstallNativeApk,
   getPendingDownloadedApk,
+  dismissAppUpdatePrompt,
   formatDownloadBytes,
   triggerApkDownload,
   exitMobileApp,
@@ -272,12 +273,7 @@ export function AppUpdateModal({ open, updateInfo, onClose }: AppUpdateModalProp
 
   const handleDismiss = () => {
     if (isForced || isDownloading) return;
-    try {
-      localStorage.setItem("hamko_app_update_dismissed_version", updateInfo.latestVersion);
-      localStorage.setItem("hamko_app_update_dismissed_at", Date.now().toString());
-    } catch {
-      // Storage unavailable
-    }
+    dismissAppUpdatePrompt(updateInfo.latestVersion, updateInfo.latestVersionCode);
     onClose();
   };
 
@@ -588,6 +584,76 @@ export function AppUpdateModal({ open, updateInfo, onClose }: AppUpdateModalProp
       </div>
     </div>,
     document.body
+  );
+}
+
+interface AppUpdateBannerProps {
+  visible: boolean;
+  updateInfo: AppUpdateCheckResult | null;
+  onOpenModal: () => void;
+  onDismissSession: () => void;
+}
+
+/**
+ * Compact 1-click floating update notification banner shown on native Android
+ * when a newer version is available and the full update modal is minimized.
+ */
+export function AppUpdateBanner({
+  visible,
+  updateInfo,
+  onOpenModal,
+  onDismissSession,
+}: AppUpdateBannerProps) {
+  const { lang } = useI18n();
+
+  if (!visible || !updateInfo?.hasUpdate || !Capacitor.isNativePlatform()) {
+    return null;
+  }
+
+  return createPortal(
+    <div
+      role="status"
+      aria-live="polite"
+      className="fixed bottom-20 left-3 right-3 z-40 mx-auto max-w-md print:hidden animate-in slide-in-from-bottom-4 fade-in duration-200"
+    >
+      <div className="flex items-center gap-2.5 rounded-2xl border border-primary/30 bg-card/95 px-3.5 py-2.5 shadow-xl backdrop-blur-md">
+        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-primary/15 text-primary">
+          <Sparkles className="h-4 w-4" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <p className="text-xs font-bold text-foreground truncate">
+            {lang === "bn"
+              ? `নতুন আপডেট v${updateInfo.latestVersion} এসেছে`
+              : `New update v${updateInfo.latestVersion} available`}
+          </p>
+          <p className="text-[11px] text-muted-foreground truncate">
+            {lang === "bn"
+              ? "এক ক্লিকেই ইন-অ্যাপ আপডেট করুন"
+              : "Tap to update directly inside the app"}
+          </p>
+        </div>
+        <Button
+          type="button"
+          size="sm"
+          onClick={onOpenModal}
+          className="h-8 shrink-0 rounded-xl px-3 text-xs font-semibold gap-1"
+        >
+          <Download className="h-3.5 w-3.5" />
+          {lang === "bn" ? "আপডেট" : "Update"}
+        </Button>
+        {!updateInfo.isForced && (
+          <button
+            type="button"
+            onClick={onDismissSession}
+            className="rounded-full p-1 text-muted-foreground hover:bg-muted hover:text-foreground transition-colors shrink-0"
+            aria-label="Dismiss update notification"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        )}
+      </div>
+    </div>,
+    document.body,
   );
 }
 

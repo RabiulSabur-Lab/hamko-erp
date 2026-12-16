@@ -25,9 +25,14 @@ import { App as CapacitorApp } from "@capacitor/app";
 import { Capacitor } from "@capacitor/core";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { initRealtimeSync, reconnectRealtimeSync } from "./services/realtimeSync";
-import { AppUpdateModal } from "./components/AppUpdateModal";
+import { AppUpdateModal, AppUpdateBanner } from "./components/AppUpdateModal";
 import { PrintActionModal } from "./components/PrintActionModal";
-import { checkForAppUpdate, type AppUpdateCheckResult } from "./services/appUpdateService";
+import {
+  checkForAppUpdate,
+  getUpdateVersionKey,
+  isAppUpdateDismissedRecently,
+  type AppUpdateCheckResult,
+} from "./services/appUpdateService";
 
 function ProtectedRoute({
   allowed,
@@ -74,8 +79,11 @@ export function App() {
   const [initTimeout, setInitTimeout] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const navigateRef = useRef(navigate);
   const lastDeepLinkRef = useRef<{ url: string; ts: number }>({ url: "", ts: 0 });
+  const lastUpdateCheckTsRef = useRef<number>(0);
+  const notifiedVersionKeyRef = useRef<string>("");
   navigateRef.current = navigate;
 
   // Android App Links & Deep Linking handler (warm-start appUrlOpen + cold-start getLaunchUrl)
@@ -126,34 +134,77 @@ export function App() {
     };
   }, []);
 
-  // In-App Mobile Update Checker (on startup, app resume, and manual trigger)
+  // In-App Mobile Update Checker (startup, foreground resume, online reconnect, 30m periodic & manual)
   useEffect(() => {
     let isMounted = true;
+
+    const broadcastAvailableUpdate = (info: AppUpdateCheckResult | null) => {
+      try {
+        (window as any).__HAMKO_AVAILABLE_UPDATE__ = info?.hasUpdate ? info : null;
+        window.dispatchEvent(
+          new CustomEvent("hamko_app_update_available", {
+            detail: info?.hasUpdate ? info : null,
+          }),
+        );
+      } catch {
+        // Ignore broadcast error
+      }
+    };
 
     const performUpdateCheck = async (isManual = false) => {
       // Background APK update checking is strictly restricted to native mobile apps
       if (!Capacitor.isNativePlatform() && !isManual) return;
 
+      const now = Date.now();
+      // Throttle background checks to at most once every 15 seconds (manual checks always bypass)
+      if (!isManual && now - lastUpdateCheckTsRef.current < 15_000) {
+        return;
+      }
+      lastUpdateCheckTsRef.current = now;
+
       try {
-        const result = await checkForAppUpdate();
+        const result = await checkForAppUpdate({ forceFresh: isManual });
         if (!isMounted) return;
 
         if (result.hasUpdate) {
-          // If not forced and not a manual trigger, respect user's previous dismissal
-          if (!result.isForced && !isManual) {
-            try {
-              const dismissed = localStorage.getItem("hamko_app_update_dismissed_version");
-              if (dismissed === result.latestVersion) {
-                return;
-              }
-            } catch {
-              // Ignore localStorage exception
+          const versionKey = getUpdateVersionKey(result.latestVersion, result.latestVersionCode);
+          const isNewerDiscovery = notifiedVersionKeyRef.current !== versionKey;
+
+          setUpdateInfo(result);
+          broadcastAvailableUpdate(result);
+          if (isNewerDiscovery) {
+            setUpdateBannerDismissed(false);
+          }
+
+          const shouldOpenModal =
+            isManual ||
+            result.isForced ||
+            !isAppUpdateDismissedRecently(result.latestVersion, result.latestVersionCode);
+
+          if (shouldOpenModal) {
+            setShowUpdateModal(true);
+          }
+
+          // Always notify once per newly detected version with a 1-click Update action toast
+          if (!isManual && isNewerDiscovery) {
+            notifiedVersionKeyRef.current = versionKey;
+            if (!shouldOpenModal) {
+              toast.info(`নতুন ভার্সন v${result.latestVersion} পাওয়া গেছে!`, {
+                description: "এক ক্লিকেই অ্যাপের ভেতরে নতুন আপডেট ইনস্টল করুন।",
+                duration: 9000,
+                action: {
+                  label: "আপডেট করুন",
+                  onClick: () => setShowUpdateModal(true),
+                },
+              });
             }
           }
-          setUpdateInfo(result);
-          setShowUpdateModal(true);
-        } else if (isManual) {
-          toast.success(`You are using the latest version (v${result.currentVersion})`);
+        } else {
+          setUpdateInfo(null);
+          broadcastAvailableUpdate(null);
+          if (isManual) {
+            toast.success(`You are using the latest version (v${result.currentVersion})`);
+          }
         }
       } catch (err) {
         console.warn("[AppUpdate] Version check background notice:", err);
@@ -184,7 +235,21 @@ export function App() {
       }).catch(() => null);
     }
 
-    // 3. Custom event listener for manual check from UI
+    // 3. Network reconnect listener & periodic 30-minute background check on native mobile
+    const handleOnline = () => {
+      if (Capacitor.isNativePlatform()) {
+        void performUpdateCheck(false);
+      }
+    };
+    window.addEventListener("online", handleOnline);
+
+    const periodicInterval = Capacitor.isNativePlatform()
+      ? setInterval(() => {
+          void performUpdateCheck(false);
+        }, 30 * 60 * 1000)
+      : null;
+
+    // 4. Custom event listener for manual check from UI
     const handleManualCheck = (e: Event) => {
       const isManual = (e as CustomEvent)?.detail?.manual ?? true;
       void performUpdateCheck(isManual);
@@ -194,9 +259,13 @@ export function App() {
     return () => {
       isMounted = false;
       clearTimeout(timer);
+      if (periodicInterval) {
+        clearInterval(periodicInterval);
+      }
       if (listenerHandle?.remove) {
         listenerHandle.remove();
       }
+      window.removeEventListener("online", handleOnline);
       window.removeEventListener("hamko_check_app_update", handleManualCheck);
     };
   }, []);
@@ -405,6 +474,12 @@ export function App() {
   return (
     <>
       {view}
+      <AppUpdateBanner
+        visible={Boolean(updateInfo?.hasUpdate) && !showUpdateModal && !updateBannerDismissed}
+        updateInfo={updateInfo}
+        onOpenModal={() => setShowUpdateModal(true)}
+        onDismissSession={() => setUpdateBannerDismissed(true)}
+      />
       <AppUpdateModal
         open={showUpdateModal}
         updateInfo={updateInfo}

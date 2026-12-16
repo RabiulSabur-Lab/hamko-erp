@@ -14,13 +14,18 @@ concurrency:
 
 jobs:
   build:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (!contains(github.event.head_commit.message, '[skip ci]') &&
+       !contains(github.event.head_commit.message, '[ci skip]') &&
+       github.actor != 'github-actions[bot]')
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 10
+          fetch-depth: 0
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -28,40 +33,106 @@ jobs:
           node-version: 22
           cache: 'npm'
 
-      - name: Sync APK Version Metadata & Release Notes
+      - name: Auto-Bump APK Version, Sync Metadata & Generate Release Notes
         id: version_meta
         run: |
           node -e '
             const fs = require("fs");
             const { execSync } = require("child_process");
+
             const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
             const pubVer = fs.existsSync("public/version.json")
               ? JSON.parse(fs.readFileSync("public/version.json", "utf8"))
               : {};
 
-            const versionName = String(pubVer.version || pkg.version || "1.2.3").trim();
+            const parseSemver = (v) => {
+              const parts = String(v || "1.2.5").replace(/^v/i, "").replace(/[^0-9.]/g, "").split(".");
+              return [
+                Math.max(0, parseInt(parts[0] || "1", 10) || 0),
+                Math.max(0, parseInt(parts[1] || "0", 10) || 0),
+                Math.max(0, parseInt(parts[2] || "0", 10) || 0),
+              ];
+            };
+
+            let currentVersion = String(pubVer.version || pkg.version || "1.2.5").trim();
             const parsedCode = Number(pubVer.versionCode || pkg.versionCode);
-            let versionCode = Number.isFinite(parsedCode) && parsedCode > 0 ? Math.floor(parsedCode) : 123;
-            if (!Number.isFinite(parsedCode) || parsedCode <= 0) {
-              const parts = versionName.replace(/[^0-9.]/g, "").split(".");
-              const major = parseInt(parts[0] || "1", 10);
-              const minor = parseInt(parts[1] || "2", 10);
-              const patch = parseInt(parts[2] || "3", 10);
-              versionCode = (major * 100) + (minor * 10) + patch;
+            let currentCode = Number.isFinite(parsedCode) && parsedCode > 0 ? Math.floor(parsedCode) : 125;
+
+            // Detect whether this commit already bumped version/versionCode manually
+            let manuallyBumped = false;
+            try {
+              const prevRaw = execSync("git show HEAD~1:public/version.json", { stdio: ["pipe", "pipe", "ignore"] }).toString();
+              const prevObj = JSON.parse(prevRaw);
+              const prevCode = Number(prevObj.versionCode) || 0;
+              const prevVer = String(prevObj.version || "").trim();
+              if (currentCode > prevCode || (prevVer && currentVersion !== prevVer)) {
+                manuallyBumped = true;
+              }
+            } catch {}
+
+            // Collect existing git tags so we never collide with an already-published release tag
+            const existingTags = new Set();
+            try {
+              execSync("git fetch --tags --quiet", { stdio: "ignore" });
+              const rawTags = execSync("git tag -l \"v*\"").toString().trim();
+              if (rawTags) {
+                rawTags.split(/\r?\n/).forEach((t) => existingTags.add(t.trim()));
+              }
+            } catch {}
+
+            let [major, minor, patch] = parseSemver(currentVersion);
+            let versionName = `${major}.${minor}.${patch}`;
+            let versionCode = currentCode;
+            let didAutoBump = false;
+
+            if (!manuallyBumped || existingTags.has(`v${versionName}`)) {
+              patch += 1;
+              versionCode += 1;
+              versionName = `${major}.${minor}.${patch}`;
+              while (existingTags.has(`v${versionName}`)) {
+                patch += 1;
+                versionCode += 1;
+                versionName = `${major}.${minor}.${patch}`;
+              }
+              didAutoBump = true;
             }
 
-            let commitLog = "• Real-time cloud sync & mobile ERP enhancements";
+            // Build fresh commit highlights since the last release tag (excluding bot/skip-ci commits)
+            let commitBullets = [];
             try {
-              commitLog = execSync("git log -5 --pretty=format:\"• %s (%h)\"").toString().trim() || commitLog;
+              let rangeSpec = "-5";
+              try {
+                const lastTag = execSync("git describe --tags --abbrev=0", { stdio: ["pipe", "pipe", "ignore"] }).toString().trim();
+                if (lastTag) rangeSpec = `${lastTag}..HEAD`;
+              } catch {}
+              const rawLog = execSync(`git log ${rangeSpec} --no-merges --pretty=format:"%s (%h)"`).toString().trim();
+              if (rawLog) {
+                commitBullets = rawLog
+                  .split(/\r?\n/)
+                  .map((line) => line.trim())
+                  .filter((line) => line && !/\[skip ci\]|\[ci skip\]|chore\(release\): auto-bump/i.test(line))
+                  .slice(0, 6)
+                  .map((line) => `• ${line}`);
+              }
             } catch {}
-            const releaseNotes = String(pubVer.releaseNotes || commitLog).trim();
+
+            const commitLog = commitBullets.length > 0
+              ? commitBullets.join("\n")
+              : "• Performance improvements, real-time cloud sync & mobile ERP enhancements";
+
+            const releaseNotes = (!didAutoBump && pubVer.releaseNotes && String(pubVer.releaseNotes).trim())
+              ? String(pubVer.releaseNotes).trim()
+              : commitLog;
+
             const nowIso = new Date().toISOString();
             const apkUrl = "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk";
 
+            // 1. Update package.json
             pkg.version = versionName;
             pkg.versionCode = versionCode;
             fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
 
+            // 2. Update public/version.json and root version.json
             for (const targetPath of ["public/version.json", "version.json"]) {
               let vObj = {};
               if (fs.existsSync(targetPath)) {
@@ -76,8 +147,20 @@ jobs:
               vObj.releaseNotes = releaseNotes;
               vObj.developer = vObj.developer || "Rabiul Sabur";
               vObj.developerBn = vObj.developerBn || "রবিউল সবুর";
-              vObj.releasedAt = vObj.releasedAt || nowIso;
+              vObj.releasedAt = nowIso;
               fs.writeFileSync(targetPath, JSON.stringify(vObj, null, 2) + "\n");
+            }
+
+            // 3. Update capacitor.config.ts version
+            if (fs.existsSync("capacitor.config.ts")) {
+              const capRaw = fs.readFileSync("capacitor.config.ts", "utf8");
+              const capUpdated = capRaw.replace(
+                /(version:\s*["\x27])([^"\x27]+)(["\x27])/,
+                (_, prefix, _oldVal, suffix) => `${prefix}${versionName}${suffix}`
+              );
+              if (capUpdated !== capRaw) {
+                fs.writeFileSync("capacitor.config.ts", capUpdated, "utf8");
+              }
             }
 
             const bodyMd = [
@@ -86,20 +169,24 @@ jobs:
               `- **Direct APK Download:** ${apkUrl}`,
               `- **Released At (UTC):** ${nowIso}`,
               "",
-              "### Release Highlights",
+              "### What\x27s New",
               releaseNotes,
-              "",
-              "### Recent Commits",
-              commitLog,
               "",
             ].join("\n");
             fs.writeFileSync("release-notes.md", bodyMd, "utf8");
 
             fs.appendFileSync(
               process.env.GITHUB_OUTPUT,
-              `app_version_name=${versionName}\napp_version_code=${versionCode}\nrelease_tag=v${versionName}\n`
+              [
+                `app_version_name=${versionName}`,
+                `app_version_code=${versionCode}`,
+                `release_tag=v${versionName}`,
+                `released_at=${nowIso}`,
+                `did_auto_bump=${didAutoBump}`,
+                "",
+              ].join("\n")
             );
-            console.log(`Synced APK version: v${versionName} (code ${versionCode})`);
+            console.log(`Prepared release: v${versionName} (code ${versionCode}, autoBumped=${didAutoBump})`);
           '
 
       - name: Install npm dependencies
@@ -241,7 +328,7 @@ jobs:
           path: android/app/build/outputs/apk/final/Hamko Erp.apk
           if-no-files-found: error
 
-      - name: Publish GitHub Release with Hamko Erp.apk
+      - name: Publish GitHub Release with Hamko Erp.apk & version.json
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version_meta.outputs.release_tag }}
@@ -249,14 +336,17 @@ jobs:
           body_path: release-notes.md
           files: |
             android/app/build/outputs/apk/final/Hamko Erp.apk
+            public/version.json
           draft: false
           prerelease: false
           make_latest: 'true'
 
-      - name: Verify Live Release Download URL & Sync version.json
+      - name: Verify Live Release URL & Commit Auto-Bumped Version Files to main
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.version_meta.outputs.release_tag }}
+          APP_VERSION_NAME: ${{ steps.version_meta.outputs.app_version_name }}
+          APP_VERSION_CODE: ${{ steps.version_meta.outputs.app_version_code }}
           REPO: ${{ github.repository }}
         run: |
           RELEASE_JSON="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${REPO}/releases/tags/${RELEASE_TAG}")"
@@ -288,30 +378,55 @@ jobs:
             exit 1
           fi
 
-          # Sync public/version.json & version.json on main ONLY if apkUrl differs from the live verified URL
-          git checkout -- package.json public/version.json version.json
-          CHANGED="$(VERIFIED_URL="$VERIFIED_URL" node -e '
+          # Preserve the newly generated version metadata before syncing with remote main
+          cp public/version.json /tmp/hamko-new-version.json
+          git checkout -- .
+          git fetch origin "${GITHUB_REF_NAME}"
+          git reset --hard "origin/${GITHUB_REF_NAME}"
+
+          # Apply verified version bump atomically onto latest origin/main (preserving any concurrent package.json deps)
+          VERIFIED_URL="$VERIFIED_URL" node -e '
             const fs = require("fs");
-            let changed = false;
-            for (const p of ["public/version.json", "version.json"]) {
-              if (!fs.existsSync(p)) continue;
-              const obj = JSON.parse(fs.readFileSync(p, "utf8"));
-              if (obj.apkUrl !== process.env.VERIFIED_URL) {
-                obj.apkUrl = process.env.VERIFIED_URL;
-                fs.writeFileSync(p, JSON.stringify(obj, null, 2) + "\n");
-                changed = true;
-              }
+            const newVer = JSON.parse(fs.readFileSync("/tmp/hamko-new-version.json", "utf8"));
+            newVer.apkUrl = process.env.VERIFIED_URL || newVer.apkUrl;
+
+            const curPub = fs.existsSync("public/version.json")
+              ? JSON.parse(fs.readFileSync("public/version.json", "utf8"))
+              : {};
+            const curCode = Number(curPub.versionCode) || 0;
+            const targetCode = Number(newVer.versionCode) || 0;
+            if (curCode > targetCode) {
+              console.log(`Remote main already has newer versionCode (${curCode} > ${targetCode}); skipping version write.`);
+              process.exit(0);
             }
-            console.log(changed ? "true" : "false");
-          ')"
-          if [ "$CHANGED" = "true" ]; then
+
+            const jsonOut = JSON.stringify(newVer, null, 2) + "\n";
+            fs.writeFileSync("public/version.json", jsonOut, "utf8");
+            fs.writeFileSync("version.json", jsonOut, "utf8");
+
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            pkg.version = newVer.version;
+            pkg.versionCode = newVer.versionCode;
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n", "utf8");
+
+            if (fs.existsSync("capacitor.config.ts")) {
+              const capRaw = fs.readFileSync("capacitor.config.ts", "utf8");
+              const capUpdated = capRaw.replace(
+                /(version:\s*["\x27])([^"\x27]+)(["\x27])/,
+                (_, prefix, _oldVal, suffix) => `${prefix}${newVer.version}${suffix}`
+              );
+              fs.writeFileSync("capacitor.config.ts", capUpdated, "utf8");
+            }
+          '
+          rm -f /tmp/hamko-new-version.json
+
+          if [ -n "$(git status --porcelain public/version.json version.json package.json capacitor.config.ts)" ]; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add public/version.json version.json
-            git commit -m "chore(release): sync verified APK download URL [skip ci]"
-            git pull --rebase origin "${GITHUB_REF_NAME}"
+            git add public/version.json version.json package.json capacitor.config.ts
+            git commit -m "chore(release): auto-bump to v${APP_VERSION_NAME} [skip ci]"
             git push origin "HEAD:${GITHUB_REF_NAME}"
-            echo "Synced version.json files with live URL: ${VERIFIED_URL}"
+            echo "Committed & pushed auto-bumped version v${APP_VERSION_NAME} (Build ${APP_VERSION_CODE}) with [skip ci]."
           else
-            echo "public/version.json and version.json already match verified URL: ${VERIFIED_URL}"
+            echo "Version files on origin/${GITHUB_REF_NAME} are already up to date for v${APP_VERSION_NAME}."
           fi

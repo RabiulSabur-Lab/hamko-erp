@@ -76,10 +76,45 @@ export const GITHUB_ROOT_VERSION_URL =
   "https://raw.githubusercontent.com/RabiulSabur-Lab/hamko-erp/main/version.json";
 export const HOSTED_VERSION_URL =
   "https://hamko-erp.vercel.app/version.json";
-export const GITHUB_PAGES_VERSION_URL =
-  "https://rabiulsabur-lab.github.io/hamko-erp/version.json";
+export const GITHUB_LATEST_RELEASE_API_URL =
+  "https://api.github.com/repos/RabiulSabur-Lab/hamko-erp/releases/latest";
 export const GITHUB_LATEST_RELEASE_APK =
   "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk";
+
+const DISMISSED_VERSION_KEY = "hamko_app_update_dismissed_version";
+const DISMISSED_AT_KEY = "hamko_app_update_dismissed_at";
+const UPDATE_DISMISS_TTL_MS = 12 * 60 * 60 * 1000; // Re-remind after 12 hours
+
+export function getUpdateVersionKey(version: string, versionCode: number | string): string {
+  return `${String(version || "").trim()}:${Number(versionCode) || 0}`;
+}
+
+export function dismissAppUpdatePrompt(version: string, versionCode: number | string): void {
+  try {
+    localStorage.setItem(DISMISSED_VERSION_KEY, getUpdateVersionKey(version, versionCode));
+    localStorage.setItem(DISMISSED_AT_KEY, Date.now().toString());
+  } catch {
+    // Storage unavailable
+  }
+}
+
+export function isAppUpdateDismissedRecently(version: string, versionCode: number | string): boolean {
+  try {
+    const dismissed = localStorage.getItem(DISMISSED_VERSION_KEY);
+    if (!dismissed) return false;
+    const expectedKey = getUpdateVersionKey(version, versionCode);
+    const matchesCurrent = dismissed === expectedKey || dismissed === String(version || "").trim();
+    if (!matchesCurrent) return false;
+
+    const dismissedAt = Number(localStorage.getItem(DISMISSED_AT_KEY) || "0");
+    if (!Number.isFinite(dismissedAt) || dismissedAt <= 0) {
+      return false;
+    }
+    return Date.now() - dismissedAt < UPDATE_DISMISS_TTL_MS;
+  } catch {
+    return false;
+  }
+}
 
 export const DEFAULT_FALLBACK_METADATA: AppVersionMetadata = {
   version: BUNDLED_APP_VERSION,
@@ -199,16 +234,79 @@ export async function getCurrentAppInfo(): Promise<CurrentAppInfo> {
 }
 
 /**
- * Fetches the latest version metadata by querying hosted dynamic endpoints,
- * with fallbacks to Supabase app_versions table and bundled asset fallbacks.
+ * Queries GitHub's Latest Release API (CORS-enabled, 60s max-age) as a live fallback
+ * when raw version.json endpoints are unreachable or briefly CDN-cached during a manual check.
  */
-export async function fetchLatestAppVersion(): Promise<AppVersionMetadata | null> {
+async function fetchLatestFromGitHubReleaseApi(): Promise<AppVersionMetadata | null> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 5000);
+  try {
+    const url = `${GITHUB_LATEST_RELEASE_API_URL}?_t=${Date.now()}`;
+    const res = await fetch(url, {
+      signal: controller.signal,
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    const rel = await res.json();
+    const rawTag = String(rel?.tag_name || "").trim();
+    if (!rawTag) return null;
+
+    const cleanVersion = rawTag.replace(/^v/i, "").trim();
+    const nameStr = String(rel?.name || "");
+    const buildMatch = nameStr.match(/build\s*#?\s*(\d+)/i);
+    let versionCode = buildMatch ? parseInt(buildMatch[1], 10) : 0;
+    if (!Number.isFinite(versionCode) || versionCode <= 0) {
+      const parts = cleanVersion.replace(/[^0-9.]/g, "").split(".");
+      const major = parseInt(parts[0] || "1", 10) || 1;
+      const minor = parseInt(parts[1] || "0", 10) || 0;
+      const patch = parseInt(parts[2] || "0", 10) || 0;
+      versionCode = major * 100 + minor * 10 + patch;
+    }
+
+    const assets = Array.isArray(rel?.assets) ? rel.assets : [];
+    const apkAsset = assets.find((a: any) => /\.apk$/i.test(String(a?.name || "")));
+    const apkUrl = sanitizeApkUrl(apkAsset?.browser_download_url || GITHUB_LATEST_RELEASE_APK);
+
+    const rawBody = String(rel?.body || "");
+    const cleanedNotes = rawBody
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith("#") && !l.startsWith("- **Direct APK") && !l.startsWith("- **Released At"))
+      .join("\n")
+      .trim();
+
+    return {
+      version: cleanVersion,
+      versionCode,
+      minSupportedVersion: "1.0.0",
+      forceUpdate: false,
+      apkUrl,
+      releaseNotes: cleanedNotes || undefined,
+      releasedAt: rel?.published_at || undefined,
+      platform: "android",
+    };
+  } catch (err) {
+    console.debug("[AppUpdate] GitHub Release API fallback notice:", err);
+    return null;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+/**
+ * Fetches the latest version metadata by querying hosted dynamic endpoints,
+ * with fallbacks to GitHub Releases API, Supabase app_versions table, and bundled asset fallbacks.
+ */
+export async function fetchLatestAppVersion(options?: {
+  forceFresh?: boolean;
+}): Promise<AppVersionMetadata | null> {
   const candidateEndpoints = [
     GITHUB_RAW_VERSION_URL,
     GITHUB_ROOT_VERSION_URL,
     HOSTED_VERSION_URL,
-    GITHUB_PAGES_VERSION_URL,
   ];
+
+  let bestCandidate: AppVersionMetadata | null = null;
 
   // 1. Primary: Query hosted dynamic endpoints with timeout (no custom headers to avoid cross-origin CORS preflight failures)
   for (const endpoint of candidateEndpoints) {
@@ -225,7 +323,7 @@ export async function fetchLatestAppVersion(): Promise<AppVersionMetadata | null
         const json = await res.json();
         if (json && json.version) {
           const apkUrl = sanitizeApkUrl(json.apkUrl);
-          return {
+          bestCandidate = {
             version: String(json.version).trim(),
             versionCode: Number(json.versionCode) || 1,
             minSupportedVersion: json.minSupportedVersion ? String(json.minSupportedVersion).trim() : undefined,
@@ -235,6 +333,7 @@ export async function fetchLatestAppVersion(): Promise<AppVersionMetadata | null
             releasedAt: json.releasedAt || undefined,
             platform: json.platform || "android",
           };
+          break;
         }
       }
     } catch (err) {
@@ -243,6 +342,25 @@ export async function fetchLatestAppVersion(): Promise<AppVersionMetadata | null
     } finally {
       clearTimeout(timeoutId);
     }
+  }
+
+  // On manual check (or if all raw endpoints failed), also verify against GitHub Latest Release API
+  // so newly auto-released APKs are discovered immediately even if raw CDN is briefly cached.
+  if (!bestCandidate || options?.forceFresh) {
+    const apiRelease = await fetchLatestFromGitHubReleaseApi();
+    if (apiRelease) {
+      if (
+        !bestCandidate ||
+        apiRelease.versionCode > bestCandidate.versionCode ||
+        compareSemver(apiRelease.version, bestCandidate.version) > 0
+      ) {
+        bestCandidate = apiRelease;
+      }
+    }
+  }
+
+  if (bestCandidate) {
+    return bestCandidate;
   }
 
   // 2. Secondary: Query Supabase app_versions table
@@ -340,7 +458,10 @@ export function isForceUpdateRequired(
  * High-level update checker that performs full discovery and comparison.
  * In web browsers, by default it avoids prompting unless allowWeb is explicitly passed.
  */
-export async function checkForAppUpdate(options?: { allowWeb?: boolean }): Promise<AppUpdateCheckResult> {
+export async function checkForAppUpdate(options?: {
+  allowWeb?: boolean;
+  forceFresh?: boolean;
+}): Promise<AppUpdateCheckResult> {
   try {
     const isNative = Capacitor.isNativePlatform();
     const current = await getCurrentAppInfo();
@@ -358,7 +479,7 @@ export async function checkForAppUpdate(options?: { allowWeb?: boolean }): Promi
       };
     }
 
-    const latest = await fetchLatestAppVersion();
+    const latest = await fetchLatestAppVersion({ forceFresh: options?.forceFresh });
 
     if (!latest) {
       return {

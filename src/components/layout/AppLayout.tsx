@@ -37,9 +37,28 @@ export function AppLayout({ children }: { children: ReactNode }) {
   const { path, navigate } = useRouter();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [availableUpdateVersion, setAvailableUpdateVersion] = useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    const existing = (window as any).__HAMKO_AVAILABLE_UPDATE__;
+    return existing?.hasUpdate && existing?.latestVersion ? String(existing.latestVersion) : null;
+  });
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.innerWidth < 768 : false,
   );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onUpdateAvailable = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      setAvailableUpdateVersion(
+        detail?.hasUpdate && detail?.latestVersion ? String(detail.latestVersion) : null,
+      );
+    };
+    window.addEventListener("hamko_app_update_available", onUpdateAvailable);
+    return () => {
+      window.removeEventListener("hamko_app_update_available", onUpdateAvailable);
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -360,11 +379,17 @@ export function AppLayout({ children }: { children: ReactNode }) {
             <div className="relative">
               <button
                 onClick={() => setUserMenuOpen(!userMenuOpen)}
-                className="flex items-center gap-1.5 rounded-lg p-1 hover:bg-accent transition-colors"
+                className="relative flex items-center gap-1.5 rounded-lg p-1 hover:bg-accent transition-colors"
               >
                 <div className="flex h-8 w-8 items-center justify-center rounded-full bg-primary text-xs font-semibold text-primary-foreground shadow-xs">
                   {initials(displayFullName)}
                 </div>
+                {availableUpdateVersion && (
+                  <span
+                    className="absolute right-0.5 top-0.5 h-2.5 w-2.5 rounded-full bg-emerald-500 ring-2 ring-background animate-pulse"
+                    title={`Update v${availableUpdateVersion} available`}
+                  />
+                )}
               </button>
               {userMenuOpen && (
                 <>
@@ -389,7 +414,14 @@ export function AppLayout({ children }: { children: ReactNode }) {
                       className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-sm text-foreground hover:bg-accent transition-colors"
                     >
                       <Download className="h-4 w-4 text-primary" />
-                      <span>{lang === "bn" ? "অ্যাপ আপডেট চেক করুন" : "Check for Updates"}</span>
+                      <span className="flex-1 text-left">
+                        {lang === "bn" ? "অ্যাপ আপডেট চেক করুন" : "Check for Updates"}
+                      </span>
+                      {availableUpdateVersion && (
+                        <Badge className="text-[10px] px-1.5 py-0 bg-emerald-600 text-white">
+                          v{availableUpdateVersion}
+                        </Badge>
+                      )}
                     </button>
                     <button
                       onClick={async () => {
@@ -482,7 +514,14 @@ export function AppLayout({ children }: { children: ReactNode }) {
                       className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-sm text-foreground hover:bg-accent transition-colors"
                     >
                       <Download className="h-4 w-4 text-primary" />
-                      <span>{lang === "bn" ? "অ্যাপ আপডেট চেক করুন" : "Check for Updates"}</span>
+                      <span className="flex-1 text-left">
+                        {lang === "bn" ? "অ্যাপ আপডেট চেক করুন" : "Check for Updates"}
+                      </span>
+                      {availableUpdateVersion && (
+                        <Badge className="text-[10px] px-1.5 py-0 bg-emerald-600 text-white">
+                          v{availableUpdateVersion}
+                        </Badge>
+                      )}
                     </button>
                     <button
                       onClick={async () => {
