@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.10",
-  "versionCode": 130,
+  "version": "1.2.11",
+  "versionCode": 131,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• style(orders): fit Order Items columns cleanly with table-fixed and balanced widths (cfbbbba)",
+  "releaseNotes": "• fix(auth,rls): eliminate public.users RLS recursion and add Auth rate-limit cooldown UX (a54ee0e)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-20T11:13:26.023Z"
+  "releasedAt": "2026-12-20T11:41:25.621Z"
 }
