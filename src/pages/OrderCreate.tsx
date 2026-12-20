@@ -1725,7 +1725,7 @@ export function OrderCreate() {
                   <TableRow className="hover:bg-transparent">
                     <TableHead className="w-44 min-w-[160px]">{t("category") || "Category"}</TableHead>
                     <TableHead className="min-w-[220px]">Product</TableHead>
-                    <TableHead className="w-20 min-w-[76px] text-center">Qty</TableHead>
+                    <TableHead className="w-[72px] min-w-[68px] px-1.5 text-center">Qty</TableHead>
                     <TableHead className="w-32">
                       <div className="flex items-center gap-1">
                         <span>{t("priceTier") || "Price Tier"}</span>
@@ -1741,9 +1741,9 @@ export function OrderCreate() {
                         </span>
                       </div>
                     </TableHead>
-                    <TableHead className="w-32 min-w-[128px] text-right">Selling Price</TableHead>
-                    <TableHead className="w-24 text-right">Discount</TableHead>
-                    <TableHead className="w-28 text-right">Subtotal</TableHead>
+                    <TableHead className="w-36 min-w-[144px] text-right">Selling Price</TableHead>
+                    <TableHead className="w-[72px] max-w-[72px] px-1.5 text-right">Discount</TableHead>
+                    <TableHead className="w-28 text-right whitespace-nowrap">Subtotal</TableHead>
                     <TableHead className="w-10 text-center"></TableHead>
                   </TableRow>
                 </TableHeader>
@@ -1857,7 +1857,7 @@ export function OrderCreate() {
                           </TableCell>
 
                           {/* Quantity (strict fixed height & width — warning indicator shown in Product status line + border/tooltip) */}
-                          <TableCell className="p-2 align-top w-20 min-w-[76px]">
+                          <TableCell className="p-2 align-top w-[72px] min-w-[68px]">
                             <Input
                               type="number"
                               min="1"
@@ -1866,7 +1866,7 @@ export function OrderCreate() {
                               onChange={(e) => updateItem(idx, "quantity", e.target.value)}
                               onBlur={() => updateItem(idx, "quantity", Math.max(1, Math.round(Number(it.quantity) || 1)))}
                               className={cn(
-                                "h-9 max-h-9 w-full text-center font-mono px-2",
+                                "h-9 max-h-9 w-full text-center font-mono px-1.5",
                                 isRowOverStock && (
                                   isDraft
                                     ? "border-amber-400 text-amber-900 dark:text-amber-200 bg-amber-50/50 dark:bg-amber-950/20 focus-visible:ring-amber-400 font-medium"
@@ -1915,7 +1915,7 @@ export function OrderCreate() {
                           </TableCell>
 
                           {/* Selling Price */}
-                          <TableCell className="p-2 align-top w-32 min-w-[128px]">
+                          <TableCell className="p-2 align-top w-36 min-w-[144px]">
                             <Input
                               type="number"
                               step="0.01"
@@ -1923,12 +1923,12 @@ export function OrderCreate() {
                               value={it.unit_price}
                               onChange={(e) => updateItem(idx, "unit_price", e.target.value)}
                               onBlur={() => updateItem(idx, "unit_price", Math.max(0, r2(Number(it.unit_price) || 0)))}
-                              className="h-9 max-h-9 w-full min-w-[112px] px-2 font-mono text-right"
+                              className="h-9 max-h-9 w-full min-w-[128px] px-2 font-mono text-right"
                             />
                           </TableCell>
 
                           {/* Discount */}
-                          <TableCell className="p-2 align-top">
+                          <TableCell className="p-1.5 align-top w-[72px] max-w-[72px]">
                             <Input
                               type="number"
                               step="0.01"
@@ -1936,14 +1936,14 @@ export function OrderCreate() {
                               value={it.discount}
                               onChange={(e) => updateItem(idx, "discount", e.target.value)}
                               onBlur={() => updateItem(idx, "discount", Math.max(0, r2(Number(it.discount) || 0)))}
-                              className="h-9 max-h-9 font-mono text-right"
+                              className="h-9 max-h-9 w-full max-w-[64px] ml-auto px-1.5 font-mono text-right [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                               placeholder="0"
                             />
                           </TableCell>
 
                           {/* Subtotal */}
-                          <TableCell className="p-2 text-right font-mono font-medium align-top">
-                            <div className="h-9 flex items-center justify-end">
+                          <TableCell className="p-2 text-right font-mono font-medium align-top w-28 whitespace-nowrap">
+                            <div className="h-9 flex items-center justify-end whitespace-nowrap">
                               {formatBDT(it.subtotal || 0)}
                             </div>
                           </TableCell>

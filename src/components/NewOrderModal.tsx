@@ -1251,8 +1251,8 @@ export function NewOrderModal({
                   <TableRow className="hover:bg-transparent">
                     <TableHead className="w-40 min-w-[152px]">{t("category") || "Category"}</TableHead>
                     <TableHead className="min-w-[194px]">{t("product")}</TableHead>
-                    <TableHead className="w-20 min-w-[76px] text-center">{t("quantity")}</TableHead>
-                    <TableHead className="w-32">
+                    <TableHead className="w-[72px] min-w-[68px] px-1.5 text-center">{t("quantity")}</TableHead>
+                    <TableHead className="w-[120px]">
                       <div className="flex items-center gap-1">
                         <span>{t("priceTier")}</span>
                         <span
@@ -1267,9 +1267,9 @@ export function NewOrderModal({
                         </span>
                       </div>
                     </TableHead>
-                    <TableHead className="w-32 min-w-[128px] text-right">{t("unitPrice")}</TableHead>
-                    <TableHead className="w-20 text-right">{t("discount")}</TableHead>
-                    <TableHead className="w-24 text-right">{t("subtotal")}</TableHead>
+                    <TableHead className="w-36 min-w-[144px] text-right">{t("unitPrice")}</TableHead>
+                    <TableHead className="w-[72px] max-w-[72px] px-1.5 text-right">{t("discount")}</TableHead>
+                    <TableHead className="w-[104px] text-right whitespace-nowrap">{t("subtotal")}</TableHead>
                     <TableHead className="w-10 text-center"></TableHead>
                   </TableRow>
                 </TableHeader>
@@ -1387,7 +1387,7 @@ export function NewOrderModal({
                           </TableCell>
 
                           {/* Quantity (strict fixed height & width — warning indicator shown in Product status line + border/tooltip) */}
-                          <TableCell className="p-2 align-top w-20 min-w-[76px]">
+                          <TableCell className="p-2 align-top w-[72px] min-w-[68px]">
                             <Input
                               type="number"
                               min="1"
@@ -1396,7 +1396,7 @@ export function NewOrderModal({
                               onChange={(e) => updateItem(idx, "quantity", e.target.value)}
                               onBlur={() => updateItem(idx, "quantity", Math.max(1, Math.round(Number(it.quantity) || 1)))}
                               className={cn(
-                                "h-9 max-h-9 w-full text-center font-mono px-2",
+                                "h-9 max-h-9 w-full text-center font-mono px-1.5",
                                 isRowOverStock && (
                                   isDraft
                                     ? "border-amber-400 text-amber-900 dark:text-amber-200 bg-amber-50/50 dark:bg-amber-950/20 focus-visible:ring-amber-400 font-medium"
@@ -1445,7 +1445,7 @@ export function NewOrderModal({
                           </TableCell>
 
                           {/* Unit Price - Directly editable per line item */}
-                          <TableCell className="p-2 align-top w-32 min-w-[128px]">
+                          <TableCell className="p-2 align-top w-36 min-w-[144px]">
                             <Input
                               type="number"
                               step="0.01"
@@ -1453,13 +1453,13 @@ export function NewOrderModal({
                               value={it.unit_price}
                               onChange={(e) => updateItem(idx, "unit_price", e.target.value)}
                               onBlur={() => updateItem(idx, "unit_price", Math.max(0, r2(Number(it.unit_price) || 0)))}
-                              className="h-9 max-h-9 w-full min-w-[112px] px-2 font-mono text-right"
+                              className="h-9 max-h-9 w-full min-w-[128px] px-2 font-mono text-right"
                               title="Click to override unit price"
                             />
                           </TableCell>
 
                           {/* Discount per line item */}
-                          <TableCell className="p-2 align-top">
+                          <TableCell className="p-1.5 align-top w-[72px] max-w-[72px]">
                             <Input
                               type="number"
                               step="0.01"
@@ -1467,13 +1467,13 @@ export function NewOrderModal({
                               value={it.discount}
                               onChange={(e) => updateItem(idx, "discount", e.target.value)}
                               onBlur={() => updateItem(idx, "discount", Math.max(0, r2(Number(it.discount) || 0)))}
-                              className="h-9 max-h-9 text-right"
+                              className="h-9 max-h-9 w-full max-w-[64px] ml-auto px-1.5 font-mono text-right [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                             />
                           </TableCell>
 
                           {/* Line Subtotal */}
-                          <TableCell className="p-2 text-right font-medium align-top">
-                            <div className="h-9 flex items-center justify-end font-mono">
+                          <TableCell className="p-2 text-right font-medium align-top w-[104px] whitespace-nowrap">
+                            <div className="h-9 flex items-center justify-end font-mono whitespace-nowrap">
                               {formatBDT(it.subtotal || 0)}
                             </div>
                           </TableCell>
