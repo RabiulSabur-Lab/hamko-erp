@@ -28,6 +28,7 @@ import {
   RefreshCw,
   Download,
   History,
+  Clock,
 } from "lucide-react";
 import { toast } from "sonner";
 import { supabase } from "@/lib/supabase";
@@ -47,14 +48,31 @@ import {
   updateManagedUser,
   deleteManagedUser,
   createManagedUser,
+  parseAuthRateLimitSeconds,
 } from "@/services/userService";
+
+const CREATE_USER_COOLDOWN_KEY = "hamko_user_create_cooldown_until";
+
+function readInitialCreateCooldown(): number {
+  try {
+    if (typeof window === "undefined") return 0;
+    const until = Number(window.sessionStorage.getItem(CREATE_USER_COOLDOWN_KEY) || "0");
+    if (!Number.isFinite(until) || until <= Date.now()) {
+      window.sessionStorage.removeItem(CREATE_USER_COOLDOWN_KEY);
+      return 0;
+    }
+    return Math.ceil((until - Date.now()) / 1000);
+  } catch {
+    return 0;
+  }
+}
 
 export { type SystemRole, type ManagedUser, DEFAULT_SYSTEM_USERS, getUserDisplayCode };
 
 export function UserManagement() {
   const queryClient = useQueryClient();
   const { user: currentAuthUser, refreshProfile } = useAuth();
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
 
   const [users, setUsers] = useState<ManagedUser[]>(() => getStoredUsers());
   const [loading, setLoading] = useState(() => getStoredUsers().length === 0);
@@ -63,6 +81,50 @@ export function UserManagement() {
   const [roleFilter, setRoleFilter] = useState("all");
   const mutationVersionRef = useRef(0);
   const mountedRef = useRef(true);
+  const creatingUserRef = useRef(false);
+  const savingEditRef = useRef(false);
+  const [rateLimitCooldown, setRateLimitCooldown] = useState<number>(() => readInitialCreateCooldown());
+
+  const startCreateCooldown = useCallback((seconds: number) => {
+    const safeSec = Math.max(1, Math.min(3600, Math.ceil(seconds)));
+    try {
+      if (typeof window !== "undefined") {
+        window.sessionStorage.setItem(CREATE_USER_COOLDOWN_KEY, String(Date.now() + safeSec * 1000));
+      }
+    } catch {
+      // Ignore storage error
+    }
+    setRateLimitCooldown(safeSec);
+  }, []);
+
+  const isCreateCooldownActive = rateLimitCooldown > 0;
+
+  useEffect(() => {
+    if (!isCreateCooldownActive) {
+      try {
+        if (typeof window !== "undefined") {
+          window.sessionStorage.removeItem(CREATE_USER_COOLDOWN_KEY);
+        }
+      } catch {
+        // Ignore storage error
+      }
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setRateLimitCooldown((prev) => {
+        if (prev <= 1) {
+          try {
+            window.sessionStorage.removeItem(CREATE_USER_COOLDOWN_KEY);
+          } catch {
+            // Ignore storage error
+          }
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isCreateCooldownActive]);
   const usersLoadVersionRef = useRef(0);
   const auditLoadVersionRef = useRef(0);
 
@@ -343,6 +405,7 @@ export function UserManagement() {
   const handleCloseEditModal = () => {
     setEditModalOpen(false);
     setEditingUser(null);
+    savingEditRef.current = false;
     setSavingEdit(false);
     setShowEditPassword(false);
   };
@@ -350,7 +413,16 @@ export function UserManagement() {
   // Submit Handler: Creates user via isolated Supabase Auth client & persists profile
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (submitting) return;
+    if (creatingUserRef.current || submitting) return;
+
+    if (rateLimitCooldown > 0) {
+      toast.warning(
+        lang === "bn"
+          ? `নিরাপত্তার জন্য অনুগ্রহ করে আর ${rateLimitCooldown} সেকেন্ড অপেক্ষা করুন।`
+          : `For security purposes, please wait ${rateLimitCooldown} seconds before creating another user.`,
+      );
+      return;
+    }
 
     const name = formData.fullName.trim();
     const email = formData.email.trim().toLowerCase();
@@ -377,6 +449,7 @@ export function UserManagement() {
       return;
     }
 
+    creatingUserRef.current = true;
     setSubmitting(true);
     mutationVersionRef.current += 1;
 
@@ -404,8 +477,20 @@ export function UserManagement() {
       handleCloseModal();
     } catch (err: any) {
       console.error("Error creating user:", err);
-      toast.error(err.message || "Failed to create user. Please try again.");
+      const cooldownSec = parseAuthRateLimitSeconds(err);
+      if (cooldownSec !== null) {
+        startCreateCooldown(cooldownSec);
+        toast.warning(
+          lang === "bn"
+            ? `Supabase Auth নিরাপত্তা সীমা সক্রিয় আছে। অনুগ্রহ করে ${cooldownSec} সেকেন্ড অপেক্ষা করে আবার চেষ্টা করুন।`
+            : `Security cooldown active: please wait ${cooldownSec} seconds before creating another user.`,
+          { duration: 6000 },
+        );
+      } else {
+        toast.error(err.message || "Failed to create user. Please try again.");
+      }
     } finally {
+      creatingUserRef.current = false;
       setSubmitting(false);
     }
   };
@@ -413,7 +498,8 @@ export function UserManagement() {
   // Save Edit Handler: Updates profiles/users table, auth credentials, and local state
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingUser || savingEdit) return;
+    if (!editingUser || savingEditRef.current || savingEdit) return;
+    savingEditRef.current = true;
 
     const name = editForm.fullName.trim();
     const email = editForm.email.trim().toLowerCase();
@@ -505,6 +591,7 @@ export function UserManagement() {
       console.error("Error updating user:", err);
       toast.error(err.message || "Failed to update user profile.");
     } finally {
+      savingEditRef.current = false;
       setSavingEdit(false);
     }
   };
@@ -1139,6 +1226,28 @@ export function UserManagement() {
             Create a new authorized login credential with system permissions (Super Admin or Sales Officer).
           </p>
 
+          {/* Auth Rate-Limit / Security Cooldown Reminder */}
+          {rateLimitCooldown > 0 && (
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-800 dark:text-amber-300"
+            >
+              <Clock className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+              <div className="space-y-0.5">
+                <p className="font-semibold">
+                  {lang === "bn"
+                    ? `নিরাপত্তা কুলডাউন সক্রিয় (${rateLimitCooldown} সেকেন্ড বাকি)`
+                    : `Security cooldown active (${rateLimitCooldown}s remaining)`}
+                </p>
+                <p className="text-[11px] opacity-90 leading-snug">
+                  {lang === "bn"
+                    ? "একটানা দ্রুত অনুরোধ ঠেকাতে Supabase Auth সাময়িকভাবে নতুন ইউজার তৈরি স্থগিত রেখেছে। কাউন্টডাউন শেষ হলেই আবার চেষ্টা করতে পারবেন।"
+                    : "Supabase Auth temporarily pauses rapid signup requests to prevent spam. You can submit again once the countdown finishes."}
+                </p>
+              </div>
+            </div>
+          )}
+
           {/* Full Name */}
           <div className="space-y-1.5">
             <Label htmlFor="user-fullname" className="text-xs font-semibold">
@@ -1279,13 +1388,18 @@ export function UserManagement() {
             <Button
               type="submit"
               size="sm"
-              disabled={submitting}
+              disabled={submitting || rateLimitCooldown > 0}
               className="gap-1.5"
             >
               {submitting ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
                   Creating User...
+                </>
+              ) : rateLimitCooldown > 0 ? (
+                <>
+                  <Clock className="h-4 w-4" />
+                  {lang === "bn" ? `অপেক্ষা করুন (${rateLimitCooldown}s)` : `Wait ${rateLimitCooldown}s...`}
                 </>
               ) : (
                 <>

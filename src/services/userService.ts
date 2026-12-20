@@ -1273,6 +1273,65 @@ export async function deleteManagedUser(
   return { success: true, mode };
 }
 
+export class AuthRateLimitError extends Error {
+  readonly code = "AUTH_RATE_LIMIT";
+  readonly retryAfterSeconds: number;
+
+  constructor(retryAfterSeconds: number, message?: string) {
+    const safeSeconds = Math.max(1, Math.min(3600, Math.ceil(retryAfterSeconds)));
+    super(
+      message ||
+        `For security purposes, Supabase Auth rate-limited user creation. Please wait ${safeSeconds} seconds and try again.`,
+    );
+    this.name = "AuthRateLimitError";
+    this.retryAfterSeconds = safeSeconds;
+  }
+}
+
+/**
+ * Extracts cooldown seconds from Supabase Auth rate-limit errors such as:
+ * "For security purposes, you can only request this after 42 seconds."
+ * Returns null if the error is not a rate-limit error.
+ */
+export function parseAuthRateLimitSeconds(err: unknown): number | null {
+  if (!err) return null;
+  if (err instanceof AuthRateLimitError) {
+    return err.retryAfterSeconds;
+  }
+  const obj = err as { message?: string; code?: string; status?: number; retryAfterSeconds?: number };
+  if (typeof obj?.retryAfterSeconds === "number" && obj.retryAfterSeconds > 0) {
+    return Math.ceil(obj.retryAfterSeconds);
+  }
+  const msg = String(obj?.message || err || "");
+  const msgLower = msg.toLowerCase();
+  const codeLower = String(obj?.code || "").toLowerCase();
+  const status = Number(obj?.status || 0);
+
+  const isRateLimited =
+    status === 429 ||
+    codeLower.includes("rate_limit") ||
+    codeLower.includes("over_email_send") ||
+    codeLower.includes("over_request") ||
+    msgLower.includes("for security purposes") ||
+    msgLower.includes("only request this after") ||
+    msgLower.includes("rate limit") ||
+    msgLower.includes("too many requests");
+
+  if (!isRateLimited) {
+    return null;
+  }
+
+  const secondsMatch = msg.match(/after\s+(\d+)\s*seconds?/i) || msg.match(/(\d+)\s*seconds?/i);
+  if (secondsMatch?.[1]) {
+    const parsed = parseInt(secondsMatch[1], 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.min(3600, parsed);
+    }
+  }
+
+  return 60;
+}
+
 /**
  * Creates a new user record via isolated Supabase Auth client, persists immediately to localStore
  * with optimistic lock protection, performs a sanitized dual-write to Supabase `users`, and broadcasts global sync.
@@ -1320,6 +1379,13 @@ export async function createManagedUser(formData: {
   );
 
   if (authError) {
+    const rateLimitSeconds = parseAuthRateLimitSeconds(authError);
+    if (rateLimitSeconds !== null) {
+      throw new AuthRateLimitError(
+        rateLimitSeconds,
+        `Security cooldown active: Supabase Auth limits rapid user creation. Please wait ${rateLimitSeconds} seconds before trying again.`,
+      );
+    }
     const errLower = (authError.message || "").toLowerCase();
     if (errLower.includes("already registered") || errLower.includes("taken") || errLower.includes("already exists")) {
       throw new Error("This email is already registered in Supabase Auth.");
