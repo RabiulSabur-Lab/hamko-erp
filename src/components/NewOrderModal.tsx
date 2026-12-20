@@ -1249,8 +1249,8 @@ export function NewOrderModal({
               <Table containerClassName="max-h-[45vh] rounded-lg">
                 <TableHeader>
                   <TableRow className="hover:bg-transparent">
-                    <TableHead className="w-44 min-w-[168px]">{t("category") || "Category"}</TableHead>
-                    <TableHead className="min-w-[210px]">{t("product")}</TableHead>
+                    <TableHead className="w-40 min-w-[152px]">{t("category") || "Category"}</TableHead>
+                    <TableHead className="min-w-[194px]">{t("product")}</TableHead>
                     <TableHead className="w-20 min-w-[76px] text-center">{t("quantity")}</TableHead>
                     <TableHead className="w-32">
                       <div className="flex items-center gap-1">
@@ -1267,7 +1267,7 @@ export function NewOrderModal({
                         </span>
                       </div>
                     </TableHead>
-                    <TableHead className="w-24 text-right">{t("unitPrice")}</TableHead>
+                    <TableHead className="w-32 min-w-[128px] text-right">{t("unitPrice")}</TableHead>
                     <TableHead className="w-20 text-right">{t("discount")}</TableHead>
                     <TableHead className="w-24 text-right">{t("subtotal")}</TableHead>
                     <TableHead className="w-10 text-center"></TableHead>
@@ -1312,7 +1312,7 @@ export function NewOrderModal({
                             <Select
                               value={selectedCatId}
                               onChange={(e) => handleRowCategoryChange(idx, rowKey, e.target.value)}
-                              className="h-9 max-h-9 text-xs md:w-44"
+                              className="h-9 max-h-9 text-xs md:w-40"
                               aria-label={`Filter category for item ${idx + 1}`}
                             >
                               <option value="">
@@ -1445,7 +1445,7 @@ export function NewOrderModal({
                           </TableCell>
 
                           {/* Unit Price - Directly editable per line item */}
-                          <TableCell className="p-2 align-top">
+                          <TableCell className="p-2 align-top w-32 min-w-[128px]">
                             <Input
                               type="number"
                               step="0.01"
@@ -1453,7 +1453,7 @@ export function NewOrderModal({
                               value={it.unit_price}
                               onChange={(e) => updateItem(idx, "unit_price", e.target.value)}
                               onBlur={() => updateItem(idx, "unit_price", Math.max(0, r2(Number(it.unit_price) || 0)))}
-                              className="h-9 max-h-9 font-mono text-right"
+                              className="h-9 max-h-9 w-full min-w-[112px] px-2 font-mono text-right"
                               title="Click to override unit price"
                             />
                           </TableCell>
