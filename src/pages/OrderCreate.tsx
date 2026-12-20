@@ -1720,17 +1720,17 @@ export function OrderCreate() {
 
             {/* Desktop / Web (>= 768px): Compact Category column to the left of Product */}
             <div className="hidden md:block">
-              <Table containerClassName="max-h-[55vh]">
+              <Table className="table-fixed" containerClassName="max-h-[55vh]">
                 <TableHeader>
                   <TableRow className="hover:bg-transparent">
-                    <TableHead className="w-44 min-w-[160px]">{t("category") || "Category"}</TableHead>
-                    <TableHead className="min-w-[220px]">Product</TableHead>
-                    <TableHead className="w-[72px] min-w-[68px] px-1.5 text-center">Qty</TableHead>
-                    <TableHead className="w-32">
+                    <TableHead className="w-[140px] lg:w-[160px] px-2">{t("category") || "Category"}</TableHead>
+                    <TableHead className="min-w-0 px-2">Product</TableHead>
+                    <TableHead className="w-[68px] px-1.5 text-center">Qty</TableHead>
+                    <TableHead className="w-24 max-w-[96px] px-1.5">
                       <div className="flex items-center gap-1">
-                        <span>{t("priceTier") || "Price Tier"}</span>
+                        <span className="truncate">{t("priceTier") || "Price Tier"}</span>
                         <span
-                          className="inline-flex cursor-help text-muted-foreground hover:text-foreground transition-colors"
+                          className="inline-flex shrink-0 cursor-help text-muted-foreground hover:text-foreground transition-colors"
                           title={
                             lang === "bn"
                               ? "প্রাইস টিয়ার: DP হলো পাইকারি ডিলার মূল্য; Custom দিয়ে নির্দিষ্ট দর নির্ধারণ করা যায়।"
@@ -1741,10 +1741,10 @@ export function OrderCreate() {
                         </span>
                       </div>
                     </TableHead>
-                    <TableHead className="w-36 min-w-[144px] text-right">Selling Price</TableHead>
-                    <TableHead className="w-[72px] max-w-[72px] px-1.5 text-right">Discount</TableHead>
-                    <TableHead className="w-28 text-right whitespace-nowrap">Subtotal</TableHead>
-                    <TableHead className="w-10 text-center"></TableHead>
+                    <TableHead className="w-28 max-w-[116px] px-2 text-right">Selling Price</TableHead>
+                    <TableHead className="w-[68px] max-w-[68px] px-1.5 text-right">Discount</TableHead>
+                    <TableHead className="w-24 px-1.5 text-right whitespace-nowrap">Subtotal</TableHead>
+                    <TableHead className="w-10 px-1 text-center"></TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -1778,11 +1778,11 @@ export function OrderCreate() {
                       return (
                         <TableRow key={rowKey}>
                           {/* UI-Only Category Filter Dropdown (left of Product) */}
-                          <TableCell className="p-2 align-top">
+                          <TableCell className="p-1.5 align-top w-[140px] lg:w-[160px]">
                             <Select
                               value={selectedCatId}
                               onChange={(e) => handleRowCategoryChange(idx, rowKey, e.target.value)}
-                              className="h-9 max-h-9 text-xs md:w-40 lg:w-44"
+                              className="h-9 max-h-9 w-full max-w-full px-2 text-xs"
                               aria-label={`Filter category for item ${idx + 1}`}
                             >
                               <option value="">
@@ -1797,7 +1797,7 @@ export function OrderCreate() {
                           </TableCell>
 
                           {/* Product Search (isolated fixed-height stock status line prevents row stretch) */}
-                          <TableCell className="p-2 align-top">
+                          <TableCell className="p-1.5 align-top min-w-0">
                             <SearchableSelect
                               options={rowProductOptions}
                               value={it.product_id}
@@ -1857,7 +1857,7 @@ export function OrderCreate() {
                           </TableCell>
 
                           {/* Quantity (strict fixed height & width — warning indicator shown in Product status line + border/tooltip) */}
-                          <TableCell className="p-2 align-top w-[72px] min-w-[68px]">
+                          <TableCell className="p-1.5 align-top w-[68px]">
                             <Input
                               type="number"
                               min="1"
@@ -1887,7 +1887,7 @@ export function OrderCreate() {
                           </TableCell>
 
                           {/* Price Tier Selector */}
-                          <TableCell className="p-2 align-top">
+                          <TableCell className="p-1.5 align-top w-24 max-w-[96px]">
                             {(() => {
                               const dynamicTiers = getProductPriceTiers(prod) || [];
 
@@ -1895,7 +1895,7 @@ export function OrderCreate() {
                                 <Select
                                   value={formatTierLabel(it.price_tier) || "DP"}
                                   onChange={(e) => updateItem(idx, "price_tier", e.target.value)}
-                                  className="h-9 max-h-9 text-xs"
+                                  className="h-9 max-h-9 w-full max-w-[96px] px-1.5 text-xs"
                                 >
                                   <option value="DP">
                                      {lang === "bn" ? "ডিলার মূল্য (DP)" : "DP (Dealer Price)"}
@@ -1915,7 +1915,7 @@ export function OrderCreate() {
                           </TableCell>
 
                           {/* Selling Price */}
-                          <TableCell className="p-2 align-top w-36 min-w-[144px]">
+                          <TableCell className="p-1.5 align-top w-28 max-w-[116px]">
                             <Input
                               type="number"
                               step="0.01"
@@ -1923,12 +1923,12 @@ export function OrderCreate() {
                               value={it.unit_price}
                               onChange={(e) => updateItem(idx, "unit_price", e.target.value)}
                               onBlur={() => updateItem(idx, "unit_price", Math.max(0, r2(Number(it.unit_price) || 0)))}
-                              className="h-9 max-h-9 w-full min-w-[128px] px-2 font-mono text-right"
+                              className="h-9 max-h-9 w-full min-w-[96px] max-w-[116px] px-2 md:text-[13px] font-mono text-right"
                             />
                           </TableCell>
 
                           {/* Discount */}
-                          <TableCell className="p-1.5 align-top w-[72px] max-w-[72px]">
+                          <TableCell className="p-1.5 align-top w-[68px] max-w-[68px]">
                             <Input
                               type="number"
                               step="0.01"
@@ -1936,20 +1936,20 @@ export function OrderCreate() {
                               value={it.discount}
                               onChange={(e) => updateItem(idx, "discount", e.target.value)}
                               onBlur={() => updateItem(idx, "discount", Math.max(0, r2(Number(it.discount) || 0)))}
-                              className="h-9 max-h-9 w-full max-w-[64px] ml-auto px-1.5 font-mono text-right [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                              className="h-9 max-h-9 w-full max-w-[60px] ml-auto px-1.5 md:text-[13px] font-mono text-right [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                               placeholder="0"
                             />
                           </TableCell>
 
                           {/* Subtotal */}
-                          <TableCell className="p-2 text-right font-mono font-medium align-top w-28 whitespace-nowrap">
-                            <div className="h-9 flex items-center justify-end whitespace-nowrap">
+                          <TableCell className="p-1.5 text-right font-mono font-medium align-top w-24 whitespace-nowrap">
+                            <div className="h-9 flex items-center justify-end text-xs tracking-tight whitespace-nowrap">
                               {formatBDT(it.subtotal || 0)}
                             </div>
                           </TableCell>
 
                           {/* Remove Button */}
-                          <TableCell className="p-2 text-center align-top">
+                          <TableCell className="p-1 text-center align-top w-10">
                             <div className="h-9 flex items-center justify-center">
                               <Button
                                 variant="ghost"
