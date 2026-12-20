@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.7",
-  "versionCode": 127,
+  "version": "1.2.8",
+  "versionCode": 128,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• fix(pdf): harden mobile Download PDF table borders, box borders & Taka/descender rendering (931d4f0)",
+  "releaseNotes": "• style(orders): widen Unit Price input in New Order modal and OrderCreate (5db3ae6)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-16T11:35:53.079Z"
+  "releasedAt": "2026-12-20T10:49:50.258Z"
 }
