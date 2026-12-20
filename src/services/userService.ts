@@ -1276,21 +1276,44 @@ export async function deleteManagedUser(
 export class AuthRateLimitError extends Error {
   readonly code = "AUTH_RATE_LIMIT";
   readonly retryAfterSeconds: number;
+  readonly kind: "hourly_email" | "cooldown";
 
-  constructor(retryAfterSeconds: number, message?: string) {
+  constructor(
+    retryAfterSeconds: number,
+    message?: string,
+    kind: "hourly_email" | "cooldown" = "cooldown",
+  ) {
     const safeSeconds = Math.max(1, Math.min(3600, Math.ceil(retryAfterSeconds)));
     super(
       message ||
-        `For security purposes, Supabase Auth rate-limited user creation. Please wait ${safeSeconds} seconds and try again.`,
+        (kind === "hourly_email"
+          ? "Supabase built-in email rate limit exceeded (max ~2 emails/hour). Deploy the `create-erp-user` Edge Function (or disable Confirm Email / configure Custom SMTP in Supabase Auth) to create users instantly without email limits."
+          : `For security purposes, Supabase Auth rate-limited user creation. Please wait ${safeSeconds} seconds and try again.`),
     );
     this.name = "AuthRateLimitError";
     this.retryAfterSeconds = safeSeconds;
+    this.kind = kind;
   }
+}
+
+export function isHourlyEmailRateLimit(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof AuthRateLimitError) {
+    return err.kind === "hourly_email";
+  }
+  const msgLower = String((err as any)?.message || err || "").toLowerCase();
+  const codeLower = String((err as any)?.code || "").toLowerCase();
+  return (
+    msgLower.includes("email rate limit exceeded") ||
+    msgLower.includes("built-in email rate limit") ||
+    (codeLower.includes("over_email_send_rate_limit") && !msgLower.includes("after "))
+  );
 }
 
 /**
  * Extracts cooldown seconds from Supabase Auth rate-limit errors such as:
  * "For security purposes, you can only request this after 42 seconds."
+ * or "email rate limit exceeded".
  * Returns null if the error is not a rate-limit error.
  */
 export function parseAuthRateLimitSeconds(err: unknown): number | null {
@@ -1333,8 +1356,134 @@ export function parseAuthRateLimitSeconds(err: unknown): number | null {
 }
 
 /**
- * Creates a new user record via isolated Supabase Auth client, persists immediately to localStore
- * with optimistic lock protection, performs a sanitized dual-write to Supabase `users`, and broadcasts global sync.
+ * Attempts to create a confirmed ERP user via the server-side `create-erp-user`
+ * Supabase Edge Function (`auth.admin.createUser({ email_confirm: true })`).
+ * Returns `{ handled: false }` ONLY if the Edge Function is not yet deployed / unreachable,
+ * so client-side `signUp()` fallback can run gracefully.
+ */
+async function tryCreateUserViaEdgeFunction(payload: {
+  fullName: string;
+  email: string;
+  phone: string;
+  password: string;
+  role: SystemRole;
+  roleLabel: string;
+  is_active: boolean;
+}): Promise<{ handled: true; user: ManagedUser } | { handled: false }> {
+  if (!supabase?.functions?.invoke) {
+    return { handled: false };
+  }
+
+  try {
+    const { data, error } = await withQueryTimeout(
+      supabase.functions.invoke("create-erp-user", {
+        body: {
+          fullName: payload.fullName,
+          email: payload.email,
+          phone: payload.phone || null,
+          password: payload.password,
+          role: payload.role,
+          is_active: payload.is_active,
+        },
+      }),
+      15000,
+      "Admin create-erp-user Edge Function",
+    );
+
+    if (!error && data?.success && data?.user?.id) {
+      const serverUser = data.user;
+      const { role: normRole, role_name: normRoleLabel } = normalizeSystemRole(
+        serverUser.role_name || serverUser.role || payload.roleLabel,
+      );
+      const now = new Date().toISOString();
+      return {
+        handled: true,
+        user: {
+          id: serverUser.id,
+          auth_user_id: serverUser.auth_user_id || serverUser.id,
+          email: String(serverUser.email || payload.email).toLowerCase(),
+          full_name: String(serverUser.full_name || payload.fullName),
+          phone: serverUser.phone ?? (payload.phone || null),
+          role: normRole,
+          role_name: normRoleLabel,
+          territory_id: serverUser.territory_id || null,
+          is_active: serverUser.is_active !== false,
+          created_at: serverUser.created_at || now,
+          updated_at: serverUser.updated_at || now,
+          _modifiedAt: Date.now(),
+          _unsynced: false,
+          is_offline: false,
+        },
+      };
+    }
+
+    if (error) {
+      const ctx = (error as any)?.context;
+      const status = Number(ctx?.status || (error as any)?.status || 0);
+      const errName = String((error as any)?.name || "");
+      const errMsg = String((error as any)?.message || "");
+
+      // Function not deployed yet (404 or unreachable fetch error before deployment)
+      if (
+        status === 404 ||
+        errName === "FunctionsFetchError" ||
+        errMsg.toLowerCase().includes("failed to send a request to the edge function") ||
+        errMsg.toLowerCase().includes("not found")
+      ) {
+        console.info("[UserService] create-erp-user Edge Function unavailable, using signUp fallback:", errMsg);
+        return { handled: false };
+      }
+
+      // Extract structured JSON error from non-2xx Edge Function response
+      let serverMsg = errMsg;
+      let serverCode = "";
+      if (ctx && typeof ctx.json === "function") {
+        try {
+          const parsedBody = await ctx.clone().json();
+          if (parsedBody?.error) serverMsg = String(parsedBody.error);
+          if (parsedBody?.code) serverCode = String(parsedBody.code);
+        } catch {
+          // Keep original error message if body is not JSON
+        }
+      }
+
+      if (status === 429) {
+        const sec = parseAuthRateLimitSeconds({ message: serverMsg, code: serverCode, status }) ?? 60;
+        const hourly = isHourlyEmailRateLimit({ message: serverMsg, code: serverCode });
+        throw new AuthRateLimitError(sec, serverMsg || undefined, hourly ? "hourly_email" : "cooldown");
+      }
+
+      throw new Error(serverMsg || "Failed to create user via server admin function.");
+    }
+
+    return { handled: false };
+  } catch (err: any) {
+    // Re-throw authoritative errors returned by the Edge Function itself
+    if (err instanceof AuthRateLimitError) {
+      throw err;
+    }
+    const msg = String(err?.message || "");
+    if (
+      msg &&
+      !msg.toLowerCase().includes("failed to send a request") &&
+      !msg.toLowerCase().includes("timed out") &&
+      !msg.toLowerCase().includes("not found") &&
+      !msg.toLowerCase().includes("network")
+    ) {
+      throw err;
+    }
+    console.info("[UserService] Edge Function invocation fallback triggered:", msg);
+    return { handled: false };
+  }
+}
+
+/**
+ * Creates a new ERP user securely:
+ * 1. Primary: calls the server-side `create-erp-user` Supabase Edge Function
+ *    (`auth.admin.createUser({ email_confirm: true })`) — sends zero confirmation emails
+ *    and permanently avoids Supabase's built-in email rate limit.
+ * 2. Fallback (only when Edge Function is not yet deployed): uses isolated secondary Auth `signUp()`
+ *    plus atomic `public.users` sync, with clear cooldown/email-rate-limit guidance.
  */
 export async function createManagedUser(formData: {
   fullName: string;
@@ -1354,7 +1503,41 @@ export async function createManagedUser(formData: {
   // If this email was previously deleted/tombstoned, untombstone it
   removeDeletedId(STORAGE_KEYS.DELETED_USERS, email);
 
-  // 1. Isolated Supabase Auth Client for sign-up without clearing admin session
+  // 1. Primary path: server-side Edge Function (no confirmation email, instant confirmed user)
+  const edgeResult = await tryCreateUserViaEdgeFunction({
+    fullName: name,
+    email,
+    phone,
+    password,
+    role,
+    roleLabel,
+    is_active: formData.is_active,
+  });
+
+  if (edgeResult.handled) {
+    const newUser = edgeResult.user;
+    removeDeletedId(STORAGE_KEYS.DELETED_USERS, newUser.id);
+    syncAuthCredential({
+      id: newUser.id,
+      email: newUser.email,
+      password,
+      full_name: newUser.full_name,
+      role: newUser.role || role,
+      role_name: newUser.role_name || roleLabel,
+      is_active: newUser.is_active !== false,
+    });
+    const currentList = getStoredUsers();
+    const updatedList = [
+      newUser,
+      ...currentList.filter((u) => u.id !== newUser.id && u.email.toLowerCase() !== email),
+    ];
+    saveStoredUsers(updatedList, true);
+    broadcastUserDirectoryMutation("user_created", newUser.id, newUser);
+    return { success: true, user: newUser };
+  }
+
+  // 2. Fallback (when `create-erp-user` Edge Function is not yet deployed):
+  //    Isolated Supabase Auth Client for sign-up without clearing admin session.
   //    CRITICAL: Never insert a `public.users` row if Supabase Auth `signUp` fails or returns
   //    no valid auth user UUID — otherwise it creates an unusable ghost user with `auth_user_id: null`.
   const secondaryAuthClient = createSecondaryAuthClient();
@@ -1381,9 +1564,18 @@ export async function createManagedUser(formData: {
   if (authError) {
     const rateLimitSeconds = parseAuthRateLimitSeconds(authError);
     if (rateLimitSeconds !== null) {
+      const hourlyLimit = isHourlyEmailRateLimit(authError);
+      if (hourlyLimit) {
+        throw new AuthRateLimitError(
+          3600,
+          "Supabase email rate limit exceeded (built-in mailer cap: ~2 emails/hour). Deploy the `create-erp-user` Edge Function or disable 'Confirm email' / configure Custom SMTP in Supabase Auth Dashboard to create users without email limits.",
+          "hourly_email",
+        );
+      }
       throw new AuthRateLimitError(
         rateLimitSeconds,
         `Security cooldown active: Supabase Auth limits rapid user creation. Please wait ${rateLimitSeconds} seconds before trying again.`,
+        "cooldown",
       );
     }
     const errLower = (authError.message || "").toLowerCase();

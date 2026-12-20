@@ -49,6 +49,7 @@ import {
   deleteManagedUser,
   createManagedUser,
   parseAuthRateLimitSeconds,
+  isHourlyEmailRateLimit,
 } from "@/services/userService";
 
 const CREATE_USER_COOLDOWN_KEY = "hamko_user_create_cooldown_until";
@@ -477,8 +478,16 @@ export function UserManagement() {
       handleCloseModal();
     } catch (err: any) {
       console.error("Error creating user:", err);
+      const isHourlyLimit = isHourlyEmailRateLimit(err);
       const cooldownSec = parseAuthRateLimitSeconds(err);
-      if (cooldownSec !== null) {
+      if (isHourlyLimit) {
+        toast.error(
+          lang === "bn"
+            ? "Supabase ইমেইল লিমিট শেষ (ঘণ্টায় ~২টি)। `create-erp-user` Edge Function ডিপ্লয় করুন অথবা Auth → Email-এ 'Confirm email' বন্ধ করুন / Custom SMTP যুক্ত করুন।"
+            : "Supabase email rate limit exceeded (~2/hour on built-in mailer). Deploy the `create-erp-user` Edge Function, disable 'Confirm email', or configure Custom SMTP in Supabase Dashboard.",
+          { duration: 9000 },
+        );
+      } else if (cooldownSec !== null) {
         startCreateCooldown(cooldownSec);
         toast.warning(
           lang === "bn"
