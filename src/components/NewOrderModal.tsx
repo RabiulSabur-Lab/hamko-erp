@@ -108,9 +108,6 @@ export function NewOrderModal({
   const isEditing = Boolean(order && order.id);
 
   const { isSuperAdmin: isAdmin, isManagerOrAdmin } = resolveVerifiedRole(profile, user);
-  const allowedStatuses = isManagerOrAdmin
-    ? orderStatuses
-    : orderStatuses.filter((s) => s === "Draft" || s === "Pending" || s === status);
 
   const [customerId, setCustomerId] = useState("");
   const [status, setStatus] = useState("Draft");
@@ -126,6 +123,10 @@ export function NewOrderModal({
   const [paymentStatusType, setPaymentStatusType] = useState<"Full Due" | "Full Paid" | "Partial Payment">("Full Due");
   const [paidAmount, setPaidAmount] = useState<number | string>(0);
   const [paymentMethod, setPaymentMethod] = useState<string>("Cash");
+
+  const allowedStatuses = isManagerOrAdmin
+    ? orderStatuses
+    : orderStatuses.filter((s) => s === "Draft" || s === "Pending" || s === status);
 
   // Local copy of products & categories — refreshed reactively via storage events
   const [localProducts, setLocalProducts] = useState<Product[]>(() => getProducts());
