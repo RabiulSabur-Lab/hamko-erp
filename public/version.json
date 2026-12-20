@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.9",
-  "versionCode": 129,
+  "version": "1.2.10",
+  "versionCode": 130,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• style(orders): compact Discount input, widen Unit Price to w-36 & keep Subtotal nowrap (4a9e786)",
+  "releaseNotes": "• style(orders): fit Order Items columns cleanly with table-fixed and balanced widths (cfbbbba)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-20T11:06:00.770Z"
+  "releasedAt": "2026-12-20T11:13:26.023Z"
 }
