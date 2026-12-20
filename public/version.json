@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.12",
-  "versionCode": 132,
+  "version": "1.2.13",
+  "versionCode": 133,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• feat(auth): add create-erp-user Edge Function flow to bypass email rate limits (e1ffc24)",
+  "releaseNotes": "• fix(orders): resolve TDZ ReferenceError in NewOrderModal for non-admin users (1401ca9)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-20T11:53:39.165Z"
+  "releasedAt": "2026-12-20T13:25:23.819Z"
 }
