@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.11",
-  "versionCode": 131,
+  "version": "1.2.12",
+  "versionCode": 132,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• fix(auth,rls): eliminate public.users RLS recursion and add Auth rate-limit cooldown UX (a54ee0e)",
+  "releaseNotes": "• feat(auth): add create-erp-user Edge Function flow to bypass email rate limits (e1ffc24)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-20T11:41:25.621Z"
+  "releasedAt": "2026-12-20T11:53:39.165Z"
 }
