@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.14",
-  "versionCode": 134,
+  "version": "1.2.15",
+  "versionCode": 135,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• fix(core): resolve batch-1 order discount, advance wipe, handover lock, due sync, and Dhaka date bugs (df7f2f9)",
+  "releaseNotes": "• fix(security): resolve batch-2 auth resurrection, handover PIN, backup restore, Gemini key, and release signing guard (cb2cb31)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-21T04:31:34.500Z"
+  "releasedAt": "2026-12-21T14:40:21.376Z"
 }
