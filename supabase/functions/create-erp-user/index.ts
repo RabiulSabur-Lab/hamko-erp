@@ -9,6 +9,10 @@ type CanonicalRole =
   | "distributor"
   | "sales_officer";
 
+type ActionType = "create" | "update" | "delete";
+
+const PERMANENT_BAN_DURATION = "876000h"; // ~100 years
+
 function normalizeRole(raw?: string | null): { role: CanonicalRole; role_name: string } {
   const clean = String(raw || "")
     .trim()
@@ -77,6 +81,61 @@ function jsonResponse(
   });
 }
 
+function isValidUuid(str: unknown): str is string {
+  return (
+    typeof str === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str.trim())
+  );
+}
+
+async function findAuthUserByIdOrEmail(
+  adminClient: ReturnType<typeof createClient>,
+  candidateIds: Array<string | null | undefined>,
+  email?: string | null,
+): Promise<{ id: string; email?: string; email_confirmed_at?: string | null; app_metadata?: Record<string, any>; user_metadata?: Record<string, any> } | null> {
+  const tried = new Set<string>();
+  for (const cid of candidateIds) {
+    const cleanId = String(cid || "").trim();
+    if (!isValidUuid(cleanId) || tried.has(cleanId)) continue;
+    tried.add(cleanId);
+    const { data, error } = await adminClient.auth.admin.getUserById(cleanId);
+    if (!error && data?.user?.id) {
+      return data.user as any;
+    }
+  }
+
+  const targetEmail = String(email || "").trim().toLowerCase();
+  if (!targetEmail) return null;
+
+  for (let page = 1; page <= 10; page++) {
+    const { data: pageData, error: listErr } = await adminClient.auth.admin.listUsers({
+      page,
+      perPage: 200,
+    });
+    if (listErr || !pageData?.users?.length) break;
+    const found = pageData.users.find((u) => (u.email || "").trim().toLowerCase() === targetEmail);
+    if (found) return found as any;
+    if (pageData.users.length < 200) break;
+  }
+
+  return null;
+}
+
+async function revokeUserSessionsServerSide(
+  adminClient: ReturnType<typeof createClient>,
+  authUserId: string | null | undefined,
+): Promise<boolean> {
+  if (!isValidUuid(authUserId)) return false;
+  try {
+    const { error } = await adminClient.rpc("admin_revoke_user_sessions", {
+      p_auth_user_id: authUserId,
+    });
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
 Deno.serve(async (req: Request) => {
   const corsHeaders = buildCorsHeaders(req);
 
@@ -134,11 +193,11 @@ Deno.serve(async (req: Request) => {
     const caller = callerAuthData.user;
     const callerEmail = (caller.email || "").trim().toLowerCase();
 
-    // 2. Authorize strictly from public.users (never user_metadata)
-    let callerProfile: { id: string; role_name: string | null; is_active: boolean | null } | null = null;
+    // 2. Authorize strictly from public.users (never user_metadata; exact email equality)
+    let callerProfile: { id: string; auth_user_id?: string | null; role_name: string | null; is_active: boolean | null } | null = null;
     const { data: byIdOrAuth } = await adminClient
       .from("users")
-      .select("id, role_name, is_active")
+      .select("id, auth_user_id, role_name, is_active")
       .or(`id.eq.${caller.id},auth_user_id.eq.${caller.id}`)
       .limit(1)
       .maybeSingle();
@@ -148,8 +207,8 @@ Deno.serve(async (req: Request) => {
     } else if (callerEmail) {
       const { data: byEmail } = await adminClient
         .from("users")
-        .select("id, role_name, is_active")
-        .ilike("email", callerEmail)
+        .select("id, auth_user_id, role_name, is_active")
+        .eq("email", callerEmail)
         .limit(1)
         .maybeSingle();
       callerProfile = byEmail;
@@ -169,18 +228,400 @@ Deno.serve(async (req: Request) => {
       .replace(/[\s_-]+/g, "");
     if (callerNormRole !== "superadmin" && callerNormRole !== "admin") {
       return jsonResponse(
-        { error: "Only active Super Admin or Admin users can create accounts.", code: "FORBIDDEN" },
+        { error: "Only active Super Admin or Admin users can manage ERP accounts.", code: "FORBIDDEN" },
         403,
         corsHeaders,
       );
     }
 
-    // 3. Parse & validate request body
+    // 3. Parse & route request action (`create` | `update` | `delete`, defaulting to `create`)
     const body = await req.json().catch(() => null);
     if (!body || typeof body !== "object") {
       return jsonResponse({ error: "Invalid JSON payload.", code: "INVALID_PAYLOAD" }, 400, corsHeaders);
     }
 
+    const rawAction = String((body as any).action || "create").trim().toLowerCase();
+    const action: ActionType =
+      rawAction === "update" || rawAction === "delete" ? rawAction : "create";
+
+    // =========================================================================
+    // ACTION: UPDATE USER (Atomically updates public.users + auth.users + revokes sessions)
+    // =========================================================================
+    if (action === "update") {
+      const targetUserId = String((body as any).userId || (body as any).id || "").trim();
+      const hintedAuthUserId = String((body as any).authUserId || (body as any).auth_user_id || "").trim();
+      const fullName = String((body as any).fullName || (body as any).full_name || "").trim();
+      const requestedEmail = String((body as any).email || "").trim().toLowerCase();
+      const phoneRaw = String((body as any).phone || "").trim();
+      const phone = phoneRaw ? phoneRaw.slice(0, 40) : null;
+      const newPassword = String((body as any).newPassword || (body as any).password || "").trim();
+      const requestedIsActive = (body as any).is_active !== false;
+      const requestedRoleNorm = normalizeRole((body as any).role || (body as any).role_name);
+
+      if (!isValidUuid(targetUserId)) {
+        return jsonResponse(
+          { error: "Valid target userId is required.", code: "INVALID_USER_ID", actionHandled: true },
+          400,
+          corsHeaders,
+        );
+      }
+      if (!fullName || fullName.length > 160) {
+        return jsonResponse(
+          { error: "Please provide a valid Full Name (1-160 characters).", code: "INVALID_NAME", actionHandled: true },
+          400,
+          corsHeaders,
+        );
+      }
+      if (requestedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(requestedEmail)) {
+        return jsonResponse(
+          { error: "Please provide a valid email address.", code: "INVALID_EMAIL", actionHandled: true },
+          400,
+          corsHeaders,
+        );
+      }
+      if (newPassword && (newPassword.length < 6 || newPassword.length > 256)) {
+        return jsonResponse(
+          { error: "New password must be at least 6 characters long.", code: "INVALID_PASSWORD", actionHandled: true },
+          400,
+          corsHeaders,
+        );
+      }
+
+      const { data: targetRow, error: targetFetchErr } = await adminClient
+        .from("users")
+        .select("id, auth_user_id, email, full_name, phone, role_name, territory_id, is_active, created_at, updated_at")
+        .eq("id", targetUserId)
+        .maybeSingle();
+
+      if (targetFetchErr || !targetRow) {
+        return jsonResponse(
+          { error: "Target user profile was not found in the ERP directory.", code: "USER_NOT_FOUND", actionHandled: true },
+          404,
+          corsHeaders,
+        );
+      }
+
+      const currentEmail = String(targetRow.email || "").trim().toLowerCase();
+      const isSelf =
+        targetRow.id === callerProfile.id ||
+        targetRow.id === caller.id ||
+        (Boolean(targetRow.auth_user_id) && targetRow.auth_user_id === caller.id) ||
+        (Boolean(currentEmail) && currentEmail === callerEmail);
+
+      // Guard against self-demotion or self-deactivation
+      const prevRoleNorm = normalizeRole(targetRow.role_name);
+      const finalRole = isSelf ? prevRoleNorm : requestedRoleNorm;
+      const finalIsActive = isSelf ? true : requestedIsActive;
+      const effectiveEmail = requestedEmail || currentEmail;
+      const emailChanged = Boolean(effectiveEmail && effectiveEmail !== currentEmail);
+      const passwordChanged = Boolean(newPassword.length >= 6);
+      const roleChanged = prevRoleNorm.role !== finalRole.role || prevRoleNorm.role_name !== finalRole.role_name;
+      const deactivatedNow = targetRow.is_active !== false && !finalIsActive;
+
+      if (emailChanged) {
+        const { data: emailOwner } = await adminClient
+          .from("users")
+          .select("id")
+          .eq("email", effectiveEmail)
+          .neq("id", targetRow.id)
+          .limit(1)
+          .maybeSingle();
+        if (emailOwner) {
+          return jsonResponse(
+            { error: "Another ERP user is already using this email address.", code: "EMAIL_EXISTS", actionHandled: true },
+            409,
+            corsHeaders,
+          );
+        }
+      }
+
+      // Resolve target auth.users account
+      const authUser = await findAuthUserByIdOrEmail(
+        adminClient,
+        [targetRow.auth_user_id, hintedAuthUserId, targetRow.id],
+        currentEmail,
+      );
+
+      let credentialsUpdated = false;
+      let sessionsRevoked = false;
+      let prevAuthSnapshot: {
+        email?: string;
+        app_metadata?: Record<string, any>;
+        user_metadata?: Record<string, any>;
+        wasActive: boolean;
+      } | null = null;
+
+      if (authUser?.id) {
+        prevAuthSnapshot = {
+          email: authUser.email,
+          app_metadata: authUser.app_metadata,
+          user_metadata: authUser.user_metadata,
+          wasActive: targetRow.is_active !== false,
+        };
+
+        const authUpdatePayload: Record<string, any> = {
+          app_metadata: {
+            ...(authUser.app_metadata || {}),
+            role: finalIsActive ? finalRole.role : "revoked",
+            role_name: finalIsActive ? finalRole.role_name : "Revoked",
+            is_active: finalIsActive,
+          },
+          user_metadata: {
+            ...(authUser.user_metadata || {}),
+            full_name: fullName,
+            phone,
+            role_name: finalRole.role_name,
+          },
+          ban_duration: finalIsActive ? "none" : PERMANENT_BAN_DURATION,
+        };
+
+        if (emailChanged) {
+          authUpdatePayload.email = effectiveEmail;
+          authUpdatePayload.email_confirm = true;
+        }
+        if (passwordChanged) {
+          authUpdatePayload.password = newPassword;
+        }
+
+        const { error: authUpdErr } = await adminClient.auth.admin.updateUserById(
+          authUser.id,
+          authUpdatePayload,
+        );
+
+        if (authUpdErr) {
+          return jsonResponse(
+            {
+              error: `Failed to sync Auth account changes: ${authUpdErr.message}`,
+              code: "AUTH_UPDATE_FAILED",
+              actionHandled: true,
+            },
+            400,
+            corsHeaders,
+          );
+        }
+
+        credentialsUpdated = emailChanged || passwordChanged;
+
+        // Revoke active sessions immediately on deactivation, role change, email change, or password reset (for non-self)
+        if (!isSelf && (deactivatedNow || !finalIsActive || roleChanged || passwordChanged || emailChanged)) {
+          sessionsRevoked = await revokeUserSessionsServerSide(adminClient, authUser.id);
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const { data: updatedUser, error: dbUpdErr } = await adminClient
+        .from("users")
+        .update({
+          full_name: fullName,
+          email: effectiveEmail,
+          phone,
+          role_name: finalRole.role_name,
+          is_active: finalIsActive,
+          auth_user_id: authUser?.id || targetRow.auth_user_id || null,
+          updated_at: nowIso,
+        })
+        .eq("id", targetRow.id)
+        .select("id, auth_user_id, email, full_name, phone, role_name, territory_id, is_active, created_at, updated_at")
+        .single();
+
+      if (dbUpdErr || !updatedUser) {
+        // Best-effort rollback of auth.users state if public.users update failed
+        if (authUser?.id && prevAuthSnapshot) {
+          try {
+            await adminClient.auth.admin.updateUserById(authUser.id, {
+              email: prevAuthSnapshot.email,
+              app_metadata: prevAuthSnapshot.app_metadata,
+              user_metadata: prevAuthSnapshot.user_metadata,
+              ban_duration: prevAuthSnapshot.wasActive ? "none" : PERMANENT_BAN_DURATION,
+            });
+          } catch {
+            // Best-effort rollback
+          }
+        }
+        return jsonResponse(
+          {
+            error: `Failed to update ERP user profile: ${dbUpdErr?.message || "Unknown DB error"}`,
+            code: dbUpdErr?.code || "DB_UPDATE_FAILED",
+            actionHandled: true,
+          },
+          500,
+          corsHeaders,
+        );
+      }
+
+      return jsonResponse(
+        {
+          success: true,
+          actionHandled: true,
+          credentialsUpdated,
+          sessionsRevoked,
+          authSynced: Boolean(authUser?.id),
+          user: {
+            ...updatedUser,
+            role: finalRole.role,
+          },
+        },
+        200,
+        corsHeaders,
+      );
+    }
+
+    // =========================================================================
+    // ACTION: DELETE USER (Hard-delete or deactivate + delete/ban auth.users + revoke sessions)
+    // =========================================================================
+    if (action === "delete") {
+      const targetUserId = String((body as any).userId || (body as any).id || "").trim();
+      const hintedAuthUserId = String((body as any).authUserId || (body as any).auth_user_id || "").trim();
+      const hintedEmail = String((body as any).email || "").trim().toLowerCase();
+
+      if (!isValidUuid(targetUserId)) {
+        return jsonResponse(
+          { error: "Valid target userId is required.", code: "INVALID_USER_ID", actionHandled: true },
+          400,
+          corsHeaders,
+        );
+      }
+
+      const { data: targetRow } = await adminClient
+        .from("users")
+        .select("id, auth_user_id, email, full_name, role_name, is_active")
+        .eq("id", targetUserId)
+        .maybeSingle();
+
+      const targetEmail = String(targetRow?.email || hintedEmail || "").trim().toLowerCase();
+      const isSelf =
+        targetUserId === callerProfile.id ||
+        targetUserId === caller.id ||
+        (Boolean(targetRow?.auth_user_id) && targetRow?.auth_user_id === caller.id) ||
+        (Boolean(targetEmail) && targetEmail === callerEmail);
+
+      if (isSelf) {
+        return jsonResponse(
+          { error: "Safety Guard: You cannot delete your own active Super Admin account.", code: "SELF_DELETE_BLOCKED", actionHandled: true },
+          400,
+          corsHeaders,
+        );
+      }
+
+      const authUser = await findAuthUserByIdOrEmail(
+        adminClient,
+        [targetRow?.auth_user_id, hintedAuthUserId, targetUserId],
+        targetEmail,
+      );
+
+      let mode: "deleted" | "deactivated" = "deleted";
+      let authDeleted = false;
+      let authBanned = false;
+      let sessionsRevoked = false;
+
+      // 1. Attempt hard delete of `public.users` row first
+      if (targetRow) {
+        const { data: deletedRows, error: delErr } = await adminClient
+          .from("users")
+          .delete()
+          .eq("id", targetRow.id)
+          .select("id");
+
+        if (delErr || !Array.isArray(deletedRows) || deletedRows.length === 0) {
+          // Foreign-key references exist — deactivate atomically so login & RLS are blocked
+          const { data: deactRows, error: deactErr } = await adminClient
+            .from("users")
+            .update({ is_active: false, updated_at: new Date().toISOString() })
+            .eq("id", targetRow.id)
+            .select("id");
+
+          if (deactErr || !Array.isArray(deactRows) || deactRows.length === 0) {
+            return jsonResponse(
+              {
+                error: delErr?.message || deactErr?.message || "Failed to delete or deactivate target user.",
+                code: "DB_DELETE_FAILED",
+                actionHandled: true,
+              },
+              500,
+              corsHeaders,
+            );
+          }
+          mode = "deactivated";
+        }
+      }
+
+      // 2. Atomically revoke sessions and delete/ban `auth.users` so user can NEVER log in or resurrect
+      if (authUser?.id) {
+        sessionsRevoked = await revokeUserSessionsServerSide(adminClient, authUser.id);
+
+        if (mode === "deleted") {
+          const { error: authDelErr } = await adminClient.auth.admin.deleteUser(authUser.id);
+          if (!authDelErr) {
+            authDeleted = true;
+          } else {
+            // Fallback if auth.users row is referenced externally: permanently ban + clear app_metadata.role
+            const { error: banErr } = await adminClient.auth.admin.updateUserById(authUser.id, {
+              ban_duration: PERMANENT_BAN_DURATION,
+              app_metadata: {
+                ...(authUser.app_metadata || {}),
+                role: "revoked",
+                role_name: "Revoked",
+                is_active: false,
+                revoked: true,
+              },
+            });
+            authBanned = !banErr;
+            if (banErr) {
+              return jsonResponse(
+                {
+                  error: `ERP profile removed, but failed to revoke Supabase Auth login: ${banErr.message}`,
+                  code: "AUTH_REVOKE_FAILED",
+                  actionHandled: true,
+                },
+                500,
+                corsHeaders,
+              );
+            }
+          }
+        } else {
+          // Deactivated in public.users — permanently ban & scrub privileged role in auth.users
+          const { error: banErr } = await adminClient.auth.admin.updateUserById(authUser.id, {
+            ban_duration: PERMANENT_BAN_DURATION,
+            app_metadata: {
+              ...(authUser.app_metadata || {}),
+              role: "revoked",
+              role_name: "Revoked",
+              is_active: false,
+              revoked: true,
+            },
+          });
+          authBanned = !banErr;
+          if (banErr) {
+            return jsonResponse(
+              {
+                error: `ERP profile deactivated, but failed to ban Supabase Auth account: ${banErr.message}`,
+                code: "AUTH_BAN_FAILED",
+                actionHandled: true,
+              },
+              500,
+              corsHeaders,
+            );
+          }
+        }
+      }
+
+      return jsonResponse(
+        {
+          success: true,
+          actionHandled: true,
+          mode,
+          authDeleted,
+          authBanned,
+          sessionsRevoked,
+        },
+        200,
+        corsHeaders,
+      );
+    }
+
+    // =========================================================================
+    // ACTION: CREATE USER (Default)
+    // =========================================================================
     const fullName = String((body as any).fullName || "").trim();
     const email = String((body as any).email || "").trim().toLowerCase();
     const phoneRaw = String((body as any).phone || "").trim();
@@ -199,11 +640,11 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: "Password must be at least 6 characters long.", code: "INVALID_PASSWORD" }, 400, corsHeaders);
     }
 
-    // 4. Reject if email already exists in public.users
+    // 4. Reject if email already exists in public.users (exact lowercase equality)
     const { data: existingErpUser } = await adminClient
       .from("users")
       .select("id")
-      .ilike("email", email)
+      .eq("email", email)
       .limit(1)
       .maybeSingle();
 
@@ -223,13 +664,15 @@ Deno.serve(async (req: Request) => {
       email,
       password,
       email_confirm: true,
+      ban_duration: isActive ? "none" : PERMANENT_BAN_DURATION,
       user_metadata: {
         full_name: fullName,
         phone,
       },
       app_metadata: {
-        role,
-        role_name: roleLabel,
+        role: isActive ? role : "revoked",
+        role_name: isActive ? roleLabel : "Revoked",
+        is_active: isActive,
       },
     });
 
@@ -251,20 +694,7 @@ Deno.serve(async (req: Request) => {
       }
 
       // Recover an orphaned, UNCONFIRMED auth.users row left by a prior failed client signUp
-      let matchedOrphan: { id: string; email?: string; email_confirmed_at?: string | null } | null = null;
-      for (let page = 1; page <= 5; page++) {
-        const { data: pageData, error: listErr } = await adminClient.auth.admin.listUsers({
-          page,
-          perPage: 200,
-        });
-        if (listErr || !pageData?.users?.length) break;
-        const found = pageData.users.find((u) => (u.email || "").trim().toLowerCase() === email);
-        if (found) {
-          matchedOrphan = found;
-          break;
-        }
-        if (pageData.users.length < 200) break;
-      }
+      const matchedOrphan = await findAuthUserByIdOrEmail(adminClient, [], email);
 
       if (!matchedOrphan) {
         return jsonResponse(
@@ -288,13 +718,15 @@ Deno.serve(async (req: Request) => {
       const { error: updateOrphanErr } = await adminClient.auth.admin.updateUserById(matchedOrphan.id, {
         password,
         email_confirm: true,
+        ban_duration: isActive ? "none" : PERMANENT_BAN_DURATION,
         user_metadata: {
           full_name: fullName,
           phone,
         },
         app_metadata: {
-          role,
-          role_name: roleLabel,
+          role: isActive ? role : "revoked",
+          role_name: isActive ? roleLabel : "Revoked",
+          is_active: isActive,
         },
       });
 
@@ -355,6 +787,7 @@ Deno.serve(async (req: Request) => {
     return jsonResponse(
       {
         success: true,
+        actionHandled: true,
         recoveredOrphan: !createdNewAuthUser,
         user: {
           ...insertedUser,
@@ -366,7 +799,7 @@ Deno.serve(async (req: Request) => {
     );
   } catch (err: any) {
     return jsonResponse(
-      { error: err?.message || "Unexpected server error while creating ERP user.", code: "INTERNAL_ERROR" },
+      { error: err?.message || "Unexpected server error while managing ERP user.", code: "INTERNAL_ERROR" },
       500,
       corsHeaders,
     );

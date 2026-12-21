@@ -15,50 +15,16 @@ import {
 } from "@/utils/localStore";
 import { pullFreshCloudStateToLocalStore } from "@/utils/cloudSync";
 
-export function getGeminiApiKey(): string {
-  try {
-    const raw = import.meta.env?.VITE_GEMINI_API_KEY;
-    if (typeof raw === "string") {
-      const cleaned = raw.trim().replace(/^["']|["']$/g, "");
-      return cleaned.length > 10 ? cleaned : "";
-    }
-  } catch {
-    // Ignore import.meta access errors outside Vite runtimes
-  }
-  return "";
-}
-
-export function hasGeminiApiKey(): boolean {
-  return getGeminiApiKey().length > 0;
-}
-
-export interface GeminiContentResponse {
-  candidates?: Array<{
-    content?: {
-      parts?: Array<{
-        text?: string;
-      }>;
-    };
-    finishReason?: string;
-  }>;
-  error?: {
-    code?: number;
-    message?: string;
-    status?: string;
-  };
-}
-
 /**
- * Compatible online models prioritizing direct gemini-1.5-flash,
- * followed by active Google Generative AI flash models.
+ * Server-side AI proxy availability check (API-01).
+ * The Gemini API key is stored strictly as a server-side Supabase Edge Function secret (`GEMINI_API_KEY`)
+ * and is never embedded in client bundles or `VITE_*` environment variables.
  */
-const FLASH_MODELS = [
-  "gemini-2.0-flash",
-  "gemini-2.5-flash",
-  "gemini-flash-latest",
-];
+export function hasGeminiApiKey(): boolean {
+  return Boolean(supabase?.functions?.invoke) && (typeof navigator === "undefined" || navigator.onLine !== false);
+}
 
-const GEMINI_REQUEST_TIMEOUT_MS = 6500;
+const GEMINI_PROXY_TIMEOUT_MS = 12_000;
 const AI_INSIGHTS_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes TTL (auto-invalidates sooner if orders/collections/stock change)
 const AI_INSIGHTS_STORAGE_PREFIX = "hamko_ai_insights_cache_v1_";
 
@@ -207,88 +173,65 @@ export function invalidateSalesInsightsCache(): void {
 }
 
 /**
- * Low-level safe wrapper calling Gemini Flash API via native fetch with explicit 6.5s timeout
- * and fail-fast handling for auth/quota errors.
+ * Low-level safe wrapper invoking the authenticated server-side `gemini-proxy`
+ * Supabase Edge Function (which reads `GEMINI_API_KEY` from server-side secrets
+ * and enforces per-user rate limiting).
  */
 export async function callGemini15Flash(
   prompt: string,
   systemInstruction?: string
 ): Promise<string> {
-  const apiKey = getGeminiApiKey();
-  if (!apiKey) {
-    throw new Error(
-      "Gemini API key is not configured. Set VITE_GEMINI_API_KEY in your environment variables."
-    );
-  }
   if (typeof navigator !== "undefined" && navigator.onLine === false) {
     throw new Error("Device is offline. Skipping Gemini online request.");
   }
+  if (!supabase?.functions?.invoke) {
+    throw new Error("AI proxy service is unavailable in this environment.");
+  }
 
-  const payload: Record<string, any> = {
-    contents: [
-      {
-        role: "user",
-        parts: [{ text: prompt }],
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const invokePromise = supabase.functions.invoke("gemini-proxy", {
+      body: {
+        prompt,
+        systemInstruction: systemInstruction || undefined,
+        temperature: 0.2,
+        maxOutputTokens: 1500,
       },
-    ],
-    generationConfig: {
-      temperature: 0.2,
-      maxOutputTokens: 1500,
-    },
-  };
+    });
 
-  if (systemInstruction) {
-    payload.systemInstruction = {
-      parts: [{ text: systemInstruction }],
-    };
-  }
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("AI proxy request timed out.")), GEMINI_PROXY_TIMEOUT_MS);
+    });
 
-  let lastError: Error | null = null;
+    const { data, error } = await Promise.race([invokePromise, timeoutPromise]);
 
-  for (const model of FLASH_MODELS) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), GEMINI_REQUEST_TIMEOUT_MS);
-
-    try {
-      const res = await fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": apiKey,
-        },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-
-      if (!res.ok) {
-        const errorJson = await res.json().catch(() => ({}));
-        const msg = errorJson?.error?.message || `HTTP ${res.status} ${res.statusText}`;
-        lastError = new Error(`Gemini API Error on ${model}: ${msg}`);
-        // Fail fast on authentication / permission errors instead of waiting across all fallback models
-        if (res.status === 400 || res.status === 401 || res.status === 403) {
-          break;
+    if (error) {
+      let msg = String((error as any)?.message || "Gemini proxy request failed.");
+      const ctx = (error as any)?.context;
+      if (ctx && typeof ctx.json === "function") {
+        try {
+          const parsed = await ctx.clone().json();
+          if (parsed?.error) msg = String(parsed.error);
+        } catch {
+          // Keep original message
         }
-        continue;
       }
-
-      const data: GeminiContentResponse = await res.json();
-      const outputText = data.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (!outputText) {
-        lastError = new Error(`No text response returned from Gemini API (${model})`);
-        continue;
-      }
-
-      return outputText.trim();
-    } catch (err: any) {
-      lastError = err instanceof Error ? err : new Error(String(err));
-    } finally {
-      clearTimeout(timer);
+      throw new Error(msg);
     }
-  }
 
-  console.warn("All Gemini Flash online endpoints exhausted:", lastError?.message);
-  throw lastError || new Error("Failed to contact Gemini Flash online service");
+    const outputText = typeof data?.text === "string" ? data.text.trim() : "";
+    if (!outputText) {
+      throw new Error("No text response returned from AI proxy service.");
+    }
+
+    return outputText;
+  } catch (err: any) {
+    const wrapped = err instanceof Error ? err : new Error(String(err));
+    console.warn("Gemini server-side proxy notice:", wrapped.message);
+    throw wrapped;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 

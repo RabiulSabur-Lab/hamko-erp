@@ -1019,15 +1019,81 @@ export async function updateManagedUser(
 
   let warning: string | undefined;
 
-  // 1. Supabase Auth Credentials Update (if password or email changed)
+  // 1. Supabase Auth & Profile Atomic Server-Side Update (AUTH-01):
+  //    Invoke the `create-erp-user` Edge Function (`action: "update"`) first so `auth.users`
+  //    (`app_metadata.role`, `ban_duration`, email/password) AND active session revocation happen
+  //    atomically server-side with `public.users`.
   const originalEmail = (editingUser.email || "").trim().toLowerCase();
   const requestedEmail = (updates.email || "").trim().toLowerCase();
   const emailChanged = Boolean(requestedEmail && requestedEmail !== originalEmail);
   const passwordChanged = Boolean(updates.newPassword && updates.newPassword.trim().length >= 6);
+  const roleChanged =
+    normalizeSystemRole(editingUser.role_name || editingUser.role).role !== canonicalRole;
+  const deactivatedNow = editingUser.is_active !== false && !updates.is_active;
   let credentialsUpdated = false;
   let effectiveEmail = originalEmail || requestedEmail;
 
-  // Attempt live Supabase Auth update (sync full_name metadata on self-edits so auth metadata never drifts)
+  const edgeUpdateRes = await tryUpdateUserViaEdgeFunction({
+    userId: targetId,
+    authUserId: editingUser.auth_user_id || targetId,
+    fullName: updates.fullName.trim(),
+    email: requestedEmail || originalEmail,
+    phone: updates.phone ? updates.phone.trim() : null,
+    role: canonicalRole,
+    roleLabel,
+    is_active: updates.is_active,
+    newPassword: passwordChanged ? updates.newPassword!.trim() : undefined,
+  });
+
+  if (edgeUpdateRes.handled) {
+    const serverUpdatedUser: ManagedUser = {
+      ...editingUser,
+      ...edgeUpdateRes.user,
+      id: edgeUpdateRes.user.id || targetId,
+      updated_at: edgeUpdateRes.user.updated_at || now,
+      _modifiedAt: Date.now(),
+      _unsynced: false,
+      is_offline: false,
+    };
+
+    syncAuthCredential({
+      id: serverUpdatedUser.id,
+      email: serverUpdatedUser.email,
+      password: isEditingSelf && passwordChanged ? updates.newPassword : undefined,
+      full_name: serverUpdatedUser.full_name,
+      role: serverUpdatedUser.role || canonicalRole,
+      role_name: serverUpdatedUser.role_name || roleLabel,
+      is_active: serverUpdatedUser.is_active !== false,
+      oldEmail: editingUser.email,
+    });
+
+    const currentList = getStoredUsers();
+    let foundServer = false;
+    const nextList = currentList.map((u) => {
+      if (
+        u.id === serverUpdatedUser.id ||
+        u.id === editingUser.id ||
+        u.email.toLowerCase() === editingUser.email.toLowerCase()
+      ) {
+        foundServer = true;
+        return serverUpdatedUser;
+      }
+      return u;
+    });
+    if (!foundServer) {
+      nextList.unshift(serverUpdatedUser);
+    }
+    saveStoredUsers(nextList, true);
+    broadcastUserDirectoryMutation("user_updated", serverUpdatedUser.id, serverUpdatedUser);
+
+    return {
+      success: true,
+      user: serverUpdatedUser,
+      credentialsUpdated: edgeUpdateRes.credentialsUpdated,
+    };
+  }
+
+  // Fallback when updated `create-erp-user` Edge Function is not yet deployed:
   const nameChanged = updates.fullName.trim() !== String(editingUser.full_name || "").trim();
   if (emailChanged || passwordChanged || (isEditingSelf && nameChanged)) {
     try {
@@ -1056,15 +1122,13 @@ export async function updateManagedUser(
           }
         }
       } else {
-        // Browser anon client cannot invoke auth.admin.updateUserById without a server-side service role key.
-        // CRITICAL: Never overwrite public.users.email for another user when auth.users.email cannot be updated,
-        // otherwise auth.tsx's email-match check locks that user out of logging in!
+        // Browser anon client cannot invoke auth.admin.updateUserById without the Edge Function.
         if (emailChanged || passwordChanged) {
           effectiveEmail = originalEmail;
           credentialsUpdated = false;
           warning = emailChanged
-            ? "Profile saved, but login email was kept unchanged to prevent Auth login lockout. Change another user's login email/password via Supabase Auth Dashboard or password reset."
-            : "Profile updated in database. To change another user's login password in Supabase Auth, use the password reset email link or Supabase Dashboard.";
+            ? "Profile saved, but login email was kept unchanged because the updated `create-erp-user` Edge Function is not yet deployed."
+            : "Profile updated in database. Deploy the updated `create-erp-user` Edge Function to sync another user's password/Auth state server-side.";
         }
       }
     } catch (authErr: any) {
@@ -1073,6 +1137,11 @@ export async function updateManagedUser(
       warning = `Auth update notice: ${authErr?.message || "unable to update auth credentials"}. Login email was kept unchanged to prevent lockout.`;
       console.warn("Auth update exception (RLS / admin limit):", authErr?.message);
     }
+  }
+
+  if (!warning && !isEditingSelf && (roleChanged || deactivatedNow)) {
+    warning =
+      "Updated in ERP database, but Auth role/ban sync requires deploying the latest `create-erp-user` Edge Function.";
   }
 
   // Keep local auth credentials mirror aligned strictly with effectiveEmail (never desync from auth.users)
@@ -1135,14 +1204,15 @@ export async function updateManagedUser(
 }
 
 /**
- * Deletes (or strictly deactivates if referenced by historical records) a user in Supabase `public.users`.
- * Requires confirmed database deletion/deactivation before updating local state or tombstones,
- * preventing ghost logins or fake success messages on RLS/FK failures (DEL-04).
+ * Deletes (or strictly deactivates if referenced by historical records) a user atomically
+ * across both `public.users` AND Supabase `auth.users` via the `create-erp-user` Edge Function,
+ * revoking active sessions and banning/deleting the Auth account so deleted users can never
+ * regain access (AUTH-01 / DEL-04).
  */
 export async function deleteManagedUser(
   user: ManagedUser,
   currentAuthUser?: any
-): Promise<{ success: boolean; mode?: "deleted" | "deactivated" }> {
+): Promise<{ success: boolean; mode?: "deleted" | "deactivated"; warning?: string }> {
   const isSelf =
     currentAuthUser?.email?.toLowerCase() === user.email.toLowerCase() ||
     currentAuthUser?.id === user.id;
@@ -1153,68 +1223,77 @@ export async function deleteManagedUser(
 
   const cleanEmail = (user.email || "").trim().toLowerCase();
   let mode: "deleted" | "deactivated" = "deleted";
+  let warning: string | undefined;
 
-  // 1. Attempt confirmed hard-delete from Supabase `public.users` with `.select("id")`
-  const { data: deletedById, error: delIdErr } = await withQueryTimeout(
-    supabase.from("users").delete().eq("id", user.id).select("id"),
-    8500,
-    "Delete managed user",
-  );
+  // 1. Primary path (AUTH-01): atomic server-side delete/deactivate + auth.users delete/ban + session revocation
+  const edgeDeleteRes = await tryDeleteUserViaEdgeFunction({
+    userId: user.id,
+    authUserId: user.auth_user_id || user.id,
+    email: cleanEmail,
+  });
 
-  let affectedCount = Array.isArray(deletedById) ? deletedById.length : 0;
+  if (edgeDeleteRes.handled) {
+    mode = edgeDeleteRes.mode;
+  } else {
+    // Fallback when updated `create-erp-user` Edge Function is not yet deployed:
+    warning =
+      "User updated in ERP database, but Auth account removal/session revocation requires deploying the latest `create-erp-user` Edge Function.";
 
-  // Secondary email cleanup if the user existed under a legacy UUID
-  if (cleanEmail && affectedCount === 0 && !delIdErr) {
-    const { data: deletedByEmail, error: delEmailErr } = await withQueryTimeout(
-      supabase.from("users").delete().ilike("email", cleanEmail).select("id"),
-      6000,
-      "Delete managed user by email",
-    );
-    if (!delEmailErr && Array.isArray(deletedByEmail)) {
-      affectedCount += deletedByEmail.length;
-    }
-  }
-
-  // 2. If hard delete failed (e.g. FK constraint) or affected 0 rows, check whether row still exists
-  //    and fall back to confirmed deactivation (`is_active = false`) so login is immediately blocked.
-  if (delIdErr || affectedCount === 0) {
-    const { data: existingRow, error: checkErr } = await withQueryTimeout(
-      supabase.from("users").select("id, is_active").eq("id", user.id).maybeSingle(),
-      6000,
-      "Verify user delete status",
+    const { data: deletedById, error: delIdErr } = await withQueryTimeout(
+      supabase.from("users").delete().eq("id", user.id).select("id"),
+      8500,
+      "Delete managed user",
     );
 
-    if (checkErr) {
-      throw new Error(`Failed to verify user deletion in database: ${checkErr.message}`);
-    }
+    let affectedCount = Array.isArray(deletedById) ? deletedById.length : 0;
 
-    if (existingRow) {
-      // Attempt strict deactivation so RLS + auth.tsx immediately block the account
-      const { data: deactivatedRows, error: deactErr } = await withQueryTimeout(
-        supabase
-          .from("users")
-          .update({ is_active: false, updated_at: new Date().toISOString() })
-          .eq("id", user.id)
-          .select("id"),
+    if (cleanEmail && affectedCount === 0 && !delIdErr) {
+      const { data: deletedByEmail, error: delEmailErr } = await withQueryTimeout(
+        supabase.from("users").delete().eq("email", cleanEmail).select("id"),
         6000,
-        "Deactivate managed user fallback",
+        "Delete managed user by email",
+      );
+      if (!delEmailErr && Array.isArray(deletedByEmail)) {
+        affectedCount += deletedByEmail.length;
+      }
+    }
+
+    if (delIdErr || affectedCount === 0) {
+      const { data: existingRow, error: checkErr } = await withQueryTimeout(
+        supabase.from("users").select("id, is_active").eq("id", user.id).maybeSingle(),
+        6000,
+        "Verify user delete status",
       );
 
-      if (deactErr || !Array.isArray(deactivatedRows) || deactivatedRows.length === 0) {
-        const reason =
-          delIdErr?.message ||
-          deactErr?.message ||
-          "Database rejected deleting/deactivating this user (0 rows affected — check Super Admin RLS policy on public.users).";
-        throw new Error(reason);
+      if (checkErr) {
+        throw new Error(`Failed to verify user deletion in database: ${checkErr.message}`);
       }
-      mode = "deactivated";
+
+      if (existingRow) {
+        const { data: deactivatedRows, error: deactErr } = await withQueryTimeout(
+          supabase
+            .from("users")
+            .update({ is_active: false, updated_at: new Date().toISOString() })
+            .eq("id", user.id)
+            .select("id"),
+          6000,
+          "Deactivate managed user fallback",
+        );
+
+        if (deactErr || !Array.isArray(deactivatedRows) || deactivatedRows.length === 0) {
+          const reason =
+            delIdErr?.message ||
+            deactErr?.message ||
+            "Database rejected deleting/deactivating this user (0 rows affected — check Super Admin RLS policy on public.users).";
+          throw new Error(reason);
+        }
+        mode = "deactivated";
+      }
     }
   }
 
-  // 3. Database removal/deactivation confirmed — update local directory cleanly
+  // 2. Database removal/deactivation confirmed — update local directory cleanly
   if (mode === "deactivated") {
-    // Soft-deactivation: NEVER add to DELETED_USERS tombstones (otherwise the inactive user disappears
-    // on the next sync and Super Admin can never inspect or reactivate them!).
     removeDeletedId(STORAGE_KEYS.DELETED_USERS, user.id);
     if (cleanEmail) {
       removeDeletedId(STORAGE_KEYS.DELETED_USERS, cleanEmail);
@@ -1252,7 +1331,7 @@ export async function deleteManagedUser(
     saveStoredUsers(nextList, true);
     broadcastUserDirectoryMutation("user_updated", user.id, deactivatedUser);
 
-    return { success: true, mode };
+    return { success: true, mode, warning };
   }
 
   // Confirmed hard delete — persist tombstones and purge local cache
@@ -1270,7 +1349,7 @@ export async function deleteManagedUser(
 
   broadcastUserDirectoryMutation("user_deleted", user.id, user);
 
-  return { success: true, mode };
+  return { success: true, mode, warning };
 }
 
 export class AuthRateLimitError extends Error {
@@ -1473,6 +1552,215 @@ async function tryCreateUserViaEdgeFunction(payload: {
       throw err;
     }
     console.info("[UserService] Edge Function invocation fallback triggered:", msg);
+    return { handled: false };
+  }
+}
+
+/**
+ * Atomically updates a user in `public.users` + `auth.users` (`app_metadata.role`, `ban_duration`,
+ * email/password) and revokes active sessions via the `create-erp-user` Edge Function (`action: "update"`).
+ * Returns `{ handled: false }` ONLY if the Edge Function is unreachable or still running an older
+ * create-only version (missing `actionHandled: true`).
+ */
+async function tryUpdateUserViaEdgeFunction(payload: {
+  userId: string;
+  authUserId?: string | null;
+  fullName: string;
+  email: string;
+  phone: string | null;
+  role: SystemRole;
+  roleLabel: string;
+  is_active: boolean;
+  newPassword?: string;
+}): Promise<{ handled: true; user: ManagedUser; credentialsUpdated: boolean } | { handled: false }> {
+  if (!supabase?.functions?.invoke) {
+    return { handled: false };
+  }
+
+  try {
+    const { data, error } = await withQueryTimeout(
+      supabase.functions.invoke("create-erp-user", {
+        body: {
+          action: "update",
+          userId: payload.userId,
+          authUserId: payload.authUserId || null,
+          fullName: payload.fullName,
+          email: payload.email,
+          phone: payload.phone,
+          role: payload.role,
+          is_active: payload.is_active,
+          newPassword: payload.newPassword || undefined,
+        },
+      }),
+      15000,
+      "Admin create-erp-user Edge Function (update)",
+    );
+
+    if (!error && data?.success && data?.actionHandled && data?.user?.id) {
+      const serverUser = data.user;
+      const { role: normRole, role_name: normRoleLabel } = normalizeSystemRole(
+        serverUser.role_name || serverUser.role || payload.roleLabel,
+      );
+      const now = new Date().toISOString();
+      return {
+        handled: true,
+        credentialsUpdated: Boolean(data.credentialsUpdated),
+        user: {
+          id: serverUser.id,
+          auth_user_id: serverUser.auth_user_id || serverUser.id,
+          email: String(serverUser.email || payload.email).toLowerCase(),
+          full_name: String(serverUser.full_name || payload.fullName),
+          phone: serverUser.phone ?? payload.phone,
+          role: normRole,
+          role_name: normRoleLabel,
+          territory_id: serverUser.territory_id || null,
+          is_active: serverUser.is_active !== false,
+          created_at: serverUser.created_at || now,
+          updated_at: serverUser.updated_at || now,
+          _modifiedAt: Date.now(),
+          _unsynced: false,
+          is_offline: false,
+        },
+      };
+    }
+
+    if (error) {
+      const ctx = (error as any)?.context;
+      const status = Number(ctx?.status || (error as any)?.status || 0);
+      const errName = String((error as any)?.name || "");
+      const errMsg = String((error as any)?.message || "");
+
+      if (
+        status === 404 ||
+        errName === "FunctionsFetchError" ||
+        errMsg.toLowerCase().includes("failed to send a request to the edge function") ||
+        errMsg.toLowerCase().includes("not found")
+      ) {
+        return { handled: false };
+      }
+
+      let serverMsg = errMsg;
+      let serverCode = "";
+      let actionHandled = false;
+      if (ctx && typeof ctx.json === "function") {
+        try {
+          const parsedBody = await ctx.clone().json();
+          if (parsedBody?.error) serverMsg = String(parsedBody.error);
+          if (parsedBody?.code) serverCode = String(parsedBody.code);
+          actionHandled = Boolean(parsedBody?.actionHandled);
+        } catch {
+          // ignore
+        }
+      }
+
+      // Backward compatibility: older v2 create-only Edge Function lacks `actionHandled` and rejects update payloads
+      if (!actionHandled && (serverCode === "INVALID_PASSWORD" || serverCode === "EMAIL_EXISTS" || serverCode === "INVALID_NAME")) {
+        console.info("[UserService] Deployed create-erp-user predates update action; using DB fallback.");
+        return { handled: false };
+      }
+
+      throw new Error(serverMsg || "Failed to update user via server admin function.");
+    }
+
+    return { handled: false };
+  } catch (err: any) {
+    const msg = String(err?.message || "");
+    if (
+      msg &&
+      !msg.toLowerCase().includes("failed to send a request") &&
+      !msg.toLowerCase().includes("timed out") &&
+      !msg.toLowerCase().includes("not found") &&
+      !msg.toLowerCase().includes("network")
+    ) {
+      throw err;
+    }
+    return { handled: false };
+  }
+}
+
+/**
+ * Atomically deletes (or deactivates + bans) a user across `public.users` and `auth.users`
+ * while revoking active sessions via `create-erp-user` (`action: "delete"`).
+ */
+async function tryDeleteUserViaEdgeFunction(payload: {
+  userId: string;
+  authUserId?: string | null;
+  email?: string;
+}): Promise<{ handled: true; mode: "deleted" | "deactivated" } | { handled: false }> {
+  if (!supabase?.functions?.invoke) {
+    return { handled: false };
+  }
+
+  try {
+    const { data, error } = await withQueryTimeout(
+      supabase.functions.invoke("create-erp-user", {
+        body: {
+          action: "delete",
+          userId: payload.userId,
+          authUserId: payload.authUserId || null,
+          email: payload.email || undefined,
+        },
+      }),
+      15000,
+      "Admin create-erp-user Edge Function (delete)",
+    );
+
+    if (!error && data?.success && data?.actionHandled) {
+      const mode: "deleted" | "deactivated" =
+        data.mode === "deactivated" ? "deactivated" : "deleted";
+      return { handled: true, mode };
+    }
+
+    if (error) {
+      const ctx = (error as any)?.context;
+      const status = Number(ctx?.status || (error as any)?.status || 0);
+      const errName = String((error as any)?.name || "");
+      const errMsg = String((error as any)?.message || "");
+
+      if (
+        status === 404 ||
+        errName === "FunctionsFetchError" ||
+        errMsg.toLowerCase().includes("failed to send a request to the edge function") ||
+        errMsg.toLowerCase().includes("not found")
+      ) {
+        return { handled: false };
+      }
+
+      let serverMsg = errMsg;
+      let serverCode = "";
+      let actionHandled = false;
+      if (ctx && typeof ctx.json === "function") {
+        try {
+          const parsedBody = await ctx.clone().json();
+          if (parsedBody?.error) serverMsg = String(parsedBody.error);
+          if (parsedBody?.code) serverCode = String(parsedBody.code);
+          actionHandled = Boolean(parsedBody?.actionHandled);
+        } catch {
+          // ignore
+        }
+      }
+
+      // Backward compatibility: older v2 create-only Edge Function lacks `actionHandled` and returns INVALID_NAME on delete payload
+      if (!actionHandled && (serverCode === "INVALID_NAME" || serverCode === "INVALID_PASSWORD" || serverCode === "INVALID_EMAIL")) {
+        console.info("[UserService] Deployed create-erp-user predates delete action; using DB fallback.");
+        return { handled: false };
+      }
+
+      throw new Error(serverMsg || "Failed to delete user via server admin function.");
+    }
+
+    return { handled: false };
+  } catch (err: any) {
+    const msg = String(err?.message || "");
+    if (
+      msg &&
+      !msg.toLowerCase().includes("failed to send a request") &&
+      !msg.toLowerCase().includes("timed out") &&
+      !msg.toLowerCase().includes("not found") &&
+      !msg.toLowerCase().includes("network")
+    ) {
+      throw err;
+    }
     return { handled: false };
   }
 }

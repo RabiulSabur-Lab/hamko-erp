@@ -287,7 +287,11 @@ jobs:
             exit 1
           fi
           mkdir -p android/app/build/outputs/apk/final
-          FINAL_APK="android/app/build/outputs/apk/final/Hamko Erp.apk"
+          if [ "$SIGNING_MODE" = "release" ]; then
+            FINAL_APK="android/app/build/outputs/apk/final/Hamko Erp.apk"
+          else
+            FINAL_APK="android/app/build/outputs/apk/final/Hamko-Erp-debug.apk"
+          fi
           cp "$SRC_APK" "$FINAL_APK"
           rm -f "${GITHUB_WORKSPACE}/android/app/hamko-release.jks"
           unzip -l "$FINAL_APK" | grep "assets/public/assets/index-"
@@ -324,11 +328,25 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Hamko Erp.apk
-          path: android/app/build/outputs/apk/final/Hamko Erp.apk
+          name: ${{ steps.signing.outputs.mode == 'release' && 'Hamko Erp.apk' || 'Hamko-Erp-debug.apk' }}
+          path: ${{ steps.signing.outputs.mode == 'release' && 'android/app/build/outputs/apk/final/Hamko Erp.apk' || 'android/app/build/outputs/apk/final/Hamko-Erp-debug.apk' }}
           if-no-files-found: error
 
+      - name: Enforce Release Signing Guard Before Production Publication
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+        run: |
+          if [ "$SIGNING_MODE" != "release" ]; then
+            echo "::error::[CICD-01] ABORTED: SIGNING_MODE is '${SIGNING_MODE}' (must be 'release'). Debug-signed APKs are strictly blocked from publishing to GitHub Releases or updating version.json. Configure KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, and KEY_PASSWORD repository secrets."
+            exit 1
+          fi
+          if [ ! -f "android/app/build/outputs/apk/final/Hamko Erp.apk" ]; then
+            echo "::error::[CICD-01] ABORTED: Signed release APK not found at android/app/build/outputs/apk/final/Hamko Erp.apk."
+            exit 1
+          fi
+
       - name: Publish GitHub Release with Hamko Erp.apk & version.json
+        if: ${{ steps.signing.outputs.mode == 'release' }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version_meta.outputs.release_tag }}
@@ -342,13 +360,19 @@ jobs:
           make_latest: 'true'
 
       - name: Verify Live Release URL & Commit Auto-Bumped Version Files to main
+        if: ${{ steps.signing.outputs.mode == 'release' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
           RELEASE_TAG: ${{ steps.version_meta.outputs.release_tag }}
           APP_VERSION_NAME: ${{ steps.version_meta.outputs.app_version_name }}
           APP_VERSION_CODE: ${{ steps.version_meta.outputs.app_version_code }}
           REPO: ${{ github.repository }}
         run: |
+          if [ "$SIGNING_MODE" != "release" ]; then
+            echo "::error::[CICD-01] Refusing to update version.json for non-release SIGNING_MODE='${SIGNING_MODE}'."
+            exit 1
+          fi
           RELEASE_JSON="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${REPO}/releases/tags/${RELEASE_TAG}")"
           ASSET_INFO="$(printf '%s' "$RELEASE_JSON" | node -e '
             const data = JSON.parse(require("fs").readFileSync(0, "utf8"));

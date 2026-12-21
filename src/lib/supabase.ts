@@ -866,7 +866,6 @@ export interface Collection extends DbCollectionRow {
   remainingDue?: number | null;
   settlement_discount?: number | null;
   settlement_reason?: string | null;
-  verification_pin?: string | null;
   [key: string]: any;
 }
 
@@ -1059,7 +1058,7 @@ export interface HandoverRecord {
   cash_handed_over?: number;
   mfs_amount: number;
   cheque_amount: number;
-  verification_pin: string;
+  verification_pin?: string | null;
   status: "PENDING_VERIFICATION" | "VERIFIED";
   collection_ids: string[];
   created_at: string;

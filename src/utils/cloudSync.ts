@@ -1401,10 +1401,13 @@ export async function pushAllLocalDataToSupabase(
     }
 
     // ---------------------------------------------------------
-    // 15. SYNC DAY-END HANDOVERS
+    // 15. SYNC DAY-END HANDOVERS (SFA-01: never upsert plaintext PINs or directly UPDATE verified handovers)
     // ---------------------------------------------------------
     const localHandovers = getLocalData<any[]>(STORAGE_KEYS.HANDOVERS, []).filter(
-      (h) => h && (!onlyPending || isPendingOfflineRecord(h)),
+      (h) =>
+        h &&
+        String(h.status || "").toUpperCase() === "PENDING_VERIFICATION" &&
+        isPendingOfflineRecord(h),
     );
     summary.handovers = 0;
     if (localHandovers.length > 0) {
@@ -1414,11 +1417,9 @@ export async function pushAllLocalDataToSupabase(
         if (!h) continue;
         try {
           const cleanHandover = sanitizeHandoverPayload(h, true);
-          const { error: hErr } = await executeWithSchemaResilience(
-            "handovers",
-            cleanHandover,
-            (p) => supabase.from("handovers").upsert(p)
-          );
+          const { error: hErr } = await supabase.rpc("create_handover_with_pin", {
+            p_payload: cleanHandover,
+          });
           if (!hErr) {
             summary.handovers++;
           }
@@ -1936,12 +1937,15 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         );
       };
 
+      const HANDOVER_SAFE_COLUMNS =
+        "id, handover_date, sales_rep_id, total_collected, cash_handed_over, notes, status, created_at, handover_number, officer_id, officer_name, session_date, total_amount, cash_amount, mfs_amount, cheque_amount, collection_ids, verified_at, verified_by, updated_at";
+
       const fetchHandoversSafe = async () => {
         return safeTimedQuery(
           () =>
             supabase
               .from("handovers")
-              .select("*")
+              .select(HANDOVER_SAFE_COLUMNS)
               .order("created_at", { ascending: false })
               .limit(1000),
           10000,

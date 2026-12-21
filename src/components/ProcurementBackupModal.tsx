@@ -2,6 +2,9 @@ import { useState } from "react";
 import { Dialog } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { useAuth, resolveVerifiedRole } from "@/lib/auth";
+import { supabase } from "@/lib/supabase";
+import { sanitizeSupplierPayload, executeWithSchemaResilience } from "@/lib/payloadSanitizer";
 import {
   exportProcurementBackupData,
   restoreProcurementBackupData,
@@ -26,6 +29,22 @@ import {
 import { toast } from "sonner";
 import { exportJsonBackup } from "@/lib/export";
 
+const MAX_BACKUP_FILE_BYTES = 10 * 1024 * 1024; // 10 MB safety limit
+const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function sanitizeParsedJsonValue(val: unknown, depth = 0): unknown {
+  if (depth > 20 || val === null || typeof val !== "object") return val;
+  if (Array.isArray(val)) {
+    return val.map((item) => sanitizeParsedJsonValue(item, depth + 1));
+  }
+  const cleanObj: Record<string, unknown> = {};
+  for (const [key, v] of Object.entries(val as Record<string, unknown>)) {
+    if (FORBIDDEN_JSON_KEYS.has(key)) continue;
+    cleanObj[key] = sanitizeParsedJsonValue(v, depth + 1);
+  }
+  return cleanObj;
+}
+
 export interface ProcurementBackupModalProps {
   open: boolean;
   onClose: () => void;
@@ -37,6 +56,11 @@ export function ProcurementBackupModal({
   onClose,
   onRestoreSuccess,
 }: ProcurementBackupModalProps) {
+  const { profile, user } = useAuth();
+  const { isFinancialAuditor } = resolveVerifiedRole(profile, user);
+  const authenticatedActor =
+    String(profile?.full_name || profile?.email || user?.email || "").trim() || "Authenticated User";
+
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [parsedBackup, setParsedBackup] = useState<any | null>(null);
   const [fileError, setFileError] = useState<string>("");
@@ -71,33 +95,50 @@ export function ProcurementBackupModal({
       return;
     }
 
-    if (!file.name.endsWith(".json")) {
+    if (!file.name.toLowerCase().endsWith(".json")) {
       setFileError("Please select a valid JSON backup file (*.json).");
+      return;
+    }
+
+    if (file.size > MAX_BACKUP_FILE_BYTES) {
+      setFileError("Backup file exceeds the 10 MB safety limit.");
       return;
     }
 
     setSelectedFile(file);
 
     const reader = new FileReader();
+    reader.onerror = () => {
+      setFileError("Failed to read the selected backup file. Please try again.");
+      setParsedBackup(null);
+    };
     reader.onload = (event) => {
       try {
         const text = event.target?.result as string;
-        const parsed = JSON.parse(text);
+        const rawParsed = JSON.parse(text);
+        const parsed = sanitizeParsedJsonValue(rawParsed) as Record<string, any>;
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          throw new Error("Invalid backup structure: expected a JSON object");
+          throw new Error("Invalid backup structure: expected a JSON object.");
         }
-        const hasSuppliers = Array.isArray(parsed.suppliers);
-        const hasInvoices = Array.isArray(parsed.purchase_invoices);
-        const hasPayments = Array.isArray(parsed.supplier_payments);
-        if (!hasSuppliers && !hasInvoices && !hasPayments) {
-          throw new Error("Backup file is missing procurement tables (suppliers, purchase_invoices, or supplier_payments)");
+
+        // FILE-01: Require complete procurement snapshot (all 3 core tables must be arrays)
+        // so partial snapshots can NEVER silently wipe existing chalans or supplier payments.
+        const missingTables: string[] = [];
+        if (!Array.isArray(parsed.suppliers)) missingTables.push("suppliers");
+        if (!Array.isArray(parsed.purchase_invoices)) missingTables.push("purchase_invoices");
+        if (!Array.isArray(parsed.supplier_payments)) missingTables.push("supplier_payments");
+        if (missingTables.length > 0) {
+          throw new Error(
+            `Incomplete procurement backup snapshot. Required tables missing: ${missingTables.join(", ")}. Please upload a complete backup export.`,
+          );
         }
+
         if (
-          (hasSuppliers && !parsed.suppliers.every((x: any) => x && typeof x === "object" && (x.id || x.name))) ||
-          (hasInvoices && !parsed.purchase_invoices.every((x: any) => x && typeof x === "object" && (x.id || x.invoice_number))) ||
-          (hasPayments && !parsed.supplier_payments.every((x: any) => x && typeof x === "object" && (x.id || x.payment_number || x.amount !== undefined)))
+          !parsed.suppliers.every((x: any) => x && typeof x === "object" && (x.id || x.name)) ||
+          !parsed.purchase_invoices.every((x: any) => x && typeof x === "object" && (x.id || x.invoice_number)) ||
+          !parsed.supplier_payments.every((x: any) => x && typeof x === "object" && (x.id || x.payment_number || x.amount !== undefined))
         ) {
-          throw new Error("Backup file contains malformed records that failed schema validation");
+          throw new Error("Backup file contains malformed records that failed schema validation.");
         }
         setParsedBackup(parsed);
       } catch (err: any) {
@@ -107,23 +148,140 @@ export function ProcurementBackupModal({
     reader.readAsText(file);
   }
 
+  /**
+   * Reconciles genuinely missing suppliers, chalans, and payments to Supabase via atomic RPCs
+   * (`create_purchase_invoice_atomic` / `record_supplier_payment_atomic`) instead of raw unguarded
+   * table upserts that would desynchronize warehouse stock and cash-flow expenses.
+   */
+  async function syncMissingRestoredRecordsAtomically(backupData: any): Promise<number> {
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      return 0;
+    }
+    let syncedCount = 0;
+
+    // 1. Upsert missing suppliers first so FK references resolve cleanly
+    const [remoteSupRes, remoteInvRes, remotePayRes] = await Promise.all([
+      supabase.from("suppliers").select("id"),
+      supabase.from("purchase_invoices").select("id"),
+      supabase.from("supplier_payments").select("id"),
+    ]);
+
+    if (remoteSupRes.error || remoteInvRes.error || remotePayRes.error) {
+      return 0;
+    }
+
+    const remoteSupIds = new Set((remoteSupRes.data || []).map((r: any) => String(r.id)));
+    const remoteInvIds = new Set((remoteInvRes.data || []).map((r: any) => String(r.id)));
+    const remotePayIds = new Set((remotePayRes.data || []).map((r: any) => String(r.id)));
+
+    for (const sup of Array.isArray(backupData.suppliers) ? backupData.suppliers : []) {
+      if (!sup?.id || remoteSupIds.has(String(sup.id))) continue;
+      const cleanSup = sanitizeSupplierPayload(sup, true);
+      const { error } = await executeWithSchemaResilience("suppliers", cleanSup, (p) =>
+        supabase.from("suppliers").upsert(p, { onConflict: "id" }),
+      );
+      if (!error) {
+        remoteSupIds.add(String(sup.id));
+        syncedCount++;
+      }
+    }
+
+    // 2. Restore missing purchase invoices via `create_purchase_invoice_atomic` (updates warehouse stock + stock_transactions atomically)
+    for (const inv of Array.isArray(backupData.purchase_invoices) ? backupData.purchase_invoices : []) {
+      if (!inv?.id || remoteInvIds.has(String(inv.id))) continue;
+      if (!Array.isArray(inv.items) || inv.items.length === 0) continue;
+      const { error } = await supabase.rpc("create_purchase_invoice_atomic", {
+        p_invoice: {
+          id: inv.id,
+          invoice_number: inv.invoice_number,
+          chalan_number: inv.chalan_number || inv.invoice_number,
+          supplier_id: inv.supplier_id,
+          supplier_name: inv.supplier_name,
+          invoice_date: inv.invoice_date,
+          warehouse: inv.warehouse || "Main",
+          total_amount: inv.total_amount,
+          paid_amount: 0, // Payments are reconciled explicitly in step 3 to prevent double-recording
+          items: inv.items,
+          notes: inv.notes || null,
+        },
+      });
+      if (!error) {
+        remoteInvIds.add(String(inv.id));
+        syncedCount++;
+      }
+    }
+
+    // 3. Restore missing supplier payments via `record_supplier_payment_atomic` (creates linked cash-flow expense atomically)
+    for (const pay of Array.isArray(backupData.supplier_payments) ? backupData.supplier_payments : []) {
+      if (!pay?.id || remotePayIds.has(String(pay.id))) continue;
+      const { error } = await supabase.rpc("record_supplier_payment_atomic", {
+        p_payment: {
+          id: pay.id,
+          payment_number: pay.payment_number,
+          reference_no: pay.reference_no || pay.payment_number,
+          supplier_id: pay.supplier_id,
+          supplier_name: pay.supplier_name,
+          payment_date: pay.payment_date,
+          amount: pay.amount,
+          payment_method: pay.payment_method || pay.payment_mode || "cash",
+          payment_type: pay.payment_type || "Payment",
+          payment_mode: pay.payment_mode || "Cash",
+          invoice_id: pay.invoice_id || pay.chalan_id || null,
+          bank_name: pay.bank_name || null,
+          cheque_no: pay.cheque_no || null,
+          cheque_date: pay.cheque_date || null,
+          transaction_id: pay.transaction_id || null,
+          reason: pay.reason || null,
+          notes: pay.notes || null,
+        },
+      });
+      if (!error) {
+        remotePayIds.add(String(pay.id));
+        syncedCount++;
+      }
+    }
+
+    return syncedCount;
+  }
+
   async function handleConfirmRestore() {
     if (!parsedBackup || restoring) return;
 
-    if (!window.confirm("Restore dataset from this backup file? Existing balances will be updated.")) {
+    if (!isFinancialAuditor) {
+      toast.error("Access Denied: Only Managers, Accountants, or Super Admins can restore procurement backups.");
+      return;
+    }
+
+    if (!window.confirm("Restore dataset from this backup file? Existing balances, warehouse stock, and supplier payment expenses will be reconciled atomically.")) {
       return;
     }
 
     setRestoring(true);
     try {
-      const result = restoreProcurementBackupData(parsedBackup);
-      if (result.success) {
-        toast.success(result.message);
-        onRestoreSuccess?.();
-        onClose();
-      } else {
+      const result = restoreProcurementBackupData(parsedBackup, {
+        actorName: authenticatedActor,
+        requireCompleteSnapshot: true,
+      });
+      if (!result.success) {
         toast.error(result.message);
+        return;
       }
+
+      // Best-effort atomic RPC reconciliation for any records missing from Supabase cloud
+      let cloudSynced = 0;
+      try {
+        cloudSynced = await syncMissingRestoredRecordsAtomically(parsedBackup);
+      } catch (syncErr) {
+        console.warn("[ProcurementBackup] Cloud atomic reconciliation notice:", syncErr);
+      }
+
+      toast.success(
+        cloudSynced > 0
+          ? `${result.message} (${cloudSynced} missing record(s) reconciled atomically with cloud).`
+          : result.message,
+      );
+      onRestoreSuccess?.();
+      onClose();
     } catch (err: any) {
       toast.error(err?.message || "Restore operation failed");
     } finally {
@@ -201,71 +359,80 @@ export function ProcurementBackupModal({
                 Restore Data from Backup
               </h4>
               <p className="text-xs text-muted-foreground mt-0.5">
-                Upload a valid JSON backup file to restore or synchronize procurement records and recalculate running balances.
+                Upload a complete JSON backup snapshot (suppliers, chalans, and payments) to atomically restore records, warehouse stock, and expenses.
               </p>
             </div>
 
-            <div className="flex items-center gap-2">
-              <label className="flex-1 cursor-pointer">
-                <div className="border border-dashed rounded-lg p-3 text-center hover:bg-muted/30 transition-colors flex items-center justify-center gap-2 text-xs">
-                  <FileJson className="h-4 w-4 text-primary" />
-                  <span className="font-medium text-foreground">
-                    {selectedFile ? selectedFile.name : "Select or drag .json backup file here"}
-                  </span>
-                </div>
-                <input
-                  type="file"
-                  accept=".json,application/json"
-                  onChange={handleFileChange}
-                  className="hidden"
-                />
-              </label>
-            </div>
-
-            {fileError && (
-              <p className="text-xs text-destructive font-medium flex items-center gap-1">
-                <AlertTriangle className="h-3.5 w-3.5" /> {fileError}
-              </p>
-            )}
-
-            {/* Backup Preview Info */}
-            {parsedBackup && (
-              <div className="p-3 bg-muted/30 rounded-lg border space-y-2 text-xs">
-                <div className="flex items-center justify-between text-muted-foreground font-medium">
-                  <span className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
-                    <CheckCircle2 className="h-3.5 w-3.5" /> Valid Backup Archive
-                  </span>
-                  <span>
-                    {parsedBackup.exported_at ? new Date(parsedBackup.exported_at).toLocaleString() : "Unknown date"}
-                  </span>
-                </div>
-                <div className="grid grid-cols-3 gap-2 text-center">
-                  <div className="bg-background p-1.5 rounded border">
-                    <span className="text-[11px] text-muted-foreground block">Suppliers:</span>
-                    <span className="font-mono font-bold">{parsedBackup.suppliers?.length || 0}</span>
-                  </div>
-                  <div className="bg-background p-1.5 rounded border">
-                    <span className="text-[11px] text-muted-foreground block">Chalans:</span>
-                    <span className="font-mono font-bold">{parsedBackup.purchase_invoices?.length || 0}</span>
-                  </div>
-                  <div className="bg-background p-1.5 rounded border">
-                    <span className="text-[11px] text-muted-foreground block">Payments:</span>
-                    <span className="font-mono font-bold">{parsedBackup.supplier_payments?.length || 0}</span>
-                  </div>
-                </div>
-
-                <div className="flex justify-end pt-1">
-                  <Button
-                    size="sm"
-                    onClick={handleConfirmRestore}
-                    disabled={restoring}
-                    className="gap-1.5 text-xs bg-primary hover:bg-primary/90"
-                  >
-                    {restoring ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
-                    Confirm &amp; Restore Dataset
-                  </Button>
-                </div>
+            {!isFinancialAuditor ? (
+              <div className="rounded-lg border border-amber-200 bg-amber-50/70 dark:bg-amber-950/30 p-3 text-xs text-amber-800 dark:text-amber-200 flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                Only Managers, Accountants, or Super Admins can restore procurement backups.
               </div>
+            ) : (
+              <>
+                <div className="flex items-center gap-2">
+                  <label className="flex-1 cursor-pointer">
+                    <div className="border border-dashed rounded-lg p-3 text-center hover:bg-muted/30 transition-colors flex items-center justify-center gap-2 text-xs">
+                      <FileJson className="h-4 w-4 text-primary" />
+                      <span className="font-medium text-foreground">
+                        {selectedFile ? selectedFile.name : "Select or drag complete .json backup file here"}
+                      </span>
+                    </div>
+                    <input
+                      type="file"
+                      accept=".json,application/json"
+                      onChange={handleFileChange}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+
+                {fileError && (
+                  <p className="text-xs text-destructive font-medium flex items-center gap-1">
+                    <AlertTriangle className="h-3.5 w-3.5" /> {fileError}
+                  </p>
+                )}
+
+                {/* Backup Preview Info */}
+                {parsedBackup && (
+                  <div className="p-3 bg-muted/30 rounded-lg border space-y-2 text-xs">
+                    <div className="flex items-center justify-between text-muted-foreground font-medium">
+                      <span className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                        <CheckCircle2 className="h-3.5 w-3.5" /> Valid Complete Backup Archive
+                      </span>
+                      <span>
+                        {parsedBackup.exported_at ? new Date(parsedBackup.exported_at).toLocaleString() : "Unknown date"}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 text-center">
+                      <div className="bg-background p-1.5 rounded border">
+                        <span className="text-[11px] text-muted-foreground block">Suppliers:</span>
+                        <span className="font-mono font-bold">{parsedBackup.suppliers?.length || 0}</span>
+                      </div>
+                      <div className="bg-background p-1.5 rounded border">
+                        <span className="text-[11px] text-muted-foreground block">Chalans:</span>
+                        <span className="font-mono font-bold">{parsedBackup.purchase_invoices?.length || 0}</span>
+                      </div>
+                      <div className="bg-background p-1.5 rounded border">
+                        <span className="text-[11px] text-muted-foreground block">Payments:</span>
+                        <span className="font-mono font-bold">{parsedBackup.supplier_payments?.length || 0}</span>
+                      </div>
+                    </div>
+
+                    <div className="flex justify-end pt-1">
+                      <Button
+                        size="sm"
+                        onClick={handleConfirmRestore}
+                        disabled={restoring}
+                        className="gap-1.5 text-xs bg-primary hover:bg-primary/90"
+                      >
+                        {restoring ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+                        Confirm &amp; Restore Dataset
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </>
             )}
           </CardContent>
         </Card>

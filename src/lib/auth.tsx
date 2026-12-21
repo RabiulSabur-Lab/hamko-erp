@@ -133,29 +133,25 @@ export interface VerifiedRoleInfo {
 
 /**
  * Centralized, strict RBAC resolver used across App, Sidebar, and all protected pages/modals.
- * Trusts ONLY an active database-verified profile matched to the authenticated Supabase user
- * or server-controlled `app_metadata.role`. Never trusts user-mutable `user_metadata` or email substrings.
+ * Trusts ONLY an active database-verified profile matched to the authenticated Supabase user.
+ * Never trusts user-mutable `user_metadata`, stale JWT `app_metadata.role` without an active
+ * `public.users` profile, or email substrings (AUTH-01).
  */
 export function resolveVerifiedRole(
   profile: UserProfile | null | undefined,
   authUser: User | null | undefined,
 ): VerifiedRoleInfo {
-  const verifiedProfile = doesProfileMatchAuthUser(profile, authUser) ? profile : null;
-  const appMetaRole = String((authUser as any)?.app_metadata?.role || "").trim();
+  const verifiedProfile =
+    doesProfileMatchAuthUser(profile, authUser) && profile?.is_active !== false ? profile : null;
 
-  let roleName: Role;
-  if (verifiedProfile?.role_name) {
-    roleName = normalizeRoleName(verifiedProfile.role_name);
-  } else if (appMetaRole && !isDisabledDemoEmail(authUser?.email)) {
-    roleName = normalizeRoleName(appMetaRole);
-  } else {
-    roleName = "Sales Officer";
-  }
+  const roleName: Role = verifiedProfile?.role_name
+    ? normalizeRoleName(verifiedProfile.role_name)
+    : "Sales Officer";
 
   const normalizedRole = roleName.toLowerCase().replace(/[\s_-]+/g, "");
-  const isSuperAdmin = normalizedRole === "superadmin";
-  const isManagerOrAdmin = isSuperAdmin || normalizedRole === "salesmanager";
-  const isFinancialAuditor = isManagerOrAdmin || normalizedRole === "accountant";
+  const isSuperAdmin = Boolean(verifiedProfile) && normalizedRole === "superadmin";
+  const isManagerOrAdmin = Boolean(verifiedProfile) && (isSuperAdmin || normalizedRole === "salesmanager");
+  const isFinancialAuditor = Boolean(verifiedProfile) && (isManagerOrAdmin || normalizedRole === "accountant");
   const isSalesOfficer = !isFinancialAuditor && (normalizedRole === "salesofficer" || normalizedRole.includes("officer"));
 
   return {
@@ -851,64 +847,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           }
         }
 
-        // 3. Server-Verified Super Admin Safety Net:
-        //    If `auth.users.app_metadata.role` (server-controlled, non-user-mutable) explicitly grants Super Admin
-        //    to a non-demo, non-tombstoned user whose `public.users` row wasn't visible yet (e.g. legacy UUID mismatch
-        //    before applying migration `20261204191000`), recover gracefully instead of locking out the Super Admin.
-        const serverAppMetaRole = String((verifiedAuthUser as any)?.app_metadata?.role || "").trim();
-        const serverResolvedRole = serverAppMetaRole ? normalizeRoleName(serverAppMetaRole) : null;
+        // 3. Hard-Deleted / Unauthorized User Block (AUTH-01 / DEL-04):
+        //    If online lookup against `public.users` succeeded cleanly and returned NO row,
+        //    this account was hard-deleted or never authorized in the ERP.
+        //    NEVER auto-reprovision or resurrect deleted users from stale JWT `app_metadata.role`.
         const deletedUsersSet = getDeletedIds(STORAGE_KEYS.DELETED_USERS);
         const isLocallyTombstoned =
           deletedUsersSet.has(verifiedAuthUser.id) || (Boolean(verifiedEmail) && deletedUsersSet.has(verifiedEmail));
 
-        if (!dbRow && serverResolvedRole === "Super Admin" && !isLocallyTombstoned) {
-          const fallbackName =
-            String(
-              (verifiedAuthUser.user_metadata as any)?.full_name ||
-                (verifiedAuthUser.user_metadata as any)?.name ||
-                "",
-            ).trim() ||
-            (verifiedEmail ? verifiedEmail.split("@")[0] : "Super Admin");
-
-          const recoveredAdminProfile: UserProfile = {
-            id: verifiedAuthUser.id,
-            auth_user_id: verifiedAuthUser.id,
-            email: verifiedEmail,
-            full_name: fallbackName,
-            phone: verifiedAuthUser.phone ?? null,
-            role_name: "Super Admin",
-            territory_id: null,
-            is_active: true,
-            created_at: verifiedAuthUser.created_at || new Date().toISOString(),
-            updated_at: new Date().toISOString(),
-          };
-
-          profileLoadedFromDbUidRef.current = recoveredAdminProfile.id;
-          updateProfileStable(recoveredAdminProfile);
-
-          // Best-effort background sync into public.users if policies permit
-          if (!isOffline && verifiedEmail) {
-            void supabase
-              .from("users")
-              .upsert(
-                {
-                  id: verifiedAuthUser.id,
-                  email: verifiedEmail,
-                  full_name: fallbackName,
-                  role_name: "Super Admin",
-                  is_active: true,
-                  updated_at: new Date().toISOString(),
-                },
-                { onConflict: "id" },
-              )
-              .then(undefined, () => {});
-          }
-          return true;
-        }
-
-        // 4. Hard-Deleted / Unauthorized User Block (DEL-04):
-        //    If online lookup against `public.users` succeeded cleanly and returned NO row,
-        //    this account was hard-deleted or never authorized in the ERP.
         if (dbLookupSucceeded && !dbRow) {
           await revokeUnauthorizedSession(
             "Your account has been removed or is not authorized in this ERP. Please contact Super Admin.",
@@ -918,8 +864,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return false;
         }
 
-        // 5. Strict Offline / Transient Network Fallback:
+        // 4. Strict Offline / Transient Network Fallback:
         //    Block any tombstoned (deleted) or deactivated user from bypassing checks offline.
+        //    Never escalate privileges via localStorage OR stale JWT `app_metadata.role`.
         profileLoadedFromDbUidRef.current = null;
 
         try {
@@ -951,9 +898,34 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             }
             const cachedProfile = normalizeDbUserProfile(strictLocalMatch, verifiedAuthUser);
             if (cachedProfile && cachedProfile.is_active !== false) {
-              // Security hardening: NEVER trust client-writable localStorage `role_name` for offline privilege escalation.
-              // Derive offline role strictly from cryptographically signed JWT `app_metadata.role`, else fail closed to least privilege.
-              const safeOfflineRole = serverResolvedRole || "Sales Officer";
+              // Security hardening (AUTH-01):
+              // Take the LOWER privilege between the last verified DB profile and signed JWT `app_metadata.role`
+              // so neither localStorage tampering nor a stale pre-demotion JWT can elevate offline privileges.
+              const roleRank = (r: Role): number => {
+                if (r === "Super Admin") return 4;
+                if (r === "Sales Manager") return 3;
+                if (r === "Accountant") return 2;
+                return 1;
+              };
+              const serverAppMetaRole = String((verifiedAuthUser as any)?.app_metadata?.role || "").trim();
+              const jwtRole =
+                serverAppMetaRole && serverAppMetaRole.toLowerCase() !== "revoked"
+                  ? normalizeRoleName(serverAppMetaRole)
+                  : null;
+              if (serverAppMetaRole.toLowerCase() === "revoked") {
+                await revokeUnauthorizedSession(
+                  "Your account access has been revoked. Please contact Super Admin.",
+                  verifiedAuthUser.id,
+                  verifiedEmail,
+                );
+                return false;
+              }
+              const cachedRole = normalizeRoleName(cachedProfile.role_name);
+              const safeOfflineRole: Role = !jwtRole
+                ? "Sales Officer"
+                : roleRank(cachedRole) <= roleRank(jwtRole)
+                  ? cachedRole
+                  : jwtRole;
               updateProfileStable({
                 ...cachedProfile,
                 role_name: safeOfflineRole,

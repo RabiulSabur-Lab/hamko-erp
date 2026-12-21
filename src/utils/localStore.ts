@@ -613,6 +613,16 @@ export function getLocalData<T = any>(key: string, defaultValue?: T): T {
         return u;
       }) as unknown as T;
     }
+    // SFA-01: Never expose or retain plaintext/hashed handover verification PINs in localStorage
+    if (key === STORAGE_KEYS.HANDOVERS && Array.isArray(parsed)) {
+      return parsed.map((h: any) => {
+        if (h && typeof h === "object" && ("verification_pin" in h || "verification_pin_hash" in h)) {
+          const { verification_pin, verification_pin_hash, ...rest } = h;
+          return rest;
+        }
+        return h;
+      }) as unknown as T;
+    }
     return parsed;
   } catch (e) {
     console.warn(`Error reading localStorage key ${key}:`, e);
@@ -638,6 +648,16 @@ export function setLocalData<T = any>(
           return rest;
         }
         return u;
+      }) as unknown as T;
+    }
+    // SFA-01: Never persist handover verification PINs or hashes in localStorage
+    if (key === STORAGE_KEYS.HANDOVERS && Array.isArray(value)) {
+      sanitizedValue = value.map((h: any) => {
+        if (h && typeof h === "object" && ("verification_pin" in h || "verification_pin_hash" in h)) {
+          const { verification_pin, verification_pin_hash, ...rest } = h;
+          return rest;
+        }
+        return h;
       }) as unknown as T;
     }
     // Operational business records default to permanent storage (never auto-purge after 7 days)
@@ -3691,13 +3711,18 @@ export function reconcileHandoversWithRemote(
   remoteHandovers: any[],
   options?: { persist?: boolean; incremental?: boolean; silent?: boolean },
 ): any[] {
+  const stripHandoverPin = (h: any): any => {
+    if (!h || typeof h !== "object") return h;
+    const { verification_pin: _p, verification_pin_hash: _ph, ...rest } = h;
+    return rest;
+  };
   const deletedHandoverIds = getDeletedIds(STORAGE_KEYS.DELETED_HANDOVERS);
-  const currentLocal = getLocalData<any[]>(STORAGE_KEYS.HANDOVERS, []).filter(
-    (h) => Boolean(h && h.id) && !deletedHandoverIds.has(String(h.id)) && !isDeleteInFlight("handovers", h.id),
-  );
-  const validRemote = (Array.isArray(remoteHandovers) ? remoteHandovers : []).filter(
-    (h) => Boolean(h && h.id) && !deletedHandoverIds.has(String(h.id)) && !isDeleteInFlight("handovers", h.id),
-  );
+  const currentLocal = getLocalData<any[]>(STORAGE_KEYS.HANDOVERS, [])
+    .filter((h) => Boolean(h && h.id) && !deletedHandoverIds.has(String(h.id)) && !isDeleteInFlight("handovers", h.id))
+    .map(stripHandoverPin);
+  const validRemote = (Array.isArray(remoteHandovers) ? remoteHandovers : [])
+    .filter((h) => Boolean(h && h.id) && !deletedHandoverIds.has(String(h.id)) && !isDeleteInFlight("handovers", h.id))
+    .map(stripHandoverPin);
 
   if (options?.incremental) {
     const map = new Map<string, any>();
@@ -9488,89 +9513,445 @@ export function exportProcurementBackupData(): ProcurementBackupData {
 }
 
 /**
- * Restores procurement dataset from a validated JSON backup object.
+ * Restores procurement dataset atomically from a validated JSON backup object (FILE-01):
+ * - Requires complete procurement snapshots when `requireCompleteSnapshot` is enabled, and
+ *   always preserves omitted tables rather than silently wiping chalans/payments to `[]`.
+ * - Captures a full raw pre-restore snapshot across all 8 touched localStorage keys and
+ *   rolls back atomically if any calculation or storage write (e.g. QuotaExceededError) fails.
+ * - Reconciles warehouse stock (products, inventory, stock_transactions) by net chalan delta
+ *   and reconciles supplier payment cash-flow expenses instead of tagging rows for raw upserts.
+ * - Records the actual authenticated user in procurement audit logs instead of hardcoded `"Admin"`.
  */
-export function restoreProcurementBackupData(backup: any): { success: boolean; message: string; stats?: any } {
-  if (!backup || typeof backup !== "object") {
+export function restoreProcurementBackupData(
+  backup: any,
+  options?: { actorName?: string; requireCompleteSnapshot?: boolean },
+): { success: boolean; message: string; stats?: any } {
+  if (!backup || typeof backup !== "object" || Array.isArray(backup)) {
     return { success: false, message: "Invalid backup file: Not a valid JSON object." };
   }
 
-  // Verify at least one of the core arrays is present
-  if (!Array.isArray(backup.suppliers) && !Array.isArray(backup.purchase_invoices) && !Array.isArray(backup.supplier_payments)) {
-    return { success: false, message: "Invalid backup file: Missing suppliers, invoices, or payment records." };
+  const actorName = String(options?.actorName || "").trim() || "Authenticated User";
+  const hasSuppliers = Array.isArray(backup.suppliers);
+  const hasInvoices = Array.isArray(backup.purchase_invoices);
+  const hasPayments = Array.isArray(backup.supplier_payments);
+
+  if (options?.requireCompleteSnapshot) {
+    const missing: string[] = [];
+    if (!hasSuppliers) missing.push("suppliers");
+    if (!hasInvoices) missing.push("purchase_invoices");
+    if (!hasPayments) missing.push("supplier_payments");
+    if (missing.length > 0) {
+      return {
+        success: false,
+        message: `Incomplete backup snapshot: missing required table(s) (${missing.join(", ")}). Restore aborted to prevent data loss.`,
+      };
+    }
+  } else if (!hasSuppliers && !hasInvoices && !hasPayments) {
+    return {
+      success: false,
+      message: "Invalid backup file: Missing suppliers, invoices, or payment records.",
+    };
   }
 
-  const suppliers: Supplier[] = Array.isArray(backup.suppliers) ? backup.suppliers : getSuppliers();
-  const invoices: PurchaseInvoice[] = Array.isArray(backup.purchase_invoices) ? backup.purchase_invoices : [];
-  const payments: SupplierPayment[] = Array.isArray(backup.supplier_payments) ? backup.supplier_payments : [];
-  const incomingLogs: ProcurementAuditLog[] = Array.isArray(backup.procurement_audit_logs) ? backup.procurement_audit_logs : [];
-
-  // Update purchase invoices with payments
-  const updatedInvoices = calculateInvoicesWithPayments(invoices, payments);
-
-  // Recalculate suppliers' current_payable balances (preserve signed advance balances)
-  const restoreTs = Date.now();
-  const recalculatedSuppliers = suppliers.map((sup) => {
-    const supInvoices = updatedInvoices.filter((i) => i.supplier_id === sup.id);
-    const supPayments = payments.filter((p) => p.supplier_id === sup.id);
-    const opening = Number(sup.opening_balance || 0);
-    const totalPurchased = supInvoices.reduce((s, i) => s + (Number(i.total_amount) || 0), 0);
-    const totalPaid = supPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
-    const netPayable = r2(opening + totalPurchased - totalPaid);
-    return {
-      ...sup,
-      current_payable: netPayable,
-      _unsynced: true,
-      is_offline: true,
-      _modifiedAt: restoreTs,
-    };
-  });
-
-  const taggedInvoices = updatedInvoices.map((inv) => ({
-    ...inv,
-    _unsynced: true,
-    is_offline: true,
-    _modifiedAt: restoreTs,
-  }));
-
-  const taggedPayments = payments.map((p) => ({
-    ...p,
-    _unsynced: true,
-    is_offline: true,
-    _modifiedAt: restoreTs,
-  }));
-
-  setLocalData(STORAGE_KEYS.SUPPLIERS, recalculatedSuppliers);
-  setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, taggedInvoices);
-  setLocalData(STORAGE_KEYS.SUPPLIER_PAYMENTS, taggedPayments);
-
-  const existingLogs = getProcurementAuditLogs();
-  const mergedLogs = [...incomingLogs, ...existingLogs];
-  const uniqueLogsMap = new Map<string, ProcurementAuditLog>();
-  mergedLogs.forEach((l) => {
-    if (l && l.id) uniqueLogsMap.set(l.id, l);
-  });
-  setLocalData(STORAGE_KEYS.PROCUREMENT_AUDIT_LOGS, Array.from(uniqueLogsMap.values()).slice(0, 500));
-
-  logProcurementAudit({
-    action: "RESTORE_BACKUP",
-    entity_type: "System",
-    entity_id: `rst-${Date.now()}`,
-    reference: `RESTORE-${new Date().toISOString().slice(0, 10)}`,
-    user: "Admin",
-    details: `System restored from JSON backup. Restored ${recalculatedSuppliers.length} suppliers, ${updatedInvoices.length} invoices, and ${payments.length} payment/return vouchers.`,
-  });
-
-  dispatchGlobalStateUpdate({ type: "backup_restored" });
-
-  return {
-    success: true,
-    message: `Successfully restored ${recalculatedSuppliers.length} suppliers, ${updatedInvoices.length} chalans, and ${payments.length} payments!`,
-    stats: {
-      suppliers: recalculatedSuppliers.length,
-      invoices: updatedInvoices.length,
-      payments: payments.length,
-    },
+  const stripUnsafeKeys = <T,>(val: T, depth = 0): T => {
+    if (depth > 20 || val === null || typeof val !== "object") return val;
+    if (Array.isArray(val)) {
+      return val.map((item) => stripUnsafeKeys(item, depth + 1)) as unknown as T;
+    }
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(val as Record<string, any>)) {
+      if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+      out[k] = stripUnsafeKeys(v, depth + 1);
+    }
+    return out as T;
   };
+
+  // Capture exact raw pre-restore localStorage snapshot across ALL 8 touched keys for atomic rollback
+  const touchedKeys: string[] = [
+    STORAGE_KEYS.SUPPLIERS,
+    STORAGE_KEYS.PURCHASE_INVOICES,
+    STORAGE_KEYS.SUPPLIER_PAYMENTS,
+    STORAGE_KEYS.PROCUREMENT_AUDIT_LOGS,
+    STORAGE_KEYS.PRODUCTS,
+    STORAGE_KEYS.INVENTORY,
+    STORAGE_KEYS.TRANSACTIONS,
+    STORAGE_KEYS.EXPENSES,
+  ];
+  const hasStorage = typeof window !== "undefined" && Boolean(window.localStorage);
+  const rawBackupSnapshot = new Map<string, string | null>();
+  if (hasStorage) {
+    for (const k of touchedKeys) {
+      rawBackupSnapshot.set(k, window.localStorage.getItem(k));
+    }
+  }
+
+  const rollbackStorageAtomically = () => {
+    if (!hasStorage) return;
+    for (const [k, rawVal] of rawBackupSnapshot.entries()) {
+      try {
+        if (rawVal === null) {
+          window.localStorage.removeItem(k);
+        } else {
+          window.localStorage.setItem(k, rawVal);
+        }
+      } catch (rbErr) {
+        console.error(`[RestoreRollback] Failed rolling back key ${k}:`, rbErr);
+      }
+    }
+  };
+
+  const writeStrictKey = <T,>(key: string, value: T): void => {
+    if (!hasStorage) return;
+    const ok = setItemWithTTL(key, value, null);
+    if (!ok) {
+      throw new Error(`Storage write failed for "${key}" (browser storage quota exceeded).`);
+    }
+  };
+
+  try {
+    const existingSuppliers = getSuppliers();
+    const existingInvoices = getLocalData<PurchaseInvoice[]>(STORAGE_KEYS.PURCHASE_INVOICES, []);
+    const existingPayments = getSupplierPayments();
+    const existingLogs = getProcurementAuditLogs();
+    const existingProducts = getLocalData<any[]>(STORAGE_KEYS.PRODUCTS, []);
+    const existingInventory = getLocalData<any[]>(STORAGE_KEYS.INVENTORY, []);
+    const existingTransactions = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
+    const existingExpenses = getExpenses();
+
+    // Preserve omitted tables instead of silently wiping them to []
+    const suppliers: Supplier[] = hasSuppliers
+      ? stripUnsafeKeys(backup.suppliers).filter((s: any) => s && typeof s === "object" && (s.id || s.name))
+      : existingSuppliers;
+    const invoices: PurchaseInvoice[] = hasInvoices
+      ? stripUnsafeKeys(backup.purchase_invoices).filter((i: any) => i && typeof i === "object" && (i.id || i.invoice_number))
+      : existingInvoices;
+    const payments: SupplierPayment[] = hasPayments
+      ? stripUnsafeKeys(backup.supplier_payments).filter((p: any) => p && typeof p === "object" && (p.id || p.payment_number || p.amount !== undefined))
+      : existingPayments;
+    const incomingLogs: ProcurementAuditLog[] = Array.isArray(backup.procurement_audit_logs)
+      ? stripUnsafeKeys(backup.procurement_audit_logs).filter((l: any) => l && typeof l === "object" && l.id)
+      : [];
+
+    // Update purchase invoices with payments allocation
+    const updatedInvoices = calculateInvoicesWithPayments(invoices, payments);
+    const restoreTs = Date.now();
+    const nowIso = new Date().toISOString();
+
+    // Recalculate suppliers' current_payable balances (preserve signed advance balances).
+    // Do NOT blindly tag restored historical rows `_unsynced: true` so raw unguarded table upserts
+    // in background cloudSync cannot bypass atomic stock/expense RPCs.
+    const recalculatedSuppliers = suppliers.map((sup) => {
+      const supInvoices = updatedInvoices.filter((i) => i.supplier_id === sup.id);
+      const supPayments = payments.filter((p) => p.supplier_id === sup.id);
+      const opening = Number(sup.opening_balance || 0);
+      const totalPurchased = supInvoices.reduce((s, i) => s + (Number(i.total_amount) || 0), 0);
+      const totalPaid = supPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+      const netPayable = r2(opening + totalPurchased - totalPaid);
+      return {
+        ...sup,
+        current_payable: netPayable,
+        _unsynced: false,
+        is_offline: false,
+        _modifiedAt: restoreTs,
+      };
+    });
+
+    const normalizedInvoices = updatedInvoices.map((inv) => ({
+      ...inv,
+      _unsynced: false,
+      is_offline: false,
+      _modifiedAt: restoreTs,
+    }));
+
+    const normalizedPayments = payments.map((p) => ({
+      ...p,
+      _unsynced: false,
+      is_offline: false,
+      _modifiedAt: restoreTs,
+    }));
+
+    // 1. Reconcile warehouse stock & stock_transactions by exact NET delta between old vs restored chalans
+    const normWh = (raw?: string | null): string => {
+      const clean = String(raw || "").trim();
+      if (!clean || clean === "Main Warehouse") return "Main";
+      return clean;
+    };
+
+    const collectQtyMap = (invList: PurchaseInvoice[]) => {
+      const byProductWh = new Map<string, { productId: string; warehouse: string; qty: number }>();
+      const byProductTotal = new Map<string, number>();
+      for (const inv of invList) {
+        if (!inv || !Array.isArray(inv.items)) continue;
+        const wh = normWh((inv as any).warehouse);
+        for (const item of inv.items) {
+          const pid = String(item?.product_id || "").trim();
+          const qty = Math.max(0, Math.round(Number(item?.quantity) || 0));
+          if (!pid || qty <= 0) continue;
+          const key = `${pid}::${wh}`;
+          const prev = byProductWh.get(key) || { productId: pid, warehouse: wh, qty: 0 };
+          prev.qty += qty;
+          byProductWh.set(key, prev);
+          byProductTotal.set(pid, (byProductTotal.get(pid) || 0) + qty);
+        }
+      }
+      return { byProductWh, byProductTotal };
+    };
+
+    const oldQty = collectQtyMap(existingInvoices);
+    const newQty = collectQtyMap(normalizedInvoices);
+
+    // Apply net delta to PRODUCTS
+    const allProductIds = new Set<string>([
+      ...oldQty.byProductTotal.keys(),
+      ...newQty.byProductTotal.keys(),
+    ]);
+    const reconciledProducts = existingProducts.map((p: any) => {
+      const pid = String(p?.id || "").trim();
+      if (!pid || !allProductIds.has(pid)) return p;
+      const delta = (newQty.byProductTotal.get(pid) || 0) - (oldQty.byProductTotal.get(pid) || 0);
+      if (delta === 0) return p;
+      const curStock = Math.max(0, Math.round(Number(p.stock_quantity ?? p.stock ?? 0)));
+      const nextStock = Math.max(0, curStock + delta);
+      return {
+        ...p,
+        stock_quantity: nextStock,
+        stock: nextStock,
+        updated_at: nowIso,
+        _modifiedAt: restoreTs,
+      };
+    });
+
+    // Apply net delta to warehouse INVENTORY
+    const reconciledInventory = existingInventory.map((row: any) => ({ ...row }));
+    const allWhKeys = new Set<string>([
+      ...oldQty.byProductWh.keys(),
+      ...newQty.byProductWh.keys(),
+    ]);
+    for (const key of allWhKeys) {
+      const oldEntry = oldQty.byProductWh.get(key);
+      const newEntry = newQty.byProductWh.get(key);
+      const delta = (newEntry?.qty || 0) - (oldEntry?.qty || 0);
+      if (delta === 0) continue;
+      const pid = newEntry?.productId || oldEntry!.productId;
+      const wh = newEntry?.warehouse || oldEntry!.warehouse;
+      const idx = reconciledInventory.findIndex(
+        (inv: any) => String(inv?.product_id || "").trim() === pid && normWh(inv?.warehouse) === wh,
+      );
+      if (idx >= 0) {
+        const curQty = Math.max(0, Math.round(Number(reconciledInventory[idx].quantity) || 0));
+        reconciledInventory[idx] = {
+          ...reconciledInventory[idx],
+          warehouse: wh,
+          quantity: Math.max(0, curQty + delta),
+          updated_at: nowIso,
+          _modifiedAt: restoreTs,
+        };
+      } else if (delta > 0) {
+        reconciledInventory.push({
+          id: deterministicUuid(`inv-restore:${pid}:${wh}`),
+          product_id: pid,
+          warehouse: wh,
+          quantity: delta,
+          updated_at: nowIso,
+          _modifiedAt: restoreTs,
+        });
+      }
+    }
+
+    // Reconcile procurement chalan Stock In transactions (remove orphaned removed-chalan txs; add missing restored-chalan txs)
+    const oldChalanRefs = new Set(
+      existingInvoices.map((i) => String(i?.invoice_number || "").trim().toUpperCase()).filter(Boolean),
+    );
+    const newChalanRefs = new Set(
+      normalizedInvoices.map((i) => String(i?.invoice_number || "").trim().toUpperCase()).filter(Boolean),
+    );
+    const removedChalanRefs = new Set<string>();
+    for (const ref of oldChalanRefs) {
+      if (!newChalanRefs.has(ref)) removedChalanRefs.add(ref);
+    }
+
+    const retainedTxs = existingTransactions.filter((tx: any) => {
+      const refUpper = String(tx?.reference || "").trim().toUpperCase();
+      if (
+        refUpper &&
+        removedChalanRefs.has(refUpper) &&
+        String(tx?.transaction_type || "") === "Stock In" &&
+        String(tx?.notes || "").includes("Procurement Chalan")
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    const existingTxRefKeys = new Set<string>(
+      retainedTxs
+        .filter((tx: any) => String(tx?.transaction_type || "") === "Stock In")
+        .map((tx: any) => `${String(tx?.reference || "").trim().toUpperCase()}::${String(tx?.product_id || "").trim()}`),
+    );
+
+    const addedRestoreTxs: any[] = [];
+    for (const inv of normalizedInvoices) {
+      const refStr = String(inv.invoice_number || "").trim();
+      const refUpper = refStr.toUpperCase();
+      if (!refStr || !Array.isArray(inv.items)) continue;
+      const wh = normWh((inv as any).warehouse);
+      for (const item of inv.items) {
+        const pid = String(item?.product_id || "").trim();
+        const qty = Math.max(0, Math.round(Number(item?.quantity) || 0));
+        if (!pid || qty <= 0) continue;
+        const txKey = `${refUpper}::${pid}`;
+        if (existingTxRefKeys.has(txKey)) continue;
+        existingTxRefKeys.add(txKey);
+        addedRestoreTxs.push({
+          id: deterministicUuid(`tx-restore:${inv.id}:${pid}`),
+          product_id: pid,
+          transaction_type: "Stock In",
+          quantity: qty,
+          from_warehouse: `Supplier: ${inv.supplier_name || "Supplier"}`,
+          to_warehouse: wh,
+          reference: refStr,
+          notes: `Procurement Chalan ${refStr} - ${item.product_name || "Product"} (${qty} pcs @ ${formatCurrency(Number(item.purchase_rate || 0))})`,
+          transaction_date: inv.invoice_date || inv.created_at || nowIso,
+          created_at: inv.created_at || nowIso,
+          _unsynced: false,
+          is_offline: false,
+          _modifiedAt: restoreTs,
+        });
+      }
+    }
+    const reconciledTransactions = [...addedRestoreTxs, ...retainedTxs];
+
+    // 2. Reconcile supplier payment cash-flow expenses (remove orphaned payment expenses; add missing non-debit-note payment expenses)
+    const isDebitNotePayment = (sp: SupplierPayment): boolean => {
+      const refStr = String(sp.reference_no || sp.payment_number || "").trim();
+      const notesStr = String(sp.notes || "").trim();
+      return (
+        sp.payment_type === "Debit Note" ||
+        sp.payment_mode === "Debit Note" ||
+        String((sp as any).payment_method || "").toLowerCase() === "debit_note" ||
+        /^DN-/i.test(refStr) ||
+        /\[DEBIT_NOTE\]/i.test(notesStr) ||
+        /purchase return|debit note/i.test(notesStr)
+      );
+    };
+
+    const newPaymentIdSet = new Set(normalizedPayments.map((p) => String(p.id)));
+    const newPaymentDetExpIds = new Set(normalizedPayments.map((p) => deterministicUuid(`exp-spay:${p.id}`)));
+    const newPaymentVouchers = new Set(
+      normalizedPayments
+        .map((p) => String(p.payment_number || p.reference_no || "").trim().toUpperCase())
+        .filter(Boolean),
+    );
+    const oldRemovedPayments = existingPayments.filter((p) => !newPaymentIdSet.has(String(p.id)));
+    const removedPayExpIds = new Set<string>();
+    const removedPayVouchers = new Set<string>();
+    for (const rp of oldRemovedPayments) {
+      removedPayExpIds.add(`exp-spay-${rp.id}`);
+      removedPayExpIds.add(deterministicUuid(`exp-spay:${rp.id}`));
+      const vRef = String(rp.payment_number || rp.reference_no || "").trim().toUpperCase();
+      if (vRef && !newPaymentVouchers.has(vRef)) {
+        removedPayVouchers.add(vRef);
+      }
+    }
+
+    const expMap = new Map<string, Expense>();
+    for (const exp of existingExpenses) {
+      const expId = String(exp?.id || "");
+      const descUpper = String(exp?.description || "").toUpperCase();
+      const isRemovedPaymentExp =
+        removedPayExpIds.has(expId) ||
+        (isSupplierPaymentExpense(exp) &&
+          Array.from(removedPayVouchers).some((v) => descUpper.includes(`(${v})`)));
+      if (!isRemovedPaymentExp) {
+        expMap.set(expId, exp);
+      }
+    }
+
+    for (const sp of normalizedPayments) {
+      if (isDebitNotePayment(sp)) continue;
+      const amount = r2(Number(sp.amount) || 0);
+      if (amount <= 0) continue;
+      const detId = deterministicUuid(`exp-spay:${sp.id}`);
+      const legacyId = `exp-spay-${sp.id}`;
+      const voucherRef = sp.payment_number || sp.reference_no || `PAY-${String(sp.id).slice(0, 6)}`;
+      const voucherUpper = voucherRef.trim().toUpperCase();
+      const existingExp = Array.from(expMap.values()).find(
+        (e) =>
+          e.id === detId ||
+          e.id === legacyId ||
+          (isSupplierPaymentExpense(e) &&
+            String(e.description || "").toUpperCase().includes(`(${voucherUpper})`)),
+      );
+      if (!existingExp && !newPaymentDetExpIds.has(legacyId)) {
+        expMap.set(detId, {
+          id: detId,
+          category: "Supplier Payment",
+          description: `Supplier Payment - ${sp.supplier_name || "Supplier"} (${voucherRef})`,
+          amount,
+          expense_date: sp.payment_date || (sp.created_at ? getDhakaDateKey(sp.created_at) : getDhakaTodayDateKey()),
+          recorded_by: actorName,
+          recorded_by_name: actorName,
+          notes: sp.notes || `Supplier payment via ${sp.payment_mode || "Cash"}`,
+          created_at: sp.created_at || nowIso,
+          _unsynced: false,
+          is_offline: false,
+        });
+      }
+    }
+    const reconciledExpenses = Array.from(expMap.values()).sort(
+      (a, b) =>
+        new Date(b.expense_date || b.created_at || 0).getTime() -
+        new Date(a.expense_date || a.created_at || 0).getTime(),
+    );
+
+    // Merge procurement audit logs & append the restore entry with the authenticated actor
+    const restoreAuditEntry: ProcurementAuditLog = {
+      id: `aud-rst-${restoreTs}`,
+      timestamp: nowIso,
+      action: "RESTORE_BACKUP",
+      entity_type: "System",
+      entity_id: `rst-${restoreTs}`,
+      reference: `RESTORE-${nowIso.slice(0, 10)}`,
+      user: actorName,
+      details: `Procurement backup restored atomically by ${actorName}. Restored ${recalculatedSuppliers.length} suppliers, ${normalizedInvoices.length} invoices, and ${normalizedPayments.length} payment/return vouchers with warehouse stock and expense reconciliation.`,
+    };
+    const mergedLogs = [restoreAuditEntry, ...incomingLogs, ...existingLogs];
+    const uniqueLogsMap = new Map<string, ProcurementAuditLog>();
+    mergedLogs.forEach((l) => {
+      if (l && l.id && !uniqueLogsMap.has(l.id)) {
+        uniqueLogsMap.set(l.id, l);
+      }
+    });
+    const finalAuditLogs = Array.from(uniqueLogsMap.values()).slice(0, 500);
+
+    // 3. Commit ALL 8 keys strictly — if ANY write fails (e.g. QuotaExceededError), roll back EVERYTHING atomically!
+    writeStrictKey(STORAGE_KEYS.SUPPLIERS, recalculatedSuppliers);
+    writeStrictKey(STORAGE_KEYS.PURCHASE_INVOICES, normalizedInvoices);
+    writeStrictKey(STORAGE_KEYS.SUPPLIER_PAYMENTS, normalizedPayments);
+    writeStrictKey(STORAGE_KEYS.PRODUCTS, reconciledProducts);
+    writeStrictKey(STORAGE_KEYS.INVENTORY, reconciledInventory);
+    writeStrictKey(STORAGE_KEYS.TRANSACTIONS, reconciledTransactions);
+    writeStrictKey(STORAGE_KEYS.EXPENSES, reconciledExpenses);
+    writeStrictKey(STORAGE_KEYS.PROCUREMENT_AUDIT_LOGS, finalAuditLogs);
+
+    dispatchGlobalStateUpdate({ type: "backup_restored" });
+
+    return {
+      success: true,
+      message: `Successfully restored ${recalculatedSuppliers.length} suppliers, ${normalizedInvoices.length} chalans, and ${normalizedPayments.length} payments!`,
+      stats: {
+        suppliers: recalculatedSuppliers.length,
+        invoices: normalizedInvoices.length,
+        payments: normalizedPayments.length,
+      },
+    };
+  } catch (err: any) {
+    rollbackStorageAtomically();
+    console.error("[ProcurementRestore] Atomic restore failed; rolled back all local keys:", err);
+    return {
+      success: false,
+      message: `Restore failed and was rolled back safely (no partial changes applied): ${err?.message || "Unexpected error"}`,
+    };
+  }
 }
 

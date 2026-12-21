@@ -53,9 +53,8 @@ export function EveningHandoverModal({
   selectedUserId,
 }: EveningHandoverModalProps) {
   const { profile, user } = useAuth();
-  const { isSuperAdmin, isFinancialAuditor } = resolveVerifiedRole(profile, user);
+  const { isFinancialAuditor } = resolveVerifiedRole(profile, user);
   const canVerifyHandover = isFinancialAuditor;
-  const currentUserId = String(profile?.id || user?.id || "").trim();
 
   const [activeTab, setActiveTab] = useState<"officer" | "cashier">(() =>
     mode === "cashier" && canVerifyHandover ? "cashier" : "officer",
@@ -65,6 +64,8 @@ export function EveningHandoverModal({
   const [verifying, setVerifying] = useState(false);
   const [submittingSlip, setSubmittingSlip] = useState(false);
   const [generatedSlip, setGeneratedSlip] = useState<HandoverRecord | null>(null);
+  // Ephemeral one-time PIN returned ONCE by `create_handover_with_pin` RPC — NEVER stored in localStorage or DB
+  const [oneTimePin, setOneTimePin] = useState<string | null>(null);
 
   useEffect(() => {
     if (!canVerifyHandover && activeTab === "cashier") {
@@ -173,6 +174,10 @@ export function EveningHandoverModal({
     if (!open) {
       setDbPendingHandovers([]);
       setRemoteHandoversLoaded(false);
+      setOneTimePin(null);
+      setGeneratedSlip(null);
+      setVerificationInputPin("");
+      setSelectedHandoverId("");
       return;
     }
     let isMounted = true;
@@ -213,17 +218,9 @@ export function EveningHandoverModal({
     return records.filter((h) => h.status === "PENDING_VERIFICATION");
   }, [dbPendingHandovers, remoteHandoversLoaded, open, generatedSlip, canVerifyHandover]);
 
-  // Generate a clean 4-digit PIN using crypto RNG when available
-  function generate4DigitPin(): string {
-    if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
-      const arr = new Uint32Array(1);
-      crypto.getRandomValues(arr);
-      return String(1000 + (arr[0] % 9000));
-    }
-    return String(Math.floor(1000 + Math.random() * 9000));
-  }
-
-  // 1-Click Day-End Closing: Sales Officer completes day and generates cash slip
+  // 1-Click Day-End Closing: creates handover via server-side `create_handover_with_pin` RPC
+  // which generates a 6-digit CSPRNG PIN, stores ONLY a salted bcrypt hash privately, and returns
+  // the one-time PIN once for the physical handover slip (SFA-01).
   async function handleCompleteDayAndGenerateSlip() {
     if (submittingSlip) return;
     if (summary.total <= 0 && summary.count === 0) {
@@ -233,7 +230,6 @@ export function EveningHandoverModal({
 
     setSubmittingSlip(true);
     try {
-      const pin = generate4DigitPin();
       const dateCode = getDhakaTodayDateKey().replace(/-/g, "");
       const handoverNum = `HO-${dateCode}-${Math.floor(100 + Math.random() * 900)}`;
 
@@ -245,68 +241,75 @@ export function EveningHandoverModal({
       const handoverId = generateUuid();
       const todayDateKey = getDhakaTodayDateKey();
       const validOfficerId = isValidUuid(targetOfficerId) ? targetOfficerId : null;
-      const newHandover: HandoverRecord = {
-        id: handoverId,
-        handover_number: handoverNum,
-        officer_id: validOfficerId,
-        sales_rep_id: validOfficerId,
-        officer_name: officerDisplayName,
-        handover_date: todayDateKey,
-        session_date: new Date().toISOString(),
-        total_amount: summary.total,
-        total_collected: summary.total,
-        cash_amount: summary.cash,
-        cash_handed_over: summary.cash,
-        mfs_amount: summary.mfs,
-        cheque_amount: summary.chequeAndBank,
-        verification_pin: pin,
-        status: "PENDING_VERIFICATION",
-        collection_ids: myTodayCollections.map((c) => c.id),
-        created_at: new Date().toISOString(),
-      };
+      const collectionIds = myTodayCollections.map((c) => c.id);
 
-      // Await live Supabase insertion
-      const { error: hoErr } = await supabase.from("handovers").insert({
-        id: newHandover.id,
-        handover_number: newHandover.handover_number,
-        officer_id: newHandover.officer_id,
-        sales_rep_id: newHandover.sales_rep_id,
-        officer_name: newHandover.officer_name,
-        handover_date: todayDateKey,
-        session_date: newHandover.session_date,
-        total_amount: newHandover.total_amount,
-        total_collected: newHandover.total_amount,
-        cash_amount: newHandover.cash_amount,
-        cash_handed_over: newHandover.cash_amount,
-        mfs_amount: newHandover.mfs_amount,
-        cheque_amount: newHandover.cheque_amount,
-        verification_pin: newHandover.verification_pin,
-        status: newHandover.status,
-        collection_ids: newHandover.collection_ids,
+      const { data: rpcRes, error: rpcErr } = await supabase.rpc("create_handover_with_pin", {
+        p_payload: {
+          id: handoverId,
+          handover_number: handoverNum,
+          officer_id: validOfficerId,
+          sales_rep_id: validOfficerId,
+          officer_name: officerDisplayName,
+          handover_date: todayDateKey,
+          session_date: new Date().toISOString(),
+          total_amount: summary.total,
+          cash_amount: summary.cash,
+          mfs_amount: summary.mfs,
+          cheque_amount: summary.chequeAndBank,
+          collection_ids: collectionIds,
+        },
       });
 
-      const isMissingHandoverTable =
-        hoErr && (hoErr.code === "PGRST205" || hoErr.code === "42P01");
-
-      if (hoErr && !isMissingHandoverTable) {
-        toast.error(`Database handover record error: ${hoErr.message}`);
+      if (rpcErr) {
+        toast.error(`Database handover creation error: ${rpcErr.message}`);
         return;
       }
 
-      // Save handover record locally
+      const rawServerHandover = (rpcRes as any)?.handover;
+      const issuedPin = String((rpcRes as any)?.one_time_pin || "").trim();
+      if (!rawServerHandover || !rawServerHandover.id || !issuedPin) {
+        toast.error("Server did not return a valid handover slip and verification PIN. Please retry.");
+        return;
+      }
+
+      // Sanitize record before caching locally — NEVER persist any PIN field in localStorage
+      const { verification_pin: _dropPin, verification_pin_hash: _dropHash, ...cleanServerRow } = rawServerHandover;
+      const sanitizedHandover: HandoverRecord = {
+        ...cleanServerRow,
+        id: String(cleanServerRow.id),
+        handover_number: String(cleanServerRow.handover_number || handoverNum),
+        officer_id: cleanServerRow.officer_id ?? validOfficerId,
+        sales_rep_id: cleanServerRow.sales_rep_id ?? validOfficerId,
+        officer_name: String(cleanServerRow.officer_name || officerDisplayName),
+        handover_date: String(cleanServerRow.handover_date || todayDateKey),
+        session_date: String(cleanServerRow.session_date || new Date().toISOString()),
+        total_amount: Number(cleanServerRow.total_amount ?? summary.total),
+        total_collected: Number(cleanServerRow.total_collected ?? cleanServerRow.total_amount ?? summary.total),
+        cash_amount: Number(cleanServerRow.cash_amount ?? summary.cash),
+        cash_handed_over: Number(cleanServerRow.cash_handed_over ?? cleanServerRow.cash_amount ?? summary.cash),
+        mfs_amount: Number(cleanServerRow.mfs_amount ?? summary.mfs),
+        cheque_amount: Number(cleanServerRow.cheque_amount ?? summary.chequeAndBank),
+        status: "PENDING_VERIFICATION",
+        collection_ids: Array.isArray(cleanServerRow.collection_ids) ? cleanServerRow.collection_ids : collectionIds,
+        created_at: String(cleanServerRow.created_at || new Date().toISOString()),
+      };
+
       const existing = getLocalData<HandoverRecord[]>(STORAGE_KEYS.HANDOVERS, []);
-      const updatedHandovers = [newHandover, ...existing];
+      const updatedHandovers = [
+        sanitizedHandover,
+        ...existing.filter((h) => h.id !== sanitizedHandover.id),
+      ];
       setLocalData(STORAGE_KEYS.HANDOVERS, updatedHandovers);
 
       // Update collections status to PENDING_VERIFICATION with handover_id
-      const targetColIds = new Set(myTodayCollections.map((c) => c.id));
+      const targetColIds = new Set(sanitizedHandover.collection_ids.map(String));
       const colList = getCollections();
       const updatedCollections = colList.map((c) => {
-        if (targetColIds.has(c.id)) {
+        if (targetColIds.has(String(c.id))) {
           return {
             ...c,
             status: "PENDING_VERIFICATION",
-            handover_id: newHandover.id,
+            handover_id: sanitizedHandover.id,
           };
         }
         return c;
@@ -314,11 +317,15 @@ export function EveningHandoverModal({
       setLocalData(STORAGE_KEYS.COLLECTIONS, updatedCollections);
 
       dispatchGlobalStateUpdate({ type: "handover_created" as any });
-      setGeneratedSlip(newHandover);
+      setOneTimePin(issuedPin);
+      setGeneratedSlip(sanitizedHandover);
       if (canVerifyHandover) {
-        setDbPendingHandovers((prev) => [newHandover, ...prev]);
+        setDbPendingHandovers((prev) => [
+          sanitizedHandover,
+          ...prev.filter((h) => h.id !== sanitizedHandover.id),
+        ]);
       }
-      toast.success("Day-end closing completed! Handover slip & PIN generated.");
+      toast.success("Day-end closing completed! Print or share the one-time 6-digit verification PIN with the Cashier.");
     } catch (err: any) {
       toast.error(err?.message || "Failed to generate handover slip");
     } finally {
@@ -326,7 +333,7 @@ export function EveningHandoverModal({
     }
   }
 
-  // Cashier / Admin verification by physically read 4-digit PIN (SEC-08)
+  // Cashier / Admin verification strictly via rate-limited server-side SECURITY DEFINER RPC (SFA-01)
   async function handleVerifyPin() {
     if (!canVerifyHandover) {
       toast.error("Access Denied: Only authorized Cashiers, Accountants, Managers, or Administrators can verify handovers.");
@@ -334,83 +341,54 @@ export function EveningHandoverModal({
     }
 
     const pinToVerify = verificationInputPin.trim();
-    if (!pinToVerify || !/^\d{4}$/.test(pinToVerify)) {
-      toast.error("Please enter the valid 4-digit verification PIN from the officer's slip.");
+    if (!pinToVerify || !/^\d{4,6}$/.test(pinToVerify)) {
+      toast.error("Please enter the valid 6-digit verification PIN from the officer's slip.");
+      return;
+    }
+
+    const targetHandoverId =
+      selectedHandoverId || (pendingHandovers.length === 1 ? pendingHandovers[0].id : "");
+
+    if (!targetHandoverId) {
+      toast.warning("Please select the specific officer's pending handover slip below before verifying.");
       return;
     }
 
     if (verifying) return;
     setVerifying(true);
     try {
-      // 1. Lookup matching pending handover(s) scoped by selected handover ID (if chosen) + PIN
-      let lookupQuery = supabase
-        .from("handovers")
-        .select("id, officer_id, handover_number, collection_ids, status")
-        .eq("verification_pin", pinToVerify)
-        .eq("status", "PENDING_VERIFICATION");
+      const { data: verifyRes, error: rpcErr } = await supabase.rpc("verify_handover_pin_atomic", {
+        p_handover_id: targetHandoverId,
+        p_pin: pinToVerify,
+      });
 
-      if (selectedHandoverId) {
-        lookupQuery = lookupQuery.eq("id", selectedHandoverId);
-      }
-
-      const { data: matchedRows, error: lookupErr } = await lookupQuery.limit(2);
-
-      if (lookupErr) {
-        toast.error(`Handover verification failed: ${lookupErr.message}`);
+      if (rpcErr) {
+        toast.error(`Handover verification failed: ${rpcErr.message}`);
         return;
       }
 
-      if (!Array.isArray(matchedRows) || matchedRows.length === 0) {
-        toast.error("Invalid or already verified PIN. Please verify the officer's slip and try again.");
-        return;
-      }
-
-      if (matchedRows.length > 1 && !selectedHandoverId) {
-        toast.warning("Multiple pending handovers share this PIN. Please select the specific officer's slip below and retry.");
-        return;
-      }
-
-      const targetRow = matchedRows[0];
-
-      // Prevent non-Super-Admin self-verification of own handover
-      if (
-        !isSuperAdmin &&
-        targetRow.officer_id &&
-        currentUserId &&
-        String(targetRow.officer_id).trim() === currentUserId
-      ) {
-        toast.error("Self-verification blocked: another authorized Cashier or Administrator must verify your handover.");
-        return;
-      }
-
-      const verifiedAtIso = new Date().toISOString();
-      const verifierName = profile?.full_name || "Head Cashier";
-
-      // 2. Scoped atomic update strictly by handover ID + PIN + PENDING status
-      const { data: verifiedRows, error: updErr } = await supabase
-        .from("handovers")
-        .update({
-          status: "VERIFIED",
-          verified_at: verifiedAtIso,
-          verified_by: verifierName,
-        })
-        .eq("id", targetRow.id)
-        .eq("verification_pin", pinToVerify)
-        .eq("status", "PENDING_VERIFICATION")
-        .select("id");
-
-      if (updErr || !Array.isArray(verifiedRows) || verifiedRows.length === 0) {
-        toast.error(
-          updErr?.message ||
-            "Handover verification rejected by database permissions (0 rows updated). Ensure your role has UPDATE access on handovers.",
+      if (!verifyRes || (verifyRes as any).verified !== true) {
+        const errCode = String((verifyRes as any)?.code || "");
+        const errMsg = String(
+          (verifyRes as any)?.error ||
+            "Invalid or expired verification PIN. Please confirm the officer's slip and try again.",
         );
+        if (errCode === "PIN_LOCKED") {
+          setVerificationInputPin("");
+        }
+        toast.error(errMsg);
         return;
       }
 
-      // 3. Database verification confirmed — sync local handover & collection caches cleanly
+      const verifiedRow = (verifyRes as any).handover || {};
+      const verifiedId = String(verifiedRow.id || targetHandoverId);
+      const verifiedAtIso = String(verifiedRow.verified_at || new Date().toISOString());
+      const verifierName = String(verifiedRow.verified_by || profile?.full_name || "Head Cashier");
+
+      // Database verification confirmed — sync local handover & collection caches cleanly (without any PIN fields)
       const allHandovers = getLocalData<HandoverRecord[]>(STORAGE_KEYS.HANDOVERS, []);
       const updatedHandovers = allHandovers.map((h) =>
-        h.id === targetRow.id
+        h.id === verifiedId
           ? {
               ...h,
               status: "VERIFIED" as const,
@@ -422,11 +400,11 @@ export function EveningHandoverModal({
       setLocalData(STORAGE_KEYS.HANDOVERS, updatedHandovers);
 
       const targetIds = new Set<string>(
-        Array.isArray(targetRow.collection_ids) ? targetRow.collection_ids.map(String) : [],
+        Array.isArray(verifiedRow.collection_ids) ? verifiedRow.collection_ids.map(String) : [],
       );
       const colList = getCollections();
       const updatedCols = colList.map((c) => {
-        if (targetIds.has(String(c.id)) || (c as any).handover_id === targetRow.id) {
+        if (targetIds.has(String(c.id)) || (c as any).handover_id === verifiedId) {
           return {
             ...c,
             status: "VERIFIED",
@@ -438,11 +416,11 @@ export function EveningHandoverModal({
       });
       setLocalData(STORAGE_KEYS.COLLECTIONS, updatedCols);
 
-      setDbPendingHandovers((prev) => prev.filter((h) => h.id !== targetRow.id));
+      setDbPendingHandovers((prev) => prev.filter((h) => h.id !== verifiedId));
       setSelectedHandoverId("");
       setVerificationInputPin("");
       dispatchGlobalStateUpdate({ type: "handover_verified" as any });
-      toast.success(`Handover ${targetRow.handover_number || ""} verified! Physical cash & collections confirmed.`);
+      toast.success(`Handover ${verifiedRow.handover_number || ""} verified! Physical cash & collections confirmed.`);
     } catch (e: any) {
       toast.error(e?.message || "Verification failed");
     } finally {
@@ -606,13 +584,13 @@ export function EveningHandoverModal({
                     </div>
                   </div>
 
-                  {/* Right: Security Handover QR Code & 4-Digit PIN */}
+                  {/* Right: Security Handover QR Code & One-Time 6-Digit PIN */}
                   <div className="flex flex-col items-center justify-center p-3 rounded-xl border bg-muted/30 text-center space-y-2">
                     <p className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider">
-                      Cashier Verification PIN
+                      One-Time Cashier Verification PIN
                     </p>
                     <div className="px-5 py-2 rounded-lg bg-primary text-primary-foreground font-mono text-3xl font-extrabold tracking-widest shadow-inner">
-                      {generatedSlip.verification_pin}
+                      {oneTimePin || "••••••"}
                     </div>
 
                     {/* QR Code Canvas Representation */}
@@ -645,7 +623,7 @@ export function EveningHandoverModal({
                     </div>
 
                     <p className="text-[10px] text-muted-foreground">
-                      Show this PIN / QR to Cashier to confirm cash deposit.
+                      Shown once for this slip (not saved in plaintext). Print or show this 6-digit PIN to the Cashier to confirm cash deposit.
                     </p>
                   </div>
                 </div>
@@ -692,7 +670,7 @@ export function EveningHandoverModal({
                   <h4 className="font-semibold text-sm">Ready for Evening Cash Handover?</h4>
                   <p className="text-xs text-muted-foreground max-w-md mx-auto mt-1">
                     Clicking &quot;Complete Day &amp; Generate Cash Slip&quot; closes your daily collection session,
-                    generates a tamper-proof 4-digit verification PIN, and queues records for cashier confirmation.
+                    generates a one-time cryptographically random 6-digit verification PIN on the server, and queues records for cashier confirmation.
                   </p>
                 </div>
 
@@ -749,8 +727,7 @@ export function EveningHandoverModal({
                 )}
               </div>
               <p className="text-xs text-muted-foreground">
-                Ask the Sales Officer for the 4-digit PIN displayed on their evening handover slip, then enter it below
-                to confirm physical cash receipt.
+                Select the officer&apos;s pending slip below, ask for the 6-digit one-time PIN printed on their evening handover slip, and enter it to confirm physical cash receipt.
               </p>
 
               <form
@@ -758,21 +735,21 @@ export function EveningHandoverModal({
                   e.preventDefault();
                   void handleVerifyPin();
                 }}
-                className="flex gap-2 max-w-xs"
+                className="flex gap-2 max-w-sm"
               >
                 <Input
                   type="text"
                   inputMode="numeric"
                   autoComplete="one-time-code"
-                  maxLength={4}
+                  maxLength={6}
                   value={verificationInputPin}
-                  onChange={(e) => setVerificationInputPin(e.target.value.replace(/\D/g, ""))}
-                  placeholder="4-digit PIN"
+                  onChange={(e) => setVerificationInputPin(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                  placeholder="6-digit PIN"
                   className="text-center font-mono text-xl tracking-widest font-bold h-11"
                 />
                 <Button
                   type="submit"
-                  disabled={verifying || verificationInputPin.length !== 4}
+                  disabled={verifying || verificationInputPin.length < 4}
                   className="gap-1.5 h-11 px-5"
                 >
                   {verifying ? "Verifying..." : "Verify & Settle"}
@@ -816,7 +793,7 @@ export function EveningHandoverModal({
 
                         <div className="flex items-center gap-2">
                           <Badge variant="outline" className="text-[10px] font-mono text-muted-foreground">
-                            PIN: ••••
+                            PIN: ••••••
                           </Badge>
                           <Button
                             size="sm"
@@ -902,9 +879,9 @@ export function EveningHandoverModal({
           </table>
 
           <div style={{ border: "1.5px dashed #000", padding: "10px", textAlign: "center", marginBottom: "28px" }}>
-            <div style={{ fontSize: "11px", fontWeight: 700, letterSpacing: "0.08em" }}>CASHIER VERIFICATION PIN</div>
+            <div style={{ fontSize: "11px", fontWeight: 700, letterSpacing: "0.08em" }}>ONE-TIME CASHIER VERIFICATION PIN</div>
             <div style={{ fontSize: "26px", fontWeight: 800, fontFamily: "monospace", letterSpacing: "0.2em", marginTop: "4px" }}>
-              {generatedSlip.verification_pin}
+              {oneTimePin || "••••••"}
             </div>
           </div>
 

@@ -267,7 +267,6 @@ export const ALLOWED_TABLE_COLUMNS = {
     "cash_handed_over",
     "mfs_amount",
     "cheque_amount",
-    "verification_pin",
     "status",
     "collection_ids",
     "notes",
@@ -665,7 +664,10 @@ export function sanitizeTerritoryPayload<T extends Record<string, any>>(raw: T, 
 }
 
 export function sanitizeHandoverPayload<T extends Record<string, any>>(raw: T, isInsert = false): Record<string, any> {
-  return sanitizePayload("handovers", raw, { generateIdIfMissing: isInsert });
+  const sanitized = sanitizePayload("handovers", raw, { generateIdIfMissing: isInsert });
+  delete (sanitized as any).verification_pin;
+  delete (sanitized as any).verification_pin_hash;
+  return sanitized;
 }
 
 export function sanitizeRoutePlanPayload<T extends Record<string, any>>(raw: T, isInsert = false): Record<string, any> {
