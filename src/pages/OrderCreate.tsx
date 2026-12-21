@@ -8,7 +8,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
 import { Plus, Trash2, ArrowLeft, Loader2, DollarSign, Info, Sparkles, Mic, HelpCircle } from "lucide-react";
-import { formatBDT, cn, getDhakaTodayDateKey, parseDhakaDateTimeToIso } from "@/lib/utils";
+import { formatBDT, cn, getDhakaDateKey, getDhakaTodayDateKey, parseDhakaDateTimeToIso } from "@/lib/utils";
 import { useRouter } from "@/router";
 import { useI18n } from "@/lib/i18n";
 import { useAuth, resolveVerifiedRole } from "@/lib/auth";
@@ -36,6 +36,8 @@ import {
   getProducts,
   getCollections,
   recalculateCustomerLedger,
+  applyAuthoritativeCustomerBalance,
+  upsertOrderInList,
   r2,
   dispatchGlobalStateUpdate,
   deduplicateCollections,
@@ -271,7 +273,7 @@ export function OrderCreate() {
 
   // Form State
   const [customerId, setCustomerId] = useState("");
-  const [orderDate, setOrderDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [orderDate, setOrderDate] = useState(() => getDhakaTodayDateKey());
   const [deliveryDate, setDeliveryDate] = useState("");
   const [status, setStatus] = useState<"Draft" | "Pending" | "Approved" | "Delivered">("Pending");
   const [notes, setNotes] = useState("");
@@ -1142,21 +1144,23 @@ export function OrderCreate() {
         }, true),
       );
 
+      const orderDateKey = getDhakaDateKey(normalizedOrderIso) || getDhakaTodayDateKey();
       const rpcCollectionArg = finalAdditionalCash > 0
         ? {
             collection_number: colNumber,
             amount: finalAdditionalCash,
             payment_method: normalizePaymentMethod(paymentMethod || "Cash"),
-            collection_date: normalizedOrderIso.slice(0, 10),
+            collection_date: orderDateKey,
             notes: `Payment for order ${orderNumber} (${paymentStatusType})`,
           }
         : null;
 
       let collectionPersisted = false;
+      let rpcAuthoritativeSignedDue: number | null = null;
       const { data: rpcOrderData, error: rpcOrderErr } = await supabase.rpc("create_order_with_items", {
         p_order: {
           ...cleanOrderPayload,
-          order_date: normalizedOrderIso.slice(0, 10),
+          order_date: orderDateKey,
         },
         p_items: cleanItemsPayload,
         p_collection: rpcCollectionArg,
@@ -1164,10 +1168,27 @@ export function OrderCreate() {
 
       if (!rpcOrderErr && rpcOrderData?.order?.id) {
         atomicRpcSucceeded = true;
-        persistedOrderId = String(rpcOrderData.order.id);
+        const dbOrd = rpcOrderData.order;
+        persistedOrderId = String(dbOrd.id);
         newOrderRecord.id = persistedOrderId;
+        newOrderRecord.order_number = dbOrd.order_number || newOrderRecord.order_number;
+        newOrderRecord.order_date = dbOrd.order_date || newOrderRecord.order_date;
+        newOrderRecord.delivery_date = dbOrd.delivery_date ?? newOrderRecord.delivery_date;
+        newOrderRecord.status = (dbOrd.status || newOrderRecord.status) as any;
+        newOrderRecord.subtotal = r2(Number(dbOrd.subtotal ?? newOrderRecord.subtotal));
+        newOrderRecord.discount = r2(Number(dbOrd.discount ?? newOrderRecord.discount));
+        newOrderRecord.total_amount = r2(Number(dbOrd.total_amount ?? newOrderRecord.total_amount));
+        newOrderRecord.paid_amount = r2(Number(dbOrd.paid_amount ?? newOrderRecord.paid_amount));
+        newOrderRecord.paidAmount = newOrderRecord.paid_amount;
+        newOrderRecord.due_amount = r2(Number(dbOrd.due_amount ?? newOrderRecord.due_amount));
+        newOrderRecord.dueAmount = newOrderRecord.due_amount;
+        newOrderRecord.payment_status = dbOrd.payment_status || newOrderRecord.payment_status;
+        newOrderRecord.updated_at = dbOrd.updated_at || newOrderRecord.updated_at;
         newOrderRecord.order_items = sanitizedItems.map((it) => ({ ...it, order_id: persistedOrderId }));
         newOrderRecord.items = Array.from(newOrderRecord.order_items);
+        if (rpcOrderData?.customer_signed_due != null) {
+          rpcAuthoritativeSignedDue = Number(rpcOrderData.customer_signed_due);
+        }
         if (rpcOrderData?.collection?.id) {
           persistedColId = String(rpcOrderData.collection.id);
           collectionPersisted = true;
@@ -1237,7 +1258,10 @@ export function OrderCreate() {
       // 4. Update local storage caches FIRST so master ledger recalculation includes the new order & collection
       const existingOrders = getOrders();
       const syncedOrderRecord = { ...newOrderRecord, _unsynced: false, is_offline: false };
-      const updatedOrdersList = [syncedOrderRecord, ...existingOrders.filter((o) => o.id !== persistedOrderId && o.id !== orderId)];
+      const updatedOrdersList = upsertOrderInList(
+        existingOrders.filter((o) => String(o.id) !== String(orderId)),
+        syncedOrderRecord
+      );
       saveOrders(updatedOrdersList);
 
       let updatedCollectionsList = getCollections();
@@ -1268,29 +1292,33 @@ export function OrderCreate() {
         saveCollections(updatedCollectionsList);
       }
 
-      // 5. Recalculate customer dues locally (and push to Supabase only when fallback path was used; RPC already updated atomically)
-      const latestCustDetails = recalculateCustomerLedger(
-        customerId,
-        updatedOrdersList,
-        updatedCollectionsList,
-        { persist: true }
-      );
-      if (!atomicRpcSucceeded) {
-        const nextDue = r2(latestCustDetails.currentDue);
-        const nextDueStatus = latestCustDetails.dueStatus;
-        const cleanCustUpdate = sanitizeCustomerPayload({
-          current_due: nextDue,
-          due_status: nextDueStatus,
-        });
-        const { error: custErr } = await supabase
-          .from("customers")
-          .update({
-            ...cleanCustUpdate,
-            updated_at: new Date().toISOString(),
-          })
-          .eq("id", customerId);
-        if (custErr) {
-          console.warn("OrderCreate fallback customer balance sync notice:", custErr.message);
+      // 5. Update customer dues locally from authoritative RPC balance (never fire client customers.update after RPC!)
+      if (atomicRpcSucceeded && rpcAuthoritativeSignedDue != null) {
+        applyAuthoritativeCustomerBalance(customerId, rpcAuthoritativeSignedDue);
+      } else {
+        const latestCustDetails = recalculateCustomerLedger(
+          customerId,
+          updatedOrdersList,
+          updatedCollectionsList,
+          { persist: true, skipRemoteSync: true }
+        );
+        if (!atomicRpcSucceeded) {
+          const nextDue = r2(latestCustDetails.currentDue);
+          const nextDueStatus = latestCustDetails.dueStatus;
+          const cleanCustUpdate = sanitizeCustomerPayload({
+            current_due: nextDue,
+            due_status: nextDueStatus,
+          });
+          const { error: custErr } = await supabase
+            .from("customers")
+            .update({
+              ...cleanCustUpdate,
+              updated_at: new Date().toISOString(),
+            })
+            .eq("id", customerId);
+          if (custErr) {
+            console.warn("OrderCreate fallback customer balance sync notice:", custErr.message);
+          }
         }
       }
 

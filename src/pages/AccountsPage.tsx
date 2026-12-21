@@ -63,6 +63,10 @@ import {
   getCustomerLedgerDetails,
   getCustomerCurrentBalance,
   recalculateCustomerLedger,
+  applyAuthoritativeCustomerBalance,
+  upsertOrderInList,
+  isCollectionLockedInLocalHandovers,
+  checkCollectionLockedInHandoverLive,
   updateCustomerBalance,
   refreshCustomers,
   dispatchGlobalStateUpdate,
@@ -841,7 +845,9 @@ export function AccountsPage() {
         // 1. Persist collection to Supabase FIRST via atomic `record_collection` RPC
         let savedId: string | null = null;
         let rpcHandledBalances = false;
+        let rpcAuthoritativeSignedDue: number | null = null;
         let lastDbError: string | null = null;
+        const colDateKey = getDhakaDateKey(normalizedColIso) || getDhakaTodayDateKey();
 
         const { data: rpcData, error: rpcError } = await supabase.rpc("record_collection", {
           p_collection_number: colNum,
@@ -849,7 +855,7 @@ export function AccountsPage() {
           p_order_id: form.order_id || null,
           p_amount: amt,
           p_payment_method: normalizedMethod,
-          p_collection_date: normalizedColIso.slice(0, 10),
+          p_collection_date: colDateKey,
           p_collected_by: profile?.id || user?.id || null,
           p_notes: finalNotes || form.notes?.trim() || "",
         });
@@ -857,6 +863,9 @@ export function AccountsPage() {
         if (!rpcError && resolvedRpcId) {
           savedId = String(resolvedRpcId);
           rpcHandledBalances = true;
+          if ((rpcData as any)?.customer_signed_due != null) {
+            rpcAuthoritativeSignedDue = Number((rpcData as any).customer_signed_due);
+          }
         } else if (rpcError && !isRpcMissingError(rpcError)) {
           // NEVER fall back on network/timeout/permission errors (prevents duplicate inserts!)
           toast.error(`Collection rejected: ${rpcError.message}`);
@@ -924,12 +933,28 @@ export function AccountsPage() {
         saveCollections(deduplicateCollections([newCollection, ...getCollections().filter((c) => c.id !== savedId)]));
         setCollections(nextCollectionsList);
 
-        // 3. Recalculate customer balance using the CONFIRMED post-save collections list & sync to Supabase
+        // 3. Apply authoritative RPC balance locally (never fire secondary client customers.update after RPC!)
         const secondaryErrors: string[] = [];
         if (form.customer_id) {
-          const res = updateCustomerBalance(form.customer_id, orders, nextCollectionsList);
-          const updatedCustDue = res.currentDue;
-          const updatedCustStatus = res.dueStatus as any;
+          let updatedCustDue = 0;
+          let updatedCustStatus: any = "Clear";
+          if (rpcHandledBalances && rpcAuthoritativeSignedDue != null) {
+            const applied = applyAuthoritativeCustomerBalance(form.customer_id, rpcAuthoritativeSignedDue);
+            updatedCustDue = applied.currentDue;
+            updatedCustStatus = applied.dueStatus;
+          } else {
+            const res = updateCustomerBalance(form.customer_id, orders, nextCollectionsList, { skipRemoteSync: true });
+            updatedCustDue = res.currentDue;
+            updatedCustStatus = res.dueStatus;
+            if (customer && !rpcHandledBalances) {
+              const cleanCust = sanitizeCustomerPayload({
+                current_due: updatedCustDue,
+                due_status: updatedCustStatus,
+              });
+              const { error: custErr } = await supabase.from("customers").update(cleanCust).eq("id", customer.id);
+              if (custErr) secondaryErrors.push(`customer due sync: ${custErr.message}`);
+            }
+          }
           setCustomers((prev) =>
             prev.map((c) =>
               c.id === form.customer_id
@@ -937,31 +962,18 @@ export function AccountsPage() {
                 : c
             )
           );
-          if (customer && !rpcHandledBalances) {
-            const cleanCust = sanitizeCustomerPayload({
-              current_due: updatedCustDue,
-              due_status: updatedCustStatus,
-            });
-            const { error: custErr } = await supabase.from("customers").update(cleanCust).eq("id", customer.id);
-            if (custErr) secondaryErrors.push(`customer due sync: ${custErr.message}`);
-          }
         }
 
-        // 4. If order linked, update local order state (and Supabase only when RPC did not already update atomically)
+        // 4. If order linked, update local order state via upsert (and Supabase only when RPC did not already update atomically)
         if (order) {
           const totalAmt = Number(order.total_amount || 0);
           const newPaid = Math.min(totalAmt > 0 ? totalAmt : Number.MAX_SAFE_INTEGER, r2((order.paid_amount || 0) + amt));
           const newDue = Math.max(0, r2(totalAmt - newPaid));
           const newStatus = newDue <= 0 && totalAmt > 0 ? "Paid" : newPaid > 0 ? "Partial" : "Unpaid";
-          const nextOrdersList = getOrders().map((o: Order) =>
-            o.id === order.id ? { ...o, paid_amount: newPaid, due_amount: newDue, payment_status: newStatus as any } : o
-          );
+          const updatedOrderObj: Order = { ...order, paid_amount: newPaid, paidAmount: newPaid, due_amount: newDue, dueAmount: newDue, payment_status: newStatus as any };
+          const nextOrdersList = upsertOrderInList(getOrders(), updatedOrderObj);
           saveOrders(nextOrdersList);
-          setOrders((prev: Order[]) =>
-            prev.map((o: Order) =>
-              o.id === order.id ? { ...o, paid_amount: newPaid, due_amount: newDue, payment_status: newStatus as any } : o
-            )
-          );
+          setOrders((prev: Order[]) => upsertOrderInList(prev, updatedOrderObj));
           if (!rpcHandledBalances) {
             const cleanOrd = sanitizeOrderPayload({
               paid_amount: newPaid,
@@ -1040,9 +1052,16 @@ export function AccountsPage() {
       return;
     }
 
-    const handoverStatus = String((target as any)?.handover_status || (target as any)?.status || "").toUpperCase();
-    if ((target as any)?.handover_id || handoverStatus === "VERIFIED" || handoverStatus === "PENDING_VERIFICATION") {
+    if (isCollectionLockedInLocalHandovers(target ?? id)) {
       toast.error("Cannot delete a collection that is locked in a submitted or verified cash handover.");
+      return;
+    }
+
+    const liveHandoverLock = await checkCollectionLockedInHandoverLive(id, target);
+    if (liveHandoverLock.locked) {
+      toast.error(
+        `Cannot delete collection${liveHandoverLock.handoverNumber ? ` (handover ${liveHandoverLock.handoverNumber})` : ""}: it is locked in a submitted or verified cash handover.`
+      );
       return;
     }
 
@@ -1068,6 +1087,7 @@ export function AccountsPage() {
       const updatedCollections = delRes.collections;
       setCollections([...updatedCollections]);
       const rpcHandledBalances = Boolean((delRes as any).rpcHandledBalances);
+      const rpcDeleteResult = (delRes as any).rpcResult || null;
 
       // 2. Synchronously compute and persist parent order paid/due reversal
       let updatedOrdersSnapshot: Order[] | undefined = undefined;
@@ -1078,30 +1098,46 @@ export function AccountsPage() {
           getOrders().find((ord) => String(ord.id) === String(target.order_id)) ||
           null;
 
-        try {
-          const { data: liveOrd, error: liveErr } = await supabase
-            .from("orders")
-            .select("id, total_amount, paid_amount, due_amount, payment_status, status")
-            .eq("id", target.order_id)
-            .maybeSingle();
-          if (!liveErr && liveOrd) {
-            baseOrder = { ...(baseOrder || {}), ...(liveOrd as any) };
+        if (!rpcHandledBalances || rpcDeleteResult?.order_paid_amount == null) {
+          try {
+            const { data: liveOrd, error: liveErr } = await supabase
+              .from("orders")
+              .select("id, total_amount, paid_amount, due_amount, payment_status, status")
+              .eq("id", target.order_id)
+              .maybeSingle();
+            if (!liveErr && liveOrd) {
+              baseOrder = { ...(baseOrder || {}), ...(liveOrd as any) };
+            }
+          } catch {
+            // Fallback to local snapshot when offline
           }
-        } catch {
-          // Fallback to local snapshot when offline
         }
 
         if (baseOrder) {
           const orderTotal = Number(baseOrder.total_amount || 0);
           const currentPaid = Number(baseOrder.paid_amount || 0);
           const targetCredit = r2(Number(target.amount || 0) + getEffectiveSettlementDiscount(target));
-          // When RPC already reversed paid/due in DB, `liveOrd` reflects the authoritative post-delete paid/due
-          const nextOrderPaid = rpcHandledBalances ? Math.max(0, r2(currentPaid)) : Math.max(0, r2(currentPaid - targetCredit));
-          const nextOrderDue = rpcHandledBalances
-            ? Math.max(0, r2(Number(baseOrder.due_amount ?? Math.max(0, orderTotal - nextOrderPaid))))
-            : Math.max(0, r2(orderTotal - nextOrderPaid));
+          // Prefer authoritative values returned directly by delete_collection_atomic RPC
+          const nextOrderPaid =
+            rpcHandledBalances && rpcDeleteResult?.order_paid_amount != null
+              ? Math.max(0, r2(Number(rpcDeleteResult.order_paid_amount)))
+              : rpcHandledBalances
+              ? Math.max(0, r2(currentPaid))
+              : Math.max(0, r2(currentPaid - targetCredit));
+          const nextOrderDue =
+            rpcHandledBalances && rpcDeleteResult?.order_due_amount != null
+              ? Math.max(0, r2(Number(rpcDeleteResult.order_due_amount)))
+              : rpcHandledBalances
+              ? Math.max(0, r2(Number(baseOrder.due_amount ?? Math.max(0, orderTotal - nextOrderPaid))))
+              : Math.max(0, r2(orderTotal - nextOrderPaid));
           const nextOrderStatus: "Unpaid" | "Partial" | "Paid" =
-            nextOrderPaid <= 0 ? "Unpaid" : nextOrderDue <= 0 ? "Paid" : "Partial";
+            rpcHandledBalances && rpcDeleteResult?.order_payment_status
+              ? rpcDeleteResult.order_payment_status
+              : nextOrderPaid <= 0
+              ? "Unpaid"
+              : nextOrderDue <= 0
+              ? "Paid"
+              : "Partial";
           const nowIso = new Date().toISOString();
           const nowTs = Date.now();
 
@@ -1125,48 +1161,52 @@ export function AccountsPage() {
           }
 
           if (!orderSyncFailed) {
+            const patchedOrder = {
+              ...(baseOrder as Order),
+              id: String(target.order_id),
+              paid_amount: nextOrderPaid,
+              paidAmount: nextOrderPaid,
+              due_amount: nextOrderDue,
+              dueAmount: nextOrderDue,
+              payment_status: nextOrderStatus as any,
+              updated_at: nowIso,
+              _modifiedAt: nowTs,
+            } as Order;
             const currentOrdersList = getOrders();
-            updatedOrdersSnapshot = currentOrdersList.map((ord) =>
-              String(ord.id) === String(target.order_id)
-                ? {
-                    ...ord,
-                    paid_amount: nextOrderPaid,
-                    due_amount: nextOrderDue,
-                    payment_status: nextOrderStatus as any,
-                    updated_at: nowIso,
-                    _modifiedAt: nowTs,
-                  }
-                : ord
-            );
+            updatedOrdersSnapshot = upsertOrderInList(currentOrdersList, patchedOrder);
             saveOrders(updatedOrdersSnapshot);
-            setOrders((prev) =>
-              prev.map((ord) =>
-                String(ord.id) === String(target.order_id)
-                  ? {
-                      ...ord,
-                      paid_amount: nextOrderPaid,
-                      due_amount: nextOrderDue,
-                      payment_status: nextOrderStatus as any,
-                      updated_at: nowIso,
-                      _modifiedAt: nowTs,
-                    }
-                  : ord
-              )
-            );
+            setOrders((prev) => upsertOrderInList(prev, patchedOrder));
           }
         }
       }
 
-      // 3. Recalculate & persist customer ledger ONCE with confirmed state
+      // 3. Apply authoritative customer balance from RPC (never overwrite DB from localStorage after RPC!)
       if (target?.customer_id && !orderSyncFailed) {
-        const recalc = recalculateCustomerLedger(target.customer_id, updatedOrdersSnapshot, updatedCollections, { persist: true });
-        setCustomers((prev) =>
-          prev.map((c) =>
-            String(c.id) === String(target.customer_id)
-              ? { ...c, current_due: recalc.currentDue, due_status: recalc.dueStatus as any }
-              : c
-          )
-        );
+        if (rpcHandledBalances && rpcDeleteResult?.customer_signed_due != null) {
+          const applied = applyAuthoritativeCustomerBalance(
+            target.customer_id,
+            Number(rpcDeleteResult.customer_signed_due)
+          );
+          setCustomers((prev) =>
+            prev.map((c) =>
+              String(c.id) === String(target.customer_id)
+                ? { ...c, current_due: applied.currentDue, due_status: applied.dueStatus as any }
+                : c
+            )
+          );
+        } else {
+          const recalc = recalculateCustomerLedger(target.customer_id, updatedOrdersSnapshot, updatedCollections, {
+            persist: true,
+            skipRemoteSync: rpcHandledBalances,
+          });
+          setCustomers((prev) =>
+            prev.map((c) =>
+              String(c.id) === String(target.customer_id)
+                ? { ...c, current_due: recalc.currentDue, due_status: recalc.dueStatus as any }
+                : c
+            )
+          );
+        }
       }
       if (!orderSyncFailed) {
         toast.success(t("deleted"));

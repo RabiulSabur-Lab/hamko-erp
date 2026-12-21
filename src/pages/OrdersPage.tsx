@@ -11,7 +11,7 @@ import { Badge } from "@/components/ui/badge";
 import { Dialog } from "@/components/ui/dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { EmptyState } from "@/components/ui/empty";
-import { formatBDT, formatCurrency, formatDate, cn } from "@/lib/utils";
+import { formatBDT, formatCurrency, formatDate, cn, getDhakaDateKey, getDhakaTodayDateKey } from "@/lib/utils";
 import { exportToExcel, printElementOrDocument } from "@/lib/export";
 import {
   Plus,
@@ -80,8 +80,13 @@ import {
   mergeAndEnrichCustomers,
   getCustomerLedgerDetails,
   getCustomerCurrentBalance,
+  getEffectiveSettlementDiscount,
   getOrderLedgerBalanceSnapshot,
   recalculateCustomerLedger,
+  applyAuthoritativeCustomerBalance,
+  upsertOrderInList,
+  isCollectionLockedInLocalHandovers,
+  checkCollectionLockedInHandoverLive,
   r2,
   dispatchGlobalStateUpdate,
   deduplicateCollections,
@@ -813,14 +818,36 @@ export function OrdersPage() {
           : (orderFormData as any).additional_paid !== undefined
             ? Math.max(0, r2(Number((orderFormData as any).additional_paid)))
             : Math.max(0, r2(editPaid - Number((orderFormData as any).advance_applied || 0)));
-        const existingLinkedOrderCols = getCollections().filter(
+
+        // Fetch live DB linked collections (including settlement_discount) so we never compute paidDiff from stale localStorage
+        let existingLinkedOrderCols: any[] = getCollections().filter(
           (c: any) => String(c.order_id || "").trim() === String(editingOrder.id).trim()
         );
+        let liveCollectionsFetched = false;
+        if (isValidUuid(editingOrder.id)) {
+          try {
+            const { data: liveLinkedCols, error: liveColsErr } = await supabase
+              .from("collections")
+              .select("id, customer_id, order_id, amount, settlement_discount, settlement_reason, payment_method, collection_date, notes, created_at")
+              .eq("order_id", editingOrder.id);
+            if (!liveColsErr && Array.isArray(liveLinkedCols)) {
+              existingLinkedOrderCols = liveLinkedCols;
+              liveCollectionsFetched = true;
+            }
+          } catch {
+            // Fall back to local cache if offline
+          }
+        }
         const existingCashForOrder =
-          existingLinkedOrderCols.length > 0
-            ? r2(existingLinkedOrderCols.reduce((s: number, c: any) => s + Number(c.amount || 0), 0))
+          liveCollectionsFetched || existingLinkedOrderCols.length > 0
+            ? r2(
+                existingLinkedOrderCols.reduce(
+                  (s: number, c: any) => s + Number(c.amount || 0) + getEffectiveSettlementDiscount(c),
+                  0
+                )
+              )
             : Math.max(0, r2(oldPaid - Number((editingOrder as any).advance_applied || 0)));
-        // Only record a new collection for genuine additional cash received (never double-count applied advance)
+        // Only record a new collection for genuine additional cash received (never double-count applied advance or settlement discounts)
         const paidDiff = isTransitioningToCancelled ? 0 : r2(newCashPortion - existingCashForOrder);
 
         const newItemsList = Array.from(orderFormData.items).map((it: any) => {
@@ -883,13 +910,87 @@ export function OrdersPage() {
           }, true)
         );
 
-        // 1. Atomic Postgres Transaction via `update_order_with_items` RPC (prevents line-item loss on mid-flight error!)
+        // 1. If user lowered cash paid on edit (`paidDiff < 0`), reduce/delete unlocked linked collections FIRST
+        //    so `update_order_with_items` below persists the authoritative final order paid_amount & customer balance.
+        let updatedColsAfterEdit: Collection[] = getCollections();
+        let didRawSecondaryCollectionMutation = false;
+
+        if (paidDiff < 0 && existingLinkedOrderCols.length > 0) {
+          let remainingToReduce = Math.abs(paidDiff);
+          const adjustableCols = [...existingLinkedOrderCols]
+            .filter((c: any) => !isCollectionLockedInLocalHandovers(c))
+            .sort((a: any, b: any) => new Date(b.created_at || b.collection_date || 0).getTime() - new Date(a.created_at || a.collection_date || 0).getTime());
+
+          for (const col of adjustableCols) {
+            if (remainingToReduce <= 0.005) break;
+            const liveLock = await checkCollectionLockedInHandoverLive(col.id, col);
+            if (liveLock.locked) continue;
+            const colAmt = r2(Number(col.amount || 0));
+            if (colAmt <= remainingToReduce + 0.005) {
+              const { error: delRpcErr } = await supabase.rpc("delete_collection_atomic", {
+                p_collection_id: col.id,
+              });
+              if (!delRpcErr) {
+                updatedColsAfterEdit = updatedColsAfterEdit.filter((c: any) => String(c.id) !== String(col.id));
+                remainingToReduce = r2(Math.max(0, remainingToReduce - colAmt));
+              } else if (isRpcMissingError(delRpcErr)) {
+                const { data: delRows, error: delColErr } = await supabase
+                  .from("collections")
+                  .delete()
+                  .eq("id", col.id)
+                  .select("id");
+                if (!delColErr && Array.isArray(delRows) && delRows.length > 0) {
+                  updatedColsAfterEdit = updatedColsAfterEdit.filter((c: any) => String(c.id) !== String(col.id));
+                  remainingToReduce = r2(Math.max(0, remainingToReduce - colAmt));
+                  didRawSecondaryCollectionMutation = true;
+                }
+              }
+            } else {
+              const reducedAmt = r2(colAmt - remainingToReduce);
+              const { error: updRpcErr } = await supabase.rpc("update_collection_atomic", {
+                p_collection_id: col.id,
+                p_payload: { amount: reducedAmt },
+              });
+              if (!updRpcErr) {
+                updatedColsAfterEdit = updatedColsAfterEdit.map((c: any) =>
+                  String(c.id) === String(col.id) ? { ...c, amount: reducedAmt } : c
+                );
+                remainingToReduce = 0;
+              } else if (isRpcMissingError(updRpcErr)) {
+                const { data: updRows, error: updColErr } = await supabase
+                  .from("collections")
+                  .update({ amount: reducedAmt })
+                  .eq("id", col.id)
+                  .select("id");
+                if (!updColErr && Array.isArray(updRows) && updRows.length > 0) {
+                  updatedColsAfterEdit = updatedColsAfterEdit.map((c: any) =>
+                    String(c.id) === String(col.id) ? { ...c, amount: reducedAmt } : c
+                  );
+                  remainingToReduce = 0;
+                  didRawSecondaryCollectionMutation = true;
+                }
+              }
+            }
+          }
+          if (remainingToReduce > 0.01) {
+            toast.error("Cannot reduce paid amount: one or more linked collections are locked in a submitted or verified cash handover.");
+            return;
+          }
+        }
+
+        // 2. Atomic Postgres Transaction via `update_order_with_items` RPC (prevents line-item loss on mid-flight error!)
+        //    When `paidDiff > 0`, pass pre-additional-cash paid_amount to `update_order_with_items` so `record_collection`
+        //    cleanly adds `paidDiff` without double-counting `orders.paid_amount`.
+        const rpcOrderPaidBeforeNewCash = paidDiff > 0 ? Math.max(0, r2(editPaid - paidDiff)) : editPaid;
         let atomicEditRpcSucceeded = false;
+        const editOrderDateKey = getDhakaDateKey(cleanOrderUpdate.order_date) || undefined;
         const { data: rpcEditData, error: rpcEditErr } = await supabase.rpc("update_order_with_items", {
           p_order_id: editingOrder.id,
           p_order: {
             ...cleanOrderUpdate,
-            order_date: String(cleanOrderUpdate.order_date || "").slice(0, 10) || undefined,
+            paid_amount: rpcOrderPaidBeforeNewCash,
+            due_amount: Math.max(0, r2(newTotal - rpcOrderPaidBeforeNewCash)),
+            order_date: editOrderDateKey,
           },
           p_items: dbItemsPayload,
         });
@@ -948,12 +1049,29 @@ export function OrdersPage() {
           }
         }
 
-        // 3. Handle linked collection adjustments (voiding on Cancel, plus positive/negative cash & customer reassignment)
+        // 3. Handle linked collection adjustments (voiding on Cancel, customer reassignment, and additional cash `paidDiff > 0`)
         let createdEditCollection: Collection | null = null;
-        let updatedColsAfterEdit: Collection[] = getCollections();
+        let editColRpcSucceeded = false;
+        let editAuthoritativeSignedDue: number | null =
+          atomicEditRpcSucceeded && rpcEditData?.customer_signed_due != null
+            ? Number(rpcEditData.customer_signed_due)
+            : null;
+        let editAuthoritativeOldSignedDue: number | null =
+          atomicEditRpcSucceeded && rpcEditData?.old_customer_signed_due != null
+            ? Number(rpcEditData.old_customer_signed_due)
+            : null;
 
         if (isTransitioningToCancelled) {
           if (!atomicEditRpcSucceeded && existingLinkedOrderCols.length > 0) {
+            for (const c of existingLinkedOrderCols) {
+              const lockRes = await checkCollectionLockedInHandoverLive(c.id, c);
+              if (lockRes.locked) {
+                toast.error(
+                  `Cannot void linked collection${lockRes.handoverNumber ? ` (locked in handover ${lockRes.handoverNumber})` : ""}: it is locked in a submitted or verified cash handover.`
+                );
+                return;
+              }
+            }
             await voidOrderCollectionsVerified(editingOrder.id);
           }
           const voidedIds = new Set(existingLinkedOrderCols.map((c: any) => String(c.id)));
@@ -969,13 +1087,14 @@ export function OrdersPage() {
             orderFormData.customer_id &&
             String(editingOrder.customer_id) !== String(orderFormData.customer_id)
         );
-        if (customerChangedOnEdit && existingLinkedOrderCols.length > 0) {
+        if (customerChangedOnEdit && !isTransitioningToCancelled && existingLinkedOrderCols.length > 0) {
           const linkedIds = existingLinkedOrderCols.map((c: any) => c.id).filter(Boolean);
           if (linkedIds.length > 0) {
             await supabase
               .from("collections")
               .update({ customer_id: orderFormData.customer_id })
               .in("id", linkedIds);
+            didRawSecondaryCollectionMutation = true;
             updatedColsAfterEdit = updatedColsAfterEdit.map((c: any) =>
               linkedIds.includes(c.id) ? { ...c, customer_id: orderFormData.customer_id, customer: customer || c.customer } : c
             );
@@ -986,37 +1105,82 @@ export function OrdersPage() {
           const colNumber = generateCollectionNumber(updatedColsAfterEdit);
           const colId = generateUuid();
           const colCreatedIso = new Date().toISOString();
+          const colDateIso = orderFormData.order_date || colCreatedIso;
+          const colDateKey = getDhakaDateKey(colDateIso) || getDhakaTodayDateKey();
+          const colMethod = normalizePaymentMethod(orderFormData.payment_method || "Cash");
+          const colCollectorId = isValidUuid(profile?.id) ? profile?.id : (isValidUuid(user?.id) ? user?.id : null);
           const preEditBal = orderFormData.customer_id
             ? getCustomerCurrentBalance(orderFormData.customer_id).balance
             : 0;
           const remBalAfterPay = r2(preEditBal - paidDiff);
-          const cleanColPayload = sanitizeCollectionPayload({
-            id: colId,
-            collection_number: colNumber,
-            customer_id: orderFormData.customer_id,
-            order_id: editingOrder.id,
-            amount: paidDiff,
-            payment_method: orderFormData.payment_method || "Cash",
-            collection_date: orderFormData.order_date || colCreatedIso,
-            collected_by: isValidUuid(profile?.id) ? profile?.id : (isValidUuid(user?.id) ? user?.id : null),
-            notes: `Payment for order ${editingOrder.order_number} (${editPayStatus})`,
-            created_at: colCreatedIso,
-          }, true);
 
-          const { error: colErr } = await supabase.from("collections").insert(cleanColPayload);
-          if (colErr) {
-            toast.error(`Payment collection insert failed: ${colErr.message}`);
+          let savedEditColId: string | null = null;
+          let colRpcSucceeded = false;
+          const { data: colRpcData, error: colRpcErr } = await supabase.rpc("record_collection", {
+            p_collection_number: colNumber,
+            p_customer_id: orderFormData.customer_id,
+            p_order_id: editingOrder.id,
+            p_amount: paidDiff,
+            p_payment_method: colMethod,
+            p_collection_date: colDateKey,
+            p_collected_by: colCollectorId,
+            p_notes: `Payment for order ${editingOrder.order_number} (${editPayStatus})`,
+          });
+
+          if (!colRpcErr && ((colRpcData as any)?.collection?.id || (colRpcData as any)?.id)) {
+            colRpcSucceeded = true;
+            editColRpcSucceeded = true;
+            savedEditColId = String((colRpcData as any)?.collection?.id || (colRpcData as any)?.id);
+            if ((colRpcData as any)?.customer_signed_due != null) {
+              editAuthoritativeSignedDue = Number((colRpcData as any).customer_signed_due);
+            }
+          } else if (colRpcErr && !isRpcMissingError(colRpcErr)) {
+            toast.error(`Payment collection insert failed: ${colRpcErr.message}`);
           } else {
-            const collectorDisplay = profile?.full_name || user?.user_metadata?.full_name || "Sales Officer";
-            createdEditCollection = {
+            const cleanColPayload = sanitizeCollectionPayload({
               id: colId,
               collection_number: colNumber,
               customer_id: orderFormData.customer_id,
               order_id: editingOrder.id,
               amount: paidDiff,
+              payment_method: colMethod,
+              collection_date: colDateIso,
+              collected_by: colCollectorId,
+              notes: `Payment for order ${editingOrder.order_number} (${editPayStatus})`,
+              created_at: colCreatedIso,
+            }, true);
+
+            const { error: colErr } = await supabase.from("collections").insert(cleanColPayload);
+            if (colErr) {
+              toast.error(`Payment collection insert failed: ${colErr.message}`);
+            } else {
+              savedEditColId = colId;
+              didRawSecondaryCollectionMutation = true;
+              if (atomicEditRpcSucceeded) {
+                await supabase
+                  .from("orders")
+                  .update({
+                    paid_amount: editPaid,
+                    due_amount: editDue,
+                    payment_status: editDbPayStatus,
+                    updated_at: new Date().toISOString(),
+                  })
+                  .eq("id", editingOrder.id);
+              }
+            }
+          }
+
+          if (savedEditColId) {
+            const collectorDisplay = profile?.full_name || user?.user_metadata?.full_name || "Sales Officer";
+            createdEditCollection = {
+              id: savedEditColId,
+              collection_number: colNumber,
+              customer_id: orderFormData.customer_id,
+              order_id: editingOrder.id,
+              amount: paidDiff,
               payment_method: (orderFormData.payment_method as any) || "Cash",
-              collection_date: orderFormData.order_date || colCreatedIso,
-              collected_by: (isValidUuid(profile?.id) ? profile?.id : (isValidUuid(user?.id) ? user?.id : null)) ?? null,
+              collection_date: colRpcSucceeded ? colDateKey : colDateIso,
+              collected_by: colCollectorId ?? null,
               collector_name: collectorDisplay,
               collected_by_name: collectorDisplay,
               notes: `Payment for order ${editingOrder.order_number} (${editPayStatus})`,
@@ -1026,34 +1190,9 @@ export function OrdersPage() {
               remaining_due: remBalAfterPay,
               previousDue: preEditBal,
               remainingDue: remBalAfterPay,
+              _unsynced: false,
+              is_offline: false,
             };
-          }
-        } else if (paidDiff < 0 && existingLinkedOrderCols.length > 0) {
-          // User lowered paid_amount on edit: reduce/remove non-handover linked collections LIFO so customer ledger stays synced
-          let remainingToReduce = Math.abs(paidDiff);
-          const adjustableCols = [...existingLinkedOrderCols]
-            .filter((c: any) => !c.handover_id && String(c.status || "").toUpperCase() !== "VERIFIED")
-            .sort((a: any, b: any) => new Date(b.created_at || b.collection_date || 0).getTime() - new Date(a.created_at || a.collection_date || 0).getTime());
-
-          for (const col of adjustableCols) {
-            if (remainingToReduce <= 0.005) break;
-            const colAmt = r2(Number(col.amount || 0));
-            if (colAmt <= remainingToReduce + 0.005) {
-              const { error: delColErr } = await supabase.from("collections").delete().eq("id", col.id);
-              if (!delColErr) {
-                updatedColsAfterEdit = updatedColsAfterEdit.filter((c: any) => c.id !== col.id);
-                remainingToReduce = r2(Math.max(0, remainingToReduce - colAmt));
-              }
-            } else {
-              const reducedAmt = r2(colAmt - remainingToReduce);
-              const { error: updColErr } = await supabase.from("collections").update({ amount: reducedAmt }).eq("id", col.id);
-              if (!updColErr) {
-                updatedColsAfterEdit = updatedColsAfterEdit.map((c: any) =>
-                  c.id === col.id ? { ...c, amount: reducedAmt } : c
-                );
-                remainingToReduce = 0;
-              }
-            }
           }
         }
 
@@ -1118,29 +1257,54 @@ export function OrdersPage() {
           profile?.full_name ||
           "Sales Officer";
 
+        const dbEditedOrder = atomicEditRpcSucceeded && rpcEditData?.order ? rpcEditData.order : null;
+        const resolvedEditSubtotal = dbEditedOrder?.subtotal != null ? r2(Number(dbEditedOrder.subtotal)) : r2(Number(orderFormData.subtotal || 0));
+        const resolvedEditDiscount = dbEditedOrder?.discount != null ? r2(Number(dbEditedOrder.discount)) : r2(Number(orderFormData.discount || 0));
+        const resolvedEditTotal = dbEditedOrder?.total_amount != null ? r2(Number(dbEditedOrder.total_amount)) : newTotal;
+        const resolvedEditPaid =
+          editColRpcSucceeded && createdEditCollection
+            ? Math.min(resolvedEditTotal, r2(Number(dbEditedOrder?.paid_amount ?? rpcOrderPaidBeforeNewCash) + paidDiff))
+            : dbEditedOrder?.paid_amount != null
+            ? r2(Number(dbEditedOrder.paid_amount))
+            : editPaid;
+        const resolvedEditDue = Math.max(0, r2(resolvedEditTotal - resolvedEditPaid));
+        const resolvedEditDbPayStatus: "Paid" | "Partial" | "Unpaid" =
+          resolvedEditDue <= 0.01 && resolvedEditTotal > 0
+            ? "Paid"
+            : resolvedEditPaid > 0.01
+            ? "Partial"
+            : "Unpaid";
+
         const updatedOrderRecord: Order = {
           ...editingOrder,
           customer_id: orderFormData.customer_id,
           sales_rep_id: editingOrder.sales_rep_id || profile?.id || user?.id || null,
           sales_rep_name: currentOfficerName,
-          status: effectiveSubmittedStatus as any,
-          delivery_date: formattedDeliveryDate,
+          status: (dbEditedOrder?.status || effectiveSubmittedStatus) as any,
+          order_date: dbEditedOrder?.order_date || orderFormData.order_date || editingOrder.order_date,
+          delivery_date: dbEditedOrder?.delivery_date !== undefined ? dbEditedOrder.delivery_date : formattedDeliveryDate,
           notes: sanitizeFormulaInput(orderFormData.notes) || null,
-          discount: r2(Number(orderFormData.discount || 0)),
-          subtotal: r2(Number(orderFormData.subtotal || 0)),
-          total_amount: newTotal,
-          due_amount: editDue,
-          paid_amount: editPaid,
-          payment_status: editDbPayStatus,
+          discount: resolvedEditDiscount,
+          subtotal: resolvedEditSubtotal,
+          total_amount: resolvedEditTotal,
+          due_amount: resolvedEditDue,
+          dueAmount: resolvedEditDue,
+          paid_amount: resolvedEditPaid,
+          paidAmount: resolvedEditPaid,
+          payment_status: resolvedEditDbPayStatus,
           paymentStatus: editPayStatus,
-          updated_at: new Date().toISOString(),
+          updated_at: dbEditedOrder?.updated_at || new Date().toISOString(),
           customer: customer || editingOrder.customer,
           order_items: newItemsList,
+          items: newItemsList,
+          advance_applied: Number((orderFormData as any).advance_applied ?? 0),
+          _unsynced: false,
+          is_offline: false,
         };
 
-        setOrders((prev) => prev.map((item) => (item.id === editingOrder.id ? updatedOrderRecord : item)));
+        setOrders((prev) => upsertOrderInList(prev, updatedOrderRecord));
         const storedOrders = getOrders();
-        const nextStoredOrders = storedOrders.map((item) => (item.id === editingOrder.id ? updatedOrderRecord : item));
+        const nextStoredOrders = upsertOrderInList(storedOrders, updatedOrderRecord);
         saveOrders(nextStoredOrders);
 
         let nextStoredCols = updatedColsAfterEdit;
@@ -1149,38 +1313,51 @@ export function OrdersPage() {
         }
         saveCollections(nextStoredCols);
 
-        // 6. Recalculate master customer ledger (for BOTH new customer and old customer if reassigned - CALC-08)
+        // 6. Update customer balances locally from authoritative RPC balances (never overwrite DB from localStorage after RPC!)
+        const shouldUseFallbackDueSync = !atomicEditRpcSucceeded || didRawSecondaryCollectionMutation;
         if (orderFormData.customer_id) {
-          const ledgerRes = recalculateCustomerLedger(
-            orderFormData.customer_id,
-            nextStoredOrders,
-            nextStoredCols,
-            { persist: true }
-          );
-          await supabase
-            .from("customers")
-            .update({
-              current_due: ledgerRes.currentDue,
-              due_status: ledgerRes.dueStatus,
-              updated_at: new Date().toISOString(),
-            })
-            .eq("id", orderFormData.customer_id);
+          if (!shouldUseFallbackDueSync && editAuthoritativeSignedDue != null) {
+            applyAuthoritativeCustomerBalance(orderFormData.customer_id, editAuthoritativeSignedDue);
+          } else {
+            const ledgerRes = recalculateCustomerLedger(
+              orderFormData.customer_id,
+              nextStoredOrders,
+              nextStoredCols,
+              { persist: true, skipRemoteSync: true }
+            );
+            if (shouldUseFallbackDueSync) {
+              await supabase
+                .from("customers")
+                .update({
+                  current_due: ledgerRes.currentDue,
+                  due_status: ledgerRes.dueStatus,
+                  updated_at: new Date().toISOString(),
+                })
+                .eq("id", orderFormData.customer_id);
+            }
+          }
         }
         if (customerChangedOnEdit && editingOrder.customer_id) {
-          const oldLedgerRes = recalculateCustomerLedger(
-            editingOrder.customer_id,
-            nextStoredOrders,
-            nextStoredCols,
-            { persist: true }
-          );
-          await supabase
-            .from("customers")
-            .update({
-              current_due: oldLedgerRes.currentDue,
-              due_status: oldLedgerRes.dueStatus,
-              updated_at: new Date().toISOString(),
-            })
-            .eq("id", editingOrder.customer_id);
+          if (!shouldUseFallbackDueSync && editAuthoritativeOldSignedDue != null) {
+            applyAuthoritativeCustomerBalance(editingOrder.customer_id, editAuthoritativeOldSignedDue);
+          } else {
+            const oldLedgerRes = recalculateCustomerLedger(
+              editingOrder.customer_id,
+              nextStoredOrders,
+              nextStoredCols,
+              { persist: true, skipRemoteSync: true }
+            );
+            if (shouldUseFallbackDueSync) {
+              await supabase
+                .from("customers")
+                .update({
+                  current_due: oldLedgerRes.currentDue,
+                  due_status: oldLedgerRes.dueStatus,
+                  updated_at: new Date().toISOString(),
+                })
+                .eq("id", editingOrder.customer_id);
+            }
+          }
         }
         setCustomers(getCustomers());
 
@@ -1285,12 +1462,13 @@ export function OrdersPage() {
         let atomicCreateRpcSucceeded = false;
         let collectionPersisted = false;
 
+        const createOrderDateKey = getDhakaDateKey(normalizedOrderIso) || getDhakaTodayDateKey();
         const rpcCollectionArg = additionalCash > 0
           ? {
               collection_number: colNumber,
               amount: additionalCash,
               payment_method: normalizePaymentMethod(orderFormData.payment_method || "Cash"),
-              collection_date: String(normalizedOrderIso).slice(0, 10),
+              collection_date: createOrderDateKey,
               notes: `Order ${orderNumber} payment (${payStatus})`,
             }
           : null;
@@ -1298,7 +1476,7 @@ export function OrdersPage() {
         const { data: rpcCreateData, error: rpcCreateErr } = await supabase.rpc("create_order_with_items", {
           p_order: {
             ...dbOrderPayload,
-            order_date: String(normalizedOrderIso).slice(0, 10),
+            order_date: createOrderDateKey,
           },
           p_items: dbItemsPayload,
           p_collection: rpcCollectionArg,
@@ -1441,40 +1619,50 @@ export function OrdersPage() {
           setProducts(getProducts());
         }
 
-        // 5. Update local state & storage FIRST so ledger recalculation includes the new order & collection
+        // 5. Hydrate new order record from authoritative RPC response when available & update local state/storage
+        const dbCreatedOrder = atomicCreateRpcSucceeded && rpcCreateData?.order ? rpcCreateData.order : null;
+        const resolvedCreateSubtotal = dbCreatedOrder?.subtotal != null ? r2(Number(dbCreatedOrder.subtotal)) : r2(Number(orderFormData.subtotal || 0));
+        const resolvedCreateDiscount = dbCreatedOrder?.discount != null ? r2(Number(dbCreatedOrder.discount)) : r2(Number(orderFormData.discount || 0));
+        const resolvedCreateTotal = dbCreatedOrder?.total_amount != null ? r2(Number(dbCreatedOrder.total_amount)) : total;
+        const resolvedCreatePaid = dbCreatedOrder?.paid_amount != null ? r2(Number(dbCreatedOrder.paid_amount)) : paid;
+        const resolvedCreateDue = dbCreatedOrder?.due_amount != null ? r2(Number(dbCreatedOrder.due_amount)) : due;
+        const resolvedCreateDbPayStatus = (dbCreatedOrder?.payment_status || dbPayStatus) as "Paid" | "Partial" | "Unpaid";
+
         const syncedItemsList = cleanItemsList.map((it) => ({ ...it, order_id: persistedOrderId }));
         const newOrderRecord: Order = {
           id: persistedOrderId,
-          order_number: orderNumber,
+          order_number: dbCreatedOrder?.order_number || orderNumber,
           customer_id: orderFormData.customer_id,
           sales_rep_id: repId || null,
           sales_rep_name: currentOfficerName,
           created_by_name: currentOfficerName,
           sales_rep: profile ? ({ id: profile.id, full_name: profile.full_name, email: profile.email } as any) : undefined,
-          order_date: normalizedOrderIso,
-          delivery_date: formattedDeliveryDate,
-          status: effectiveStatus as any,
-          subtotal: r2(Number(orderFormData.subtotal || 0)),
-          discount: r2(Number(orderFormData.discount || 0)),
-          total_amount: total,
-          paid_amount: paid,
-          paidAmount: paid,
-          due_amount: due,
-          dueAmount: due,
-          payment_status: dbPayStatus,
+          order_date: dbCreatedOrder?.order_date || normalizedOrderIso,
+          delivery_date: dbCreatedOrder?.delivery_date !== undefined ? dbCreatedOrder.delivery_date : formattedDeliveryDate,
+          status: (dbCreatedOrder?.status || effectiveStatus) as any,
+          subtotal: resolvedCreateSubtotal,
+          discount: resolvedCreateDiscount,
+          total_amount: resolvedCreateTotal,
+          paid_amount: resolvedCreatePaid,
+          paidAmount: resolvedCreatePaid,
+          due_amount: resolvedCreateDue,
+          dueAmount: resolvedCreateDue,
+          payment_status: resolvedCreateDbPayStatus,
           paymentStatus: payStatus,
           notes: sanitizeFormulaInput(orderFormData.notes) || null,
-          created_at: normalizedOrderIso,
-          updated_at: new Date().toISOString(),
+          created_at: dbCreatedOrder?.created_at || normalizedOrderIso,
+          updated_at: dbCreatedOrder?.updated_at || new Date().toISOString(),
           customer: customer || undefined,
           order_items: syncedItemsList,
+          items: syncedItemsList,
+          advance_applied: Number((orderFormData as any).advance_applied ?? 0),
           _unsynced: false,
           is_offline: false,
         };
 
-        setOrders((prev) => [newOrderRecord, ...prev.filter((o) => o.id !== persistedOrderId && o.id !== realOrderId)]);
+        setOrders((prev) => upsertOrderInList(prev.filter((o) => o.id !== realOrderId), newOrderRecord));
         const currentOrders = getOrders();
-        const nextStoredOrders = [newOrderRecord, ...currentOrders.filter((o) => o.id !== persistedOrderId && o.id !== realOrderId)];
+        const nextStoredOrders = upsertOrderInList(currentOrders.filter((o) => o.id !== realOrderId), newOrderRecord);
         saveOrders(nextStoredOrders);
 
         let nextStoredCols = getCollections();
@@ -1483,27 +1671,32 @@ export function OrdersPage() {
           saveCollections(nextStoredCols);
         }
 
-        // 6. Recalculate master customer ledger (skip redundant remote UPDATE when atomic RPC already recalculated)
+        // 6. Apply authoritative customer balance from RPC (never overwrite DB from localStorage after RPC!)
         if (orderFormData.customer_id) {
-          const ledgerRes = recalculateCustomerLedger(
-            orderFormData.customer_id,
-            nextStoredOrders,
-            nextStoredCols,
-            { persist: true }
-          );
-          if (!atomicCreateRpcSucceeded) {
-            const { error: custErr } = await supabase
-              .from("customers")
-              .update({
-                current_due: ledgerRes.currentDue,
-                due_status: ledgerRes.dueStatus,
-                updated_at: new Date().toISOString(),
-              })
-              .eq("id", orderFormData.customer_id);
-            if (custErr) {
-              console.warn("Supabase customer balance sync notice:", custErr.message);
+          if (atomicCreateRpcSucceeded && rpcCreateData?.customer_signed_due != null) {
+            applyAuthoritativeCustomerBalance(orderFormData.customer_id, Number(rpcCreateData.customer_signed_due));
+          } else {
+            const ledgerRes = recalculateCustomerLedger(
+              orderFormData.customer_id,
+              nextStoredOrders,
+              nextStoredCols,
+              { persist: true, skipRemoteSync: true }
+            );
+            if (!atomicCreateRpcSucceeded) {
+              const { error: custErr } = await supabase
+                .from("customers")
+                .update({
+                  current_due: ledgerRes.currentDue,
+                  due_status: ledgerRes.dueStatus,
+                  updated_at: new Date().toISOString(),
+                })
+                .eq("id", orderFormData.customer_id);
+              if (custErr) {
+                console.warn("Supabase customer balance sync notice:", custErr.message);
+              }
             }
           }
+          setCustomers(getCustomers());
         }
 
         dispatchGlobalStateUpdate({ customerId: orderFormData.customer_id, type: "order_created" });
@@ -1584,6 +1777,7 @@ export function OrdersPage() {
       const isOfflineOnly = !isValidUuid(o.id) || isOfflineOnlyRecord(o);
       let rpcHandledAll = false;
       let rpcVoidedIds: string[] = [];
+      let rpcStatusData: any = null;
 
       // 2. Confirm order status transition in Supabase FIRST (prefer atomic Postgres RPC)
       if (!isOfflineOnly) {
@@ -1594,6 +1788,7 @@ export function OrdersPage() {
 
         if (!rpcErr && rpcData) {
           rpcHandledAll = true;
+          rpcStatusData = rpcData;
           rpcVoidedIds = Array.isArray((rpcData as any)?.voided_collection_ids)
             ? (rpcData as any).voided_collection_ids.map(String)
             : [];
@@ -1603,6 +1798,21 @@ export function OrdersPage() {
           return;
         } else {
           // Fallback ONLY when atomic RPC is not yet deployed on this DB
+          if (status === "Cancelled" && oldStatus !== "Cancelled") {
+            const { data: linkedCols } = await supabase
+              .from("collections")
+              .select("id")
+              .eq("order_id", o.id);
+            for (const c of linkedCols || []) {
+              const lockRes = await checkCollectionLockedInHandoverLive((c as any).id, c);
+              if (lockRes.locked) {
+                toast.error(
+                  `Cannot cancel order: linked collection is locked in a submitted or verified cash handover${lockRes.handoverNumber ? ` (${lockRes.handoverNumber})` : ""}.`
+                );
+                return;
+              }
+            }
+          }
           const dbPatch: Record<string, any> = { status, updated_at: nowIso };
           if (status === "Cancelled" && oldStatus !== "Cancelled") {
             dbPatch.paid_amount = 0;
@@ -1633,26 +1843,45 @@ export function OrdersPage() {
         }
       }
 
-      // 3. Apply confirmed local order mutation
+      // 3. Apply confirmed local order mutation (hydrate authoritative fields from RPC when present; upsert so remote orders are preserved)
+      const rpcOrd = rpcHandledAll && rpcStatusData?.order ? rpcStatusData.order : null;
       const applyOrderPatch = (item: Order): Order => {
         if (item.id !== o.id) return item;
-        const patch: any = { ...item, status, updated_at: nowIso, _modifiedAt: nowTs, _unsynced: false, is_offline: false };
-        if (status === "Cancelled" && oldStatus !== "Cancelled") {
+        const patch: any = {
+          ...item,
+          status: rpcOrd?.status || status,
+          updated_at: rpcOrd?.updated_at || nowIso,
+          _modifiedAt: nowTs,
+          _unsynced: false,
+          is_offline: false,
+        };
+        if (rpcOrd) {
+          patch.paid_amount = r2(Number(rpcOrd.paid_amount ?? item.paid_amount ?? 0));
+          patch.paidAmount = patch.paid_amount;
+          patch.due_amount = r2(Number(rpcOrd.due_amount ?? item.due_amount ?? 0));
+          patch.dueAmount = patch.due_amount;
+          patch.payment_status = rpcOrd.payment_status || item.payment_status;
+        } else if (status === "Cancelled" && oldStatus !== "Cancelled") {
           patch.paid_amount = 0;
+          patch.paidAmount = 0;
           patch.due_amount = 0;
+          patch.dueAmount = 0;
           patch.payment_status = "Unpaid";
         } else if (oldStatus === "Cancelled" && status !== "Cancelled") {
           const totalAmt = Math.max(0, Number(item.total_amount || 0));
           patch.paid_amount = 0;
+          patch.paidAmount = 0;
           patch.due_amount = totalAmt;
+          patch.dueAmount = totalAmt;
           patch.payment_status = totalAmt > 0 ? "Unpaid" : "Paid";
         }
         return patch;
       };
 
-      const nextOrders = currentOrders.map(applyOrderPatch);
+      const patchedTargetOrder = applyOrderPatch(o);
+      const nextOrders = upsertOrderInList(currentOrders, patchedTargetOrder);
       saveOrders(nextOrders);
-      setOrders((prev) => prev.map(applyOrderPatch));
+      setOrders((prev) => upsertOrderInList(prev, patchedTargetOrder));
 
       // 4. Void linked collections locally (and in DB only if atomic RPC did not handle them)
       let activeCols = getCollections();
@@ -1678,11 +1907,15 @@ export function OrdersPage() {
         }
       }
 
-      // 5. Recalculate & persist local customer due
+      // 5. Update local customer due from authoritative RPC balance (never fire secondary client customers.update after RPC!)
       const wasBillable = oldStatus !== "Draft" && oldStatus !== "Cancelled";
       const isBillable = status !== "Draft" && status !== "Cancelled";
       if (o.customer_id && (wasBillable !== isBillable || status === "Cancelled" || oldStatus === "Cancelled")) {
-        recalculateCustomerLedger(o.customer_id, nextOrders, activeCols, { persist: true });
+        if (rpcHandledAll && rpcStatusData?.customer_signed_due != null) {
+          applyAuthoritativeCustomerBalance(o.customer_id, Number(rpcStatusData.customer_signed_due));
+        } else {
+          recalculateCustomerLedger(o.customer_id, nextOrders, activeCols, { persist: true });
+        }
         setCustomers(getCustomers());
       }
 

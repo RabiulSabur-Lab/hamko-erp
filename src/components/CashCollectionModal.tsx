@@ -15,6 +15,7 @@ import {
   formatBDT,
   isBengaliMode,
   getDhakaNowDateTimeLocal,
+  getDhakaTodayDateKey,
   toDhakaDateTimeLocal,
   parseDhakaDateTimeToIso,
   getDhakaDateKey,
@@ -34,6 +35,10 @@ import {
   getEffectiveSettlementDiscount,
   recalculateCustomerLedger,
   updateCustomerBalance,
+  applyAuthoritativeCustomerBalance,
+  upsertOrderInList,
+  isCollectionLockedInLocalHandovers,
+  checkCollectionLockedInHandoverLive,
   refreshCustomers,
   dispatchGlobalStateUpdate,
   r2,
@@ -178,17 +183,32 @@ export function CashCollectionModal({
   const isDirtyRef = useRef(false);
   const prevOpenRef = useRef(false);
   const prevCollectionIdRef = useRef<string | null | undefined>(undefined);
+  const [handoverLockInfo, setHandoverLockInfo] = useState<{ locked: boolean; handoverNumber?: string }>({ locked: false });
 
   useEffect(() => {
+    let isCancelled = false;
     if (!open) {
       prevOpenRef.current = false;
       isDirtyRef.current = false;
+      setHandoverLockInfo({ locked: false });
       return;
     }
 
     const currentColId = editingCollection?.id || null;
     const isNewOpen = !prevOpenRef.current && open;
     const isDifferentCollection = currentColId !== prevCollectionIdRef.current;
+
+    if (editingCollection?.id) {
+      const localLocked = isCollectionLockedInLocalHandovers(editingCollection);
+      setHandoverLockInfo({ locked: localLocked });
+      void checkCollectionLockedInHandoverLive(editingCollection.id, editingCollection).then((res) => {
+        if (!isCancelled && res.locked) {
+          setHandoverLockInfo({ locked: true, handoverNumber: res.handoverNumber });
+        }
+      });
+    } else {
+      setHandoverLockInfo({ locked: false });
+    }
 
     // Only re-initialize form state if the modal just opened OR if switching to a different collection ID while not dirty.
     if (isNewOpen || (isDifferentCollection && !isDirtyRef.current)) {
@@ -244,6 +264,9 @@ export function CashCollectionModal({
         setSettlementReason("");
       }
     }
+    return () => {
+      isCancelled = true;
+    };
   }, [open, editingCollection?.id]);
 
   const selectedCustomer: Customer | undefined = customers.find((c: Customer) => c.id === customerId);
@@ -306,6 +329,20 @@ export function CashCollectionModal({
     setSaving(true);
     try {
       const isEditing = Boolean(editingCollection && editingCollection.id);
+      if (isEditing && editingCollection?.id) {
+        if (handoverLockInfo.locked || isCollectionLockedInLocalHandovers(editingCollection)) {
+          toast.error("Cannot edit a collection that is locked in a submitted or verified cash handover.");
+          return;
+        }
+        const liveLock = await checkCollectionLockedInHandoverLive(editingCollection.id, editingCollection);
+        if (liveLock.locked) {
+          setHandoverLockInfo({ locked: true, handoverNumber: liveLock.handoverNumber });
+          toast.error(
+            `Cannot edit collection${liveLock.handoverNumber ? ` (handover ${liveLock.handoverNumber})` : ""}: it is locked in a submitted or verified cash handover.`
+          );
+          return;
+        }
+      }
       const colNum = editingCollection?.collection_number || generateCollectionNumber();
       const targetCustomer: Customer | undefined = customers.find((c: Customer) => c.id === customerId);
       const targetOrder: Order | undefined = allOrders.find((o: Order) => o.id === orderId);
@@ -383,8 +420,11 @@ export function CashCollectionModal({
 
       let savedColId = colId;
       let rpcHandledBalances = false;
+      let rpcSignedDue: number | null = null;
+      let rpcOldSignedDue: number | null = null;
       let saveErr: any = null;
       const normalizedMethod = normalizePaymentMethod(paymentMethod || "Cash");
+      const colDateKey = getDhakaDateKey(normalizedColIso) || getDhakaTodayDateKey();
 
       if (isEditing) {
         // Prefer atomic Postgres RPC (updates collection + rebalances old/new orders & old/new customers in 1 transaction)
@@ -397,13 +437,19 @@ export function CashCollectionModal({
             settlement_discount: discAmt > 0 && isUserAdmin ? discAmt : 0,
             settlement_reason: settlementReasonClean || null,
             payment_method: normalizedMethod,
-            collection_date: normalizedColIso.slice(0, 10),
+            collection_date: colDateKey,
             notes: cleanBaseNote || null,
           },
         });
         if (!rpcErr && rpcData) {
           rpcHandledBalances = true;
           savedColId = String((rpcData as any)?.collection?.id || colId);
+          if ((rpcData as any)?.customer_signed_due != null) {
+            rpcSignedDue = Number((rpcData as any).customer_signed_due);
+          }
+          if ((rpcData as any)?.old_customer_signed_due != null) {
+            rpcOldSignedDue = Number((rpcData as any).old_customer_signed_due);
+          }
         } else if (rpcErr && !isRpcMissingError(rpcErr)) {
           saveErr = rpcErr;
         } else {
@@ -440,7 +486,7 @@ export function CashCollectionModal({
             p_order_id: orderId || null,
             p_amount: amt,
             p_payment_method: normalizedMethod,
-            p_collection_date: normalizedColIso.slice(0, 10),
+            p_collection_date: colDateKey,
             p_collected_by: isValidUuid(profile?.id) ? profile?.id : null,
             p_notes: cleanBaseNote || "",
           });
@@ -448,6 +494,9 @@ export function CashCollectionModal({
           if (!rpcErr && resolvedRpcId) {
             savedColId = String(resolvedRpcId);
             rpcHandledBalances = true;
+            if ((rpcData as any)?.customer_signed_due != null) {
+              rpcSignedDue = Number((rpcData as any).customer_signed_due);
+            }
           } else if (rpcErr && isRpcMissingError(rpcErr)) {
             shouldDirectInsert = true;
           } else {
@@ -526,43 +575,55 @@ export function CashCollectionModal({
       };
 
       const storedCols: Collection[] = getLocalData<Collection[]>(STORAGE_KEYS.COLLECTIONS, []);
-      const nextCols: Collection[] = isEditing
-        ? storedCols.map((c) => (c.id === savedColId ? collectionRecord : c))
-        : [collectionRecord, ...storedCols.filter((c) => c.id !== savedColId)];
+      const existsInStoredCols = storedCols.some((c) => String(c.id) === String(savedColId));
+      const nextCols: Collection[] =
+        isEditing && existsInStoredCols
+          ? storedCols.map((c) => (String(c.id) === String(savedColId) ? collectionRecord : c))
+          : [collectionRecord, ...storedCols.filter((c) => String(c.id) !== String(savedColId))];
       saveCollections(nextCols);
 
-      // 3. Real-time Customer Balance Sync (skip redundant Supabase UPDATE when atomic RPC already recalculated!)
+      // 3. Apply authoritative RPC balance locally (never fire secondary client customers.update after RPC!)
       let updatedCustDue = 0;
       let updatedCustStatus: "Clear" | "Partial" | "Overdue" = "Clear";
       const secondaryErrors: string[] = [];
       if (targetCustomer?.id) {
-        const syncRes = updateCustomerBalance(targetCustomer.id, allOrders, nextCols);
-        updatedCustDue = syncRes.currentDue;
-        updatedCustStatus = syncRes.dueStatus as any;
-        if (!rpcHandledBalances) {
-          const cleanCustUpdate = sanitizeCustomerPayload({
-            current_due: updatedCustDue,
-            due_status: updatedCustStatus,
-            updated_at: new Date().toISOString(),
-          });
-          const { error: custUpdErr } = await supabase.from("customers").update(cleanCustUpdate).eq("id", targetCustomer.id);
-          if (custUpdErr) secondaryErrors.push(`customer due sync: ${custUpdErr.message}`);
+        if (rpcHandledBalances && rpcSignedDue != null) {
+          const applied = applyAuthoritativeCustomerBalance(targetCustomer.id, rpcSignedDue);
+          updatedCustDue = applied.currentDue;
+          updatedCustStatus = applied.dueStatus;
+        } else {
+          const syncRes = updateCustomerBalance(targetCustomer.id, allOrders, nextCols, { skipRemoteSync: true });
+          updatedCustDue = syncRes.currentDue;
+          updatedCustStatus = syncRes.dueStatus as any;
+          if (!rpcHandledBalances) {
+            const cleanCustUpdate = sanitizeCustomerPayload({
+              current_due: updatedCustDue,
+              due_status: updatedCustStatus,
+              updated_at: new Date().toISOString(),
+            });
+            const { error: custUpdErr } = await supabase.from("customers").update(cleanCustUpdate).eq("id", targetCustomer.id);
+            if (custUpdErr) secondaryErrors.push(`customer due sync: ${custUpdErr.message}`);
+          }
         }
       }
       if (isEditing && editingCollection?.customer_id && editingCollection.customer_id !== targetCustomer?.id) {
-        const oldCustSync = updateCustomerBalance(editingCollection.customer_id, allOrders, nextCols);
-        if (!rpcHandledBalances) {
-          const { error: oldCustErr } = await supabase
-            .from("customers")
-            .update(
-              sanitizeCustomerPayload({
-                current_due: oldCustSync.currentDue,
-                due_status: oldCustSync.dueStatus,
-                updated_at: new Date().toISOString(),
-              })
-            )
-            .eq("id", editingCollection.customer_id);
-          if (oldCustErr) secondaryErrors.push(`previous customer sync: ${oldCustErr.message}`);
+        if (rpcHandledBalances && rpcOldSignedDue != null) {
+          applyAuthoritativeCustomerBalance(editingCollection.customer_id, rpcOldSignedDue);
+        } else {
+          const oldCustSync = updateCustomerBalance(editingCollection.customer_id, allOrders, nextCols, { skipRemoteSync: true });
+          if (!rpcHandledBalances) {
+            const { error: oldCustErr } = await supabase
+              .from("customers")
+              .update(
+                sanitizeCustomerPayload({
+                  current_due: oldCustSync.currentDue,
+                  due_status: oldCustSync.dueStatus,
+                  updated_at: new Date().toISOString(),
+                })
+              )
+              .eq("id", editingCollection.customer_id);
+            if (oldCustErr) secondaryErrors.push(`previous customer sync: ${oldCustErr.message}`);
+          }
         }
       }
       refreshCustomers();
@@ -616,11 +677,15 @@ export function CashCollectionModal({
         const newDue = Math.max(0, r2(totalAmt - newPaid));
         const newStatus = newDue <= 0 && totalAmt > 0 ? "Paid" : newPaid > 0 ? "Partial" : "Unpaid";
 
-        nextOrds = nextOrds.map((o: Order) =>
-          String(o.id) === String(targetOrder.id)
-            ? { ...o, paid_amount: newPaid, due_amount: newDue, payment_status: newStatus as any }
-            : o
-        );
+        const patchedTargetOrder: Order = {
+          ...targetOrder,
+          paid_amount: newPaid,
+          paidAmount: newPaid,
+          due_amount: newDue,
+          dueAmount: newDue,
+          payment_status: newStatus as any,
+        };
+        nextOrds = upsertOrderInList(nextOrds, patchedTargetOrder);
 
         if (!rpcHandledBalances) {
           const { error: ordErr } = await supabase
@@ -894,11 +959,18 @@ export function CashCollectionModal({
           />
         </div>
 
+        {handoverLockInfo.locked && (
+          <div className="rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/40 dark:border-amber-800 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+            This collection is locked in a submitted or verified cash handover
+            {handoverLockInfo.handoverNumber ? ` (${handoverLockInfo.handoverNumber})` : ""} and cannot be edited.
+          </div>
+        )}
+
         <div className="flex justify-end gap-2 mt-6 pt-2 border-t">
           <Button type="button" variant="outline" onClick={onClose} disabled={saving}>
             {t("cancel")}
           </Button>
-          <Button type="submit" disabled={saving}>
+          <Button type="submit" disabled={saving || handoverLockInfo.locked}>
             {saving && <Loader2 className="h-4 w-4 animate-spin mr-1.5" />}
             {t("save")}
           </Button>

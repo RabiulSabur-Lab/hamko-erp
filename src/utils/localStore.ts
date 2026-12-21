@@ -1023,12 +1023,14 @@ export async function deleteOrderVerified(
 
   // 1. Atomic Postgres RPC deletion (with hardened fallback & in-flight delete guard)
   let rpcHandledOrderDelete = false;
+  let rpcDeleteData: any = null;
   markDeleteInFlight("orders", id);
   try {
     if (isValidUuid(id)) {
-      const { error: rpcErr } = await supabase.rpc("delete_order_atomic", { p_order_id: id });
+      const { data: rpcRes, error: rpcErr } = await supabase.rpc("delete_order_atomic", { p_order_id: id });
       if (!rpcErr) {
         rpcHandledOrderDelete = true;
+        rpcDeleteData = rpcRes;
       } else if (!isRpcMissingError(rpcErr)) {
         return {
           success: false,
@@ -1191,11 +1193,16 @@ export async function deleteOrderVerified(
       }
     }
 
-    // 4. Single authoritative customer due recalculation (skip redundant remote update if RPC already recalculated)
-    if (targetOrder?.customer_id) {
-      recalculateCustomerLedger(targetOrder.customer_id, updatedOrders, undefined, { persist: !rpcHandledOrderDelete });
+    // 4. Single authoritative customer due recalculation (apply RPC balance directly when RPC succeeded; never overwrite DB from localStorage)
+    const affectedCustomerId = rpcDeleteData?.customer_id || targetOrder?.customer_id;
+    if (affectedCustomerId) {
+      if (rpcHandledOrderDelete && rpcDeleteData?.customer_signed_due != null) {
+        applyAuthoritativeCustomerBalance(affectedCustomerId, rpcDeleteData.customer_signed_due, { dispatch: false });
+      } else if (!rpcHandledOrderDelete) {
+        recalculateCustomerLedger(affectedCustomerId, updatedOrders, undefined, { persist: true });
+      }
     }
-    dispatchGlobalStateUpdate({ customerId: targetOrder?.customer_id, type: "order_deleted" });
+    dispatchGlobalStateUpdate({ customerId: affectedCustomerId, type: "order_deleted" });
 
     return { success: true, orders: updatedOrders };
   } finally {
@@ -4557,7 +4564,14 @@ export const deleteCollection = (id: string, currentItems?: Collection[]): Colle
 export async function deleteCollectionVerified(
   id: string,
   currentItems?: Collection[],
-): Promise<{ success: boolean; collections: Collection[]; target?: Collection; rpcHandledBalances?: boolean; error?: string }> {
+): Promise<{
+  success: boolean;
+  collections: Collection[];
+  target?: Collection;
+  rpcHandledBalances?: boolean;
+  rpcResult?: any;
+  error?: string;
+}> {
   const current = getCollections();
   const source = currentItems && currentItems.length > 0 ? currentItems : current;
   const targetCol =
@@ -4565,14 +4579,16 @@ export async function deleteCollectionVerified(
     current.find((c: Collection) => String(c.id) === String(id));
 
   let rpcHandledBalances = false;
+  let rpcResult: any = null;
   markDeleteInFlight("collections", id);
   try {
     if (isValidUuid(id)) {
-      const { error: rpcErr } = await supabase.rpc("delete_collection_atomic", {
+      const { data: rpcData, error: rpcErr } = await supabase.rpc("delete_collection_atomic", {
         p_collection_id: id,
       });
       if (!rpcErr) {
         rpcHandledBalances = true;
+        rpcResult = rpcData;
       } else if (!isRpcMissingError(rpcErr)) {
         return { success: false, collections: [...source], error: rpcErr.message || "Database delete failed" };
       }
@@ -4619,12 +4635,17 @@ export async function deleteCollectionVerified(
     const remaining = source.filter((c: Collection) => String(c.id) !== String(id));
     setLocalData(STORAGE_KEYS.COLLECTIONS, remaining);
 
-    if (targetCol?.customer_id) {
-      recalculateCustomerLedger(targetCol.customer_id, undefined, remaining, { persist: !rpcHandledBalances });
+    const affectedCustomerId = rpcResult?.customer_id || targetCol?.customer_id;
+    if (affectedCustomerId) {
+      if (rpcHandledBalances && rpcResult?.customer_signed_due != null) {
+        applyAuthoritativeCustomerBalance(affectedCustomerId, rpcResult.customer_signed_due, { dispatch: false });
+      } else if (!rpcHandledBalances) {
+        recalculateCustomerLedger(affectedCustomerId, undefined, remaining, { persist: true });
+      }
     }
-    dispatchGlobalStateUpdate({ customerId: targetCol?.customer_id, type: "collection_deleted" });
+    dispatchGlobalStateUpdate({ customerId: affectedCustomerId, type: "collection_deleted" });
 
-    return { success: true, collections: [...remaining], target: targetCol, rpcHandledBalances };
+    return { success: true, collections: [...remaining], target: targetCol, rpcHandledBalances, rpcResult };
   } finally {
     clearDeleteInFlight("collections", id);
   }
@@ -5720,7 +5741,7 @@ export function getCustomerLedgerDetails(
   customerIdOrCustomer: string | Customer | null | undefined,
   orders?: any[],
   collections?: any[],
-  options?: { persist?: boolean; customers?: Customer[] }
+  options?: { persist?: boolean; skipRemoteSync?: boolean; customers?: Customer[] }
 ): CustomerLedgerDetails {
   if (!customerIdOrCustomer) {
     return {
@@ -6083,8 +6104,8 @@ export function getCustomerLedgerDetails(
           dispatchGlobalStateUpdate({ customerId: targetId, type: "customer_ledger_updated" });
         }
       }
-      // Background Supabase sync (guarded by isValidUuid to prevent 22P02)
-      if (isValidUuid(targetId)) {
+      // Background Supabase sync (guarded by isValidUuid to prevent 22P02; skipped when an atomic RPC already updated DB)
+      if (isValidUuid(targetId) && !options?.skipRemoteSync) {
         supabase
           .from("customers")
           .update({ current_due: currentDue, due_status: dueStatus })
@@ -6567,15 +6588,163 @@ export function sortAndCalculateCustomerLedger<T extends {
 }
 
 /**
+ * Applies an authoritative server-returned signed balance directly to the local customers cache
+ * WITHOUT firing any secondary `supabase.from("customers").update(...)` write.
+ */
+export function applyAuthoritativeCustomerBalance(
+  customerId: string | null | undefined,
+  signedDue: number | null | undefined,
+  options?: { dispatch?: boolean }
+): { currentDue: number; signedDue: number; dueStatus: "Clear" | "Partial" | "Overdue" } {
+  const targetId = String(customerId || "").trim();
+  const numericSigned = Number(signedDue);
+  const safeSigned = Number.isFinite(numericSigned) ? r2(numericSigned) : 0;
+  const currentDue = Math.max(0, safeSigned);
+  let dueStatus: "Clear" | "Partial" | "Overdue" =
+    currentDue <= 0 ? "Clear" : currentDue >= 100000 ? "Overdue" : "Partial";
+
+  if (typeof window !== "undefined" && targetId) {
+    try {
+      const parsed = getLocalData<any[]>(STORAGE_KEYS.CUSTOMERS, []);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        let modified = false;
+        const next = parsed.map((c: any) => {
+          if (String(c.id) === targetId) {
+            modified = true;
+            const existingOverdue = c.due_status === "Overdue";
+            dueStatus =
+              currentDue <= 0
+                ? "Clear"
+                : currentDue >= 100000 || existingOverdue
+                ? "Overdue"
+                : "Partial";
+            return {
+              ...c,
+              current_due: currentDue,
+              currentDue: currentDue,
+              due_status: dueStatus,
+              updated_at: new Date().toISOString(),
+            };
+          }
+          return c;
+        });
+        if (modified) {
+          setLocalData(STORAGE_KEYS.CUSTOMERS, next);
+          if (options?.dispatch !== false) {
+            dispatchGlobalStateUpdate({ customerId: targetId, type: "customer_ledger_updated" });
+          }
+        }
+      }
+    } catch (e) {
+      console.warn("Error applying authoritative customer balance to local cache:", e);
+    }
+  }
+
+  return { currentDue, signedDue: safeSigned, dueStatus };
+}
+
+/**
+ * Upserts an order into an existing order array (replaces in-place if present, prepends if absent)
+ * so remote-created orders are never dropped when updating local storage.
+ */
+export function upsertOrderInList(list: Order[], record: Order): Order[] {
+  const targetId = String(record.id);
+  const exists = list.some((item) => String(item.id) === targetId);
+  if (exists) {
+    return list.map((item) => (String(item.id) === targetId ? record : item));
+  }
+  return [record, ...list];
+}
+
+/**
+ * Returns the set of collection IDs locked inside PENDING_VERIFICATION or VERIFIED cash handovers.
+ */
+export function getLockedHandoverCollectionIds(handovers?: any[]): Set<string> {
+  const locked = new Set<string>();
+  const source = Array.isArray(handovers) ? handovers : getLocalData<any[]>(STORAGE_KEYS.HANDOVERS, []);
+  if (!Array.isArray(source)) return locked;
+  for (const h of source) {
+    if (!h) continue;
+    const status = String(h.status || "").trim().toUpperCase();
+    if (status !== "PENDING_VERIFICATION" && status !== "VERIFIED") continue;
+    const ids = Array.isArray(h.collection_ids) ? h.collection_ids : [];
+    for (const rawId of ids) {
+      const cleanId = String(rawId || "").trim();
+      if (cleanId) locked.add(cleanId.toLowerCase());
+    }
+  }
+  return locked;
+}
+
+/**
+ * Checks locally whether a collection is locked in a submitted or verified cash handover.
+ */
+export function isCollectionLockedInLocalHandovers(
+  colOrId: Collection | string | null | undefined,
+  handovers?: any[]
+): boolean {
+  if (!colOrId) return false;
+  const colObj = typeof colOrId === "string" ? null : (colOrId as any);
+  const colId = String(typeof colOrId === "string" ? colOrId : colObj?.id || "").trim();
+  if (colObj) {
+    const handoverStatus = String(colObj.handover_status || colObj.status || "").trim().toUpperCase();
+    if (colObj.handover_id || handoverStatus === "VERIFIED" || handoverStatus === "PENDING_VERIFICATION") {
+      return true;
+    }
+  }
+  if (!colId) return false;
+  return getLockedHandoverCollectionIds(handovers).has(colId.toLowerCase());
+}
+
+/**
+ * Checks both local cache and live Supabase `public.handovers.collection_ids` to verify whether
+ * a collection is locked in a PENDING_VERIFICATION or VERIFIED handover.
+ */
+export async function checkCollectionLockedInHandoverLive(
+  collectionId: string | null | undefined,
+  localCol?: any
+): Promise<{ locked: boolean; handoverNumber?: string; status?: string }> {
+  const cleanId = String(collectionId || localCol?.id || "").trim();
+  if (isCollectionLockedInLocalHandovers(localCol ?? cleanId)) {
+    return { locked: true, status: String(localCol?.handover_status || localCol?.status || "LOCKED") };
+  }
+  if (!cleanId || !isValidUuid(cleanId)) {
+    return { locked: false };
+  }
+  try {
+    const { data, error } = await supabase
+      .from("handovers")
+      .select("id, handover_number, status, collection_ids")
+      .in("status", ["PENDING_VERIFICATION", "VERIFIED"])
+      .contains("collection_ids", JSON.stringify([cleanId]))
+      .limit(1);
+    if (!error && Array.isArray(data) && data.length > 0) {
+      return {
+        locked: true,
+        handoverNumber: (data[0] as any)?.handover_number || undefined,
+        status: (data[0] as any)?.status || undefined,
+      };
+    }
+  } catch {
+    // Backend RPC / RLS enforces the authoritative lock even if client pre-check fails offline
+  }
+  return { locked: false };
+}
+
+/**
  * Updates a customer's live balance in local store, dispatches global sync events,
- * and syncs to Supabase. Returns the recalculated balance and fresh customer object.
+ * and optionally syncs to Supabase (skipped when `options.skipRemoteSync` is true).
  */
 export function updateCustomerBalance(
   customerId: string,
   orders?: any[],
-  collections?: any[]
+  collections?: any[],
+  options?: { skipRemoteSync?: boolean }
 ): { currentDue: number; dueStatus: string; customer?: Customer } {
-  const result = recalculateCustomerLedger(customerId, orders, collections, { persist: true });
+  const result = recalculateCustomerLedger(customerId, orders, collections, {
+    persist: true,
+    skipRemoteSync: options?.skipRemoteSync,
+  });
   const customers = getCustomers();
   const updatedCust = customers.find((c) => String(c.id) === String(customerId));
   dispatchGlobalStateUpdate({ customerId, type: "customer_ledger_updated" });

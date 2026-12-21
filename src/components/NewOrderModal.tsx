@@ -15,6 +15,7 @@ import {
   getCollections,
   getLocalData,
   getCustomerCurrentBalance,
+  getEffectiveSettlementDiscount,
   deduplicateOrderItems,
   getProductReservedStockMap,
   STORAGE_KEYS,
@@ -34,6 +35,7 @@ import {
   priceForTier,
 } from "@/pages/OrderCreate";
 import { supabase, type Order, type Customer, type Product } from "@/lib/supabase";
+import { isValidUuid } from "@/lib/payloadSanitizer";
 
 export interface OrderItemForm {
   _rowId?: string;
@@ -123,6 +125,15 @@ export function NewOrderModal({
   const [paymentStatusType, setPaymentStatusType] = useState<"Full Due" | "Full Paid" | "Partial Payment">("Full Due");
   const [paidAmount, setPaidAmount] = useState<number | string>(0);
   const [paymentMethod, setPaymentMethod] = useState<string>("Cash");
+  // Live DB edit baseline (reconstructed from linked collections + settlement_discount so advance is never wiped or duplicated)
+  const [editExistingCollectionCredit, setEditExistingCollectionCredit] = useState(0);
+  const [editExistingAdvanceApplied, setEditExistingAdvanceApplied] = useState(0);
+  const [paymentTouched, setPaymentTouched] = useState(false);
+  const paymentTouchedRef = useRef(false);
+  const markPaymentTouched = () => {
+    paymentTouchedRef.current = true;
+    setPaymentTouched(true);
+  };
 
   const allowedStatuses = isManagerOrAdmin
     ? orderStatuses
@@ -291,9 +302,14 @@ export function NewOrderModal({
 
   // Sync state when modal opens or target order changes
   useEffect(() => {
+    let isCancelled = false;
     if (!open) {
       prevOpenRef.current = false;
       isDirtyRef.current = false;
+      paymentTouchedRef.current = false;
+      setPaymentTouched(false);
+      setEditExistingCollectionCredit(0);
+      setEditExistingAdvanceApplied(0);
       setItems([]);
       setRowCategoryFilters({});
       return;
@@ -308,6 +324,8 @@ export function NewOrderModal({
       prevOpenRef.current = true;
       prevOrderIdRef.current = currentOrdId;
       isDirtyRef.current = false;
+      paymentTouchedRef.current = false;
+      setPaymentTouched(false);
       setRowCategoryFilters({});
 
       if (order) {
@@ -318,31 +336,90 @@ export function NewOrderModal({
         setNotes(order.notes || "");
         setOrderDiscount(Number(order.discount) || 0);
 
-        const currentPaid = Number(order.paid_amount ?? (order as any).paidAmount ?? 0);
-        const currentTotal = Number(order.total_amount ?? (order as any).total ?? 0);
-        const existingAdvApplied = Number((order as any).advance_applied || 0);
+        const currentPaid = Math.max(0, r2(Number(order.paid_amount ?? (order as any).paidAmount ?? 0)));
+        const currentTotal = Math.max(0, r2(Number(order.total_amount ?? (order as any).total ?? 0)));
+        const applyPaymentBaseline = (linkedCredit: number, explicitAdvFallback = 0, preferredMethod?: string) => {
+          const safeLinkedCredit = Math.max(0, r2(linkedCredit));
+          const reconstructedAdv =
+            safeLinkedCredit > 0 || explicitAdvFallback <= 0
+              ? Math.max(0, r2(currentPaid - safeLinkedCredit))
+              : Math.max(0, r2(explicitAdvFallback));
+          setEditExistingCollectionCredit(safeLinkedCredit);
+          setEditExistingAdvanceApplied(reconstructedAdv);
+          setUseAdvance(reconstructedAdv > 0);
+
+          if (currentPaid >= currentTotal && currentTotal > 0) {
+            setPaymentStatusType("Full Paid");
+            setPaidAmount(safeLinkedCredit);
+          } else if (currentPaid > 0) {
+            if (safeLinkedCredit <= 0 && reconstructedAdv > 0) {
+              setPaymentStatusType("Full Due");
+              setPaidAmount(0);
+            } else {
+              setPaymentStatusType("Partial Payment");
+              setPaidAmount(safeLinkedCredit);
+            }
+          } else {
+            setPaymentStatusType("Full Due");
+            setPaidAmount(0);
+          }
+          if (preferredMethod) {
+            setPaymentMethod(preferredMethod);
+          } else {
+            setPaymentMethod((order as any).payment_method || "Cash");
+          }
+        };
+
+        // Immediate baseline from local cache (including settlement_discount) while live DB fetch resolves
+        const existingAdvMeta = Math.max(0, r2(Number((order as any).advance_applied || 0)));
         const linkedColsForOrder = getCollections().filter(
           (c: any) => String(c.order_id || "").trim() === String(order.id).trim()
         );
-        const existingCashPaid =
+        const localLinkedCredit = r2(
+          linkedColsForOrder.reduce(
+            (s: number, c: any) => s + Number(c.amount || 0) + getEffectiveSettlementDiscount(c),
+            0
+          )
+        );
+        const initialLinkedCredit =
           linkedColsForOrder.length > 0
-            ? r2(linkedColsForOrder.reduce((s: number, c: any) => s + Number(c.amount || 0), 0))
-            : Math.max(0, r2(currentPaid - existingAdvApplied));
+            ? localLinkedCredit
+            : Math.max(0, r2(currentPaid - existingAdvMeta));
+        applyPaymentBaseline(
+          initialLinkedCredit,
+          existingAdvMeta,
+          (linkedColsForOrder[0] as any)?.payment_method || (order as any).payment_method || "Cash"
+        );
 
-        // CALC-06: On edit, never auto-consume external advance credit unless this order explicitly used advance
-        setUseAdvance(existingAdvApplied > 0);
-
-        if (currentPaid >= currentTotal && currentTotal > 0) {
-          setPaymentStatusType("Full Paid");
-          setPaidAmount(existingCashPaid > 0 ? existingCashPaid : currentTotal);
-        } else if (currentPaid > 0) {
-          setPaymentStatusType("Partial Payment");
-          setPaidAmount(existingCashPaid);
-        } else {
-          setPaymentStatusType("Full Due");
-          setPaidAmount(0);
+        // Authoritative live DB lookup of linked collections (accounts for settlement_discount & 0-row pure-advance orders)
+        if (isValidUuid(order.id)) {
+          Promise.resolve(
+            supabase
+              .from("collections")
+              .select("id, amount, settlement_discount, settlement_reason, notes, payment_method, order_id")
+              .eq("order_id", order.id)
+          )
+            .then(({ data: liveCols, error: liveColsErr }) => {
+              if (isCancelled || liveColsErr || !Array.isArray(liveCols)) return;
+              const liveLinkedCredit = r2(
+                liveCols.reduce(
+                  (s: number, c: any) => s + Number(c.amount || 0) + getEffectiveSettlementDiscount(c),
+                  0
+                )
+              );
+              const liveAdvApplied = Math.max(0, r2(currentPaid - liveLinkedCredit));
+              setEditExistingCollectionCredit(liveLinkedCredit);
+              setEditExistingAdvanceApplied(liveAdvApplied);
+              if (!paymentTouchedRef.current) {
+                applyPaymentBaseline(
+                  liveLinkedCredit,
+                  liveAdvApplied,
+                  (liveCols[0] as any)?.payment_method || (order as any).payment_method || "Cash"
+                );
+              }
+            })
+            .catch(() => {});
         }
-        setPaymentMethod((order as any).payment_method || "Cash");
 
         // Explicitly load editing order items directly without dropping legitimate multi-line items (CALC-16)
         const sourceItems: any[] = (order as any).items ? [...(order as any).items] : order.order_items ? [...order.order_items] : [];
@@ -381,6 +458,8 @@ export function NewOrderModal({
         setPaymentStatusType("Full Due");
         setPaidAmount(0);
         setPaymentMethod("Cash");
+        setEditExistingCollectionCredit(0);
+        setEditExistingAdvanceApplied(0);
         setUseAdvance(true);
         setItems([
           {
@@ -395,6 +474,9 @@ export function NewOrderModal({
         ]);
       }
     }
+    return () => {
+      isCancelled = true;
+    };
   }, [open, order?.id]);
 
   // Options for Searchable Customer Select (inactive customers filtered out)
@@ -457,6 +539,17 @@ export function NewOrderModal({
   const availableAdvance = customerBalance?.advanceDeposit ?? 0;
   const previousDueBalance = customerBalance?.currentDue ?? 0;
   const signedPreviousBalance = customerBalance?.balance ?? 0;
+
+  // On edit, preserve previously applied advance for this order even if later orders consumed external advance,
+  // and avoid silently pulling extra external advance during non-payment edits.
+  const effectiveAdvanceCapacity = useMemo(() => {
+    if (isEditing && order && customerId === order.customer_id) {
+      return paymentTouched
+        ? Math.max(availableAdvance, editExistingAdvanceApplied)
+        : editExistingAdvanceApplied;
+    }
+    return availableAdvance;
+  }, [isEditing, order, customerId, paymentTouched, availableAdvance, editExistingAdvanceApplied]);
 
   const [useAdvance, setUseAdvance] = useState(true);
 
@@ -688,11 +781,11 @@ export function NewOrderModal({
   const appliedAdvance = useMemo(() => {
     // CALC-19: Never apply advance credit to unconfirmed Draft or Cancelled orders
     if (status === "Draft" || status === "Cancelled") return 0;
-    if (!useAdvance || (Number(availableAdvance) || 0) <= 0) return 0;
+    if (!useAdvance || (Number(effectiveAdvanceCapacity) || 0) <= 0) return 0;
     const tot = Number(total) || 0;
-    const adv = Number(availableAdvance) || 0;
+    const adv = Number(effectiveAdvanceCapacity) || 0;
     return r2(Math.min(tot, adv));
-  }, [status, useAdvance, availableAdvance, total]);
+  }, [status, useAdvance, effectiveAdvanceCapacity, total]);
 
   const remainingAfterAdvance = useMemo(() => {
     const tot = Number(total) || 0;
@@ -803,10 +896,16 @@ export function NewOrderModal({
     const finalTotal = Math.max(0, r2(finalSubtotal - finalDiscount));
 
     // Evaluate Draft-to-Pending promotion BEFORE stock validation (CALC-01)
+    const advanceCap =
+      isEditing && order && customerId === order.customer_id
+        ? paymentTouchedRef.current
+          ? Math.max(Number(availableAdvance) || 0, editExistingAdvanceApplied)
+          : editExistingAdvanceApplied
+        : Number(availableAdvance) || 0;
     const tentativeAdv =
-      status === "Draft" || status === "Cancelled" || !useAdvance || (Number(availableAdvance) || 0) <= 0
+      status === "Draft" || status === "Cancelled" || !useAdvance || advanceCap <= 0
         ? 0
-        : r2(Math.min(finalTotal, Number(availableAdvance) || 0));
+        : r2(Math.min(finalTotal, advanceCap));
     const tentativeRemAfterAdv = Math.max(0, r2(finalTotal - tentativeAdv));
     const tentativeAdditionalCash =
       finalTotal <= 0
@@ -821,15 +920,21 @@ export function NewOrderModal({
     const finalOrderStatus = isDraftWithPayment ? "Pending" : status;
 
     const finalAppliedAdvance =
-      finalOrderStatus === "Draft" || finalOrderStatus === "Cancelled" || !useAdvance || (Number(availableAdvance) || 0) <= 0
+      finalOrderStatus === "Draft" || finalOrderStatus === "Cancelled" || !useAdvance || advanceCap <= 0
         ? 0
-        : r2(Math.min(finalTotal, Number(availableAdvance) || 0));
+        : r2(Math.min(finalTotal, advanceCap));
     const finalRemAfterAdv = Math.max(0, r2(finalTotal - finalAppliedAdvance));
     let finalAdditionalCash = 0;
     let finalPaid = 0;
     let finalDue = 0;
     if (finalTotal > 0) {
-      if (paymentStatusType === "Full Paid") {
+      if (isEditing && !paymentTouchedRef.current && order && customerId === order.customer_id && finalOrderStatus !== "Cancelled") {
+        // Non-payment edit: preserve existing recorded collection credit & advance allocation exactly (no phantom cash!)
+        const preservedCash = Math.min(finalRemAfterAdv, Math.max(0, r2(editExistingCollectionCredit)));
+        finalAdditionalCash = preservedCash;
+        finalPaid = r2(finalAppliedAdvance + finalAdditionalCash);
+        finalDue = Math.max(0, r2(finalTotal - finalPaid));
+      } else if (paymentStatusType === "Full Paid") {
         finalAdditionalCash = finalRemAfterAdv;
         finalPaid = finalTotal;
         finalDue = 0;
@@ -979,7 +1084,10 @@ export function NewOrderModal({
                 <input
                   type="checkbox"
                   checked={useAdvance}
-                  onChange={(e) => setUseAdvance(e.target.checked)}
+                  onChange={(e) => {
+                    markPaymentTouched();
+                    setUseAdvance(e.target.checked);
+                  }}
                   className="rounded border-emerald-400 text-emerald-600 focus:ring-emerald-500 h-3.5 w-3.5"
                 />
                 <span>Apply Advance</span>
@@ -1603,6 +1711,7 @@ export function NewOrderModal({
                 <Select
                   value={paymentStatusType}
                   onChange={(e) => {
+                    markPaymentTouched();
                     const val = e.target.value as "Full Due" | "Full Paid" | "Partial Payment";
                     setPaymentStatusType(val);
                     if (val === "Full Paid") {
@@ -1636,6 +1745,7 @@ export function NewOrderModal({
                       value={paidAmount === 0 ? "" : paidAmount}
                       placeholder="0.00"
                       onChange={(e) => {
+                        markPaymentTouched();
                         const val = e.target.value;
                         setPaidAmount(val === "" ? "" : Math.max(0, Number(val) || 0));
                       }}
