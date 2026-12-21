@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.13",
-  "versionCode": 133,
+  "version": "1.2.14",
+  "versionCode": 134,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• fix(orders): resolve TDZ ReferenceError in NewOrderModal for non-admin users (1401ca9)",
+  "releaseNotes": "• fix(core): resolve batch-1 order discount, advance wipe, handover lock, due sync, and Dhaka date bugs (df7f2f9)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-20T13:25:23.819Z"
+  "releasedAt": "2026-12-21T04:31:34.500Z"
 }
