@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.17",
-  "versionCode": 137,
+  "version": "1.2.18",
+  "versionCode": 138,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• fix(erp): resolve batch-4 order, payment, procurement, inventory, and report logic bugs (9f1a7ed)",
+  "releaseNotes": "• fix(final): resolve batch-5 auth, SFA, API, file export, Android, web, CI/CD, and PWA issues (50c0da1)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-23T05:35:23.913Z"
+  "releasedAt": "2026-12-23T13:46:31.682Z"
 }
