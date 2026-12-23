@@ -44,6 +44,7 @@ export interface OrderItemForm {
   product_id: string;
   quantity: number | string;
   price_tier?: string;
+  is_free?: boolean;
   unit_price: number | string;
   discount: number | string;
   subtotal: number;
@@ -74,6 +75,7 @@ export interface NewOrderModalProps {
     items: OrderItemForm[];
     advance_applied?: number;
     additional_paid?: number;
+    allow_negative_stock?: boolean;
   }) => Promise<void> | void;
   saving?: boolean;
 }
@@ -130,6 +132,9 @@ export function NewOrderModal({
   const [editExistingAdvanceApplied, setEditExistingAdvanceApplied] = useState(0);
   const [paymentTouched, setPaymentTouched] = useState(false);
   const paymentTouchedRef = useRef(false);
+  const isSubmittingRef = useRef(false);
+  const [localSubmitting, setLocalSubmitting] = useState(false);
+  const isBusy = saving || localSubmitting;
   const markPaymentTouched = () => {
     paymentTouchedRef.current = true;
     setPaymentTouched(true);
@@ -196,22 +201,55 @@ export function NewOrderModal({
     };
   }, [open]);
 
-  // Source of all available products — exclude deleted, inactive, or formula products
+  // Source of all active products for NEW line item dropdowns — exclude deleted, inactive, or formula products (INV-04)
+  const rawSourceProducts = useMemo(() => {
+    return products && products.length > 0 ? products : localProducts;
+  }, [products, localProducts]);
+
   const allProducts = useMemo(() => {
     const deletedIds = getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS);
-    const source = products && products.length > 0 ? products : localProducts;
-    return filterActiveProducts(source || [], deletedIds).filter(
+    return filterActiveProducts(rawSourceProducts || [], deletedIds).filter(
       (p) => !String(p.name || "").startsWith("=")
     );
-  }, [products, localProducts]);
+  }, [rawSourceProducts]);
+
+  // INV-04: Preserve inactive/archived products already attached to an existing historical order being edited
+  const historicalEditProductsMap = useMemo(() => {
+    const map = new Map<string, Product>();
+    if (!isEditing || !order) return map;
+    const rawById = new Map<string, Product>();
+    (rawSourceProducts || []).forEach((p) => {
+      if (p?.id) rawById.set(String(p.id), p);
+    });
+    const orderLines: any[] = (order as any).items || order.order_items || [];
+    orderLines.forEach((it: any) => {
+      const pid = String(it?.product_id || "").trim();
+      if (!pid || map.has(pid)) return;
+      const found = rawById.get(pid) || it.product;
+      if (found) {
+        map.set(pid, found as Product);
+      } else if (it.product_name) {
+        map.set(pid, {
+          id: pid,
+          name: it.product_name,
+          sku_code: it.sku_code || "",
+          unit_price: Number(it.unit_price) || 0,
+          stock_quantity: 0,
+          is_active: false,
+        } as any);
+      }
+    });
+    return map;
+  }, [isEditing, order, rawSourceProducts]);
 
   const allProductsMap = useMemo(() => {
     const map = new Map<string, Product>();
+    historicalEditProductsMap.forEach((p, id) => map.set(id, p));
     (allProducts || []).forEach((p) => {
       if (p && p.id) map.set(p.id, p);
     });
     return map;
-  }, [allProducts]);
+  }, [allProducts, historicalEditProductsMap]);
 
   // Category lookup map derived from localCategories + embedded product.category relations
   const categoryNameById = useMemo(() => {
@@ -280,12 +318,12 @@ export function NewOrderModal({
       });
   }, [allProducts, categoryNameById]);
 
-  const getProductOptionsForCategory = (selectedCatId: string): SearchableOption[] => {
+  const getProductOptionsForCategory = (selectedCatId: string, currentRowProductId?: string): SearchableOption[] => {
     const list = selectedCatId
       ? sortedProductsWithCategory.filter((entry) => entry.catId === selectedCatId)
       : sortedProductsWithCategory;
 
-    return list.map((entry) => ({
+    const options: SearchableOption[] = list.map((entry) => ({
       value: entry.product.id,
       label: selectedCatId
         ? entry.cleanName
@@ -294,6 +332,22 @@ export function NewOrderModal({
         : entry.cleanName,
       sublabel: `${entry.cleanSku} · Stock: ${entry.stock}`,
     }));
+
+    // INV-04: If editing an existing order row that references an archived/inactive product, keep ONLY that row's label visible
+    if (
+      currentRowProductId &&
+      !options.some((opt) => opt.value === currentRowProductId) &&
+      historicalEditProductsMap.has(currentRowProductId)
+    ) {
+      const archived = historicalEditProductsMap.get(currentRowProductId)!;
+      options.unshift({
+        value: archived.id,
+        label: `[Archived] ${sanitizeFormulaInput(archived.name || "Historical Product")}`,
+        sublabel: `${sanitizeFormulaInput(archived.sku_code || "")} · Inactive`,
+      });
+    }
+
+    return options;
   };
 
   const isDirtyRef = useRef(false);
@@ -429,18 +483,24 @@ export function NewOrderModal({
           setItems(
             cleanItems.map((it: any, i: number) => {
               const qty = Math.max(1, Math.round(Number(it.quantity) || 1));
-              const uPrice = Math.max(0, r2(Number(it.unit_price) || 0));
-              const disc = Math.max(0, r2(Number(it.discount) || 0));
+              const isFreeItem = Boolean(
+                it.is_free ||
+                String(it.price_tier || "").trim().toLowerCase() === "free" ||
+                String(it.price_tier || "").trim().toLowerCase() === "bonus"
+              );
+              const uPrice = isFreeItem ? 0 : Math.max(0, r2(Number(it.unit_price) || 0));
+              const disc = isFreeItem ? 0 : Math.min(uPrice, Math.max(0, r2(Number(it.discount) || 0)));
               return {
                 _rowId: it._rowId || `nom-${it.id || i}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
                 id: it.id,
                 product_id: it.product_id,
                 quantity: qty,
-                price_tier: it.price_tier || "Custom",
+                price_tier: isFreeItem ? "Free" : (it.price_tier || "Custom"),
+                is_free: isFreeItem,
                 unit_price: uPrice,
                 discount: disc,
-                // CALC-03: Unified per-unit discount formula matching updateItem & handleFormSubmit
-                subtotal: Math.max(0, r2((uPrice - disc) * qty)),
+                // CALC-03 / ORD-07: Free/bonus items keep financial subtotal 0 while deducting stock
+                subtotal: isFreeItem ? 0 : Math.max(0, r2((uPrice - disc) * qty)),
               };
             })
           );
@@ -581,7 +641,7 @@ export function NewOrderModal({
             subtotal: 0,
           };
         }
-        if (it.price_tier === "Custom") return it;
+        if (it.price_tier === "Custom" || it.price_tier === "Free" || it.is_free) return it;
         const prod = allProductsMap.get(it.product_id) || (allProducts || []).find((p) => p?.id === it.product_id);
         if (!prod) {
           return {
@@ -694,7 +754,12 @@ export function NewOrderModal({
 
           const targetTierName = formatTierLabel(current.price_tier || customerDefaultTier);
           const targetKey = normalizeTierKey(targetTierName);
-          if (current.price_tier === "Custom" && current.unit_price) {
+          if (current.is_free || targetKey === "FREE" || targetKey === "BONUS") {
+            current.price_tier = "Free";
+            current.is_free = true;
+            current.unit_price = 0;
+            current.discount = 0;
+          } else if (current.price_tier === "Custom" && current.unit_price) {
             // keep custom override
           } else if (targetKey === "DP" || !targetKey) {
             current.price_tier = "DP";
@@ -719,8 +784,14 @@ export function NewOrderModal({
         }
       } else if (field === "price_tier") {
         const cleanVal = formatTierLabel(value) || value;
-        current.price_tier = cleanVal;
-        if (!current.product_id) {
+        const isFreeSelected = normalizeTierKey(cleanVal) === "FREE" || normalizeTierKey(cleanVal) === "BONUS";
+        current.price_tier = isFreeSelected ? "Free" : cleanVal;
+        current.is_free = isFreeSelected;
+        if (isFreeSelected) {
+          current.unit_price = 0;
+          current.discount = 0;
+          current.subtotal = 0;
+        } else if (!current.product_id) {
           current.unit_price = 0;
           current.subtotal = 0;
         } else {
@@ -745,21 +816,33 @@ export function NewOrderModal({
       } else if (field === "unit_price") {
         // Direct manual override of unit price
         current.unit_price = value;
-        current.price_tier = "Custom";
+        const numP = Number(value);
+        if (Number.isFinite(numP) && numP === 0) {
+          current.price_tier = "Free";
+          current.is_free = true;
+          current.discount = 0;
+        } else {
+          current.price_tier = "Custom";
+          current.is_free = false;
+        }
       } else if (field === "quantity") {
         current.quantity = value;
       } else if (field === "discount") {
-        current.discount = value;
+        current.discount = current.is_free ? 0 : value;
       }
 
-      // Dynamically calculate line item subtotal: (Unit Price - Discount) * Quantity
+      // Dynamically calculate line item subtotal: (Unit Price - Discount) * Quantity (0 for Free/Bonus)
       if (!current.product_id) {
         current.unit_price = 0;
+        current.subtotal = 0;
+      } else if (current.is_free || String(current.price_tier || "").toLowerCase() === "free") {
+        current.unit_price = 0;
+        current.discount = 0;
         current.subtotal = 0;
       } else {
         const qty = Math.max(0, Number(current.quantity) || 0);
         const uPrice = Math.max(0, Number(current.unit_price) || 0);
-        const lineDisc = Math.max(0, Number(current.discount) || 0);
+        const lineDisc = Math.min(uPrice, Math.max(0, Number(current.discount) || 0));
         current.subtotal = Math.max(0, r2((uPrice - lineDisc) * qty));
       }
 
@@ -832,7 +915,7 @@ export function NewOrderModal({
   }, [paymentStatusType, paidAmount, total, appliedAdvance, remainingAfterAdvance]);
 
   async function handleFormSubmit() {
-    if (saving) return;
+    if (isSubmittingRef.current || saving) return;
     if (!customerId) {
       toast.error(t("selectCustomer") || "Please select a customer");
       return;
@@ -844,23 +927,27 @@ export function NewOrderModal({
     }
 
     const deletedIds = getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS);
-    const validItems = items.filter(
-      (it) => it.product_id && !deletedIds.has(it.product_id) && allProducts.some((p) => p.id === it.product_id)
-    );
+    const validItems = items.filter((it) => {
+      if (!it.product_id) return false;
+      if (allProducts.some((p) => p.id === it.product_id) && !deletedIds.has(it.product_id)) return true;
+      // INV-04: Preserve historical line item already belonging to this order during edit
+      return Boolean(isEditing && historicalEditProductsMap.has(it.product_id));
+    });
     if (validItems.length === 0) {
       toast.error(t("addItem") || "Please select valid products for all items");
       return;
     }
 
-    // Strict input validation: reject <= 0 or NaN quantities and negative/excessive discounts (CRUD-05)
+    // Strict input validation: reject <= 0 or NaN quantities and negative/excessive discounts (CRUD-05 / ORD-08)
     for (const it of validItems) {
       const rawQty = Number(it.quantity);
       if (!Number.isFinite(rawQty) || rawQty <= 0) {
         toast.error("Every line item must have a quantity greater than 0");
         return;
       }
-      const uPrice = Number(it.unit_price);
-      const disc = Number(it.discount || 0);
+      const isFreeLine = Boolean(it.is_free || String(it.price_tier || "").trim().toLowerCase() === "free");
+      const uPrice = isFreeLine ? 0 : Number(it.unit_price);
+      const disc = isFreeLine ? 0 : Number(it.discount || 0);
       if (!Number.isFinite(uPrice) || uPrice < 0) {
         toast.error("Unit price cannot be negative");
         return;
@@ -871,18 +958,25 @@ export function NewOrderModal({
       }
     }
 
-    // 1. Build sanitized line items FIRST so header totals & stock validation use the exact clamped values (CALC-16)
+    // 1. Build sanitized line items FIRST so header totals & stock validation use the exact clamped values (CALC-16 / ORD-07)
     const sanitizedItems = validItems.map((it) => {
       const qty = Math.round(Number(it.quantity));
-      const uPrice = Math.max(0, r2(Number(it.unit_price) || 0));
-      const disc = Math.max(0, r2(Number(it.discount) || 0));
+      const isFreeLine = Boolean(
+        it.is_free ||
+        String(it.price_tier || "").trim().toLowerCase() === "free" ||
+        Number(it.unit_price || 0) === 0
+      );
+      const uPrice = isFreeLine ? 0 : Math.max(0, r2(Number(it.unit_price) || 0));
+      const disc = isFreeLine ? 0 : Math.min(uPrice, Math.max(0, r2(Number(it.discount) || 0)));
       const { category: _omitCategory, ...cleanItem } = it;
       return {
         ...cleanItem,
         quantity: qty,
+        price_tier: isFreeLine ? "Free" : (cleanItem.price_tier || "DP"),
+        is_free: isFreeLine,
         unit_price: uPrice,
         discount: disc,
-        subtotal: Math.max(0, r2((uPrice - disc) * qty)),
+        subtotal: isFreeLine ? 0 : Math.max(0, r2((uPrice - disc) * qty)),
       };
     });
 
@@ -949,10 +1043,11 @@ export function NewOrderModal({
       }
     }
 
-    // 2. Aggregated real-time stock validation for active billable statuses ONLY (CALC-01 & CALC-15)
+    // 2. Aggregated real-time stock validation for active billable statuses ONLY (CALC-01, CALC-15, ORD-05, ORD-07)
     //    - Runs AFTER Draft-to-Pending promotion so promoted orders cannot bypass stock checks
-    //    - Skips Draft and Cancelled (never blocks cancelling out-of-stock orders)
-    //    - Sums duplicate product_id lines and subtracts existing Pending/Approved reserved stock
+    //    - Includes free/bonus item quantities so physical stock cannot silently go negative
+    //    - Only Super Admin may explicitly confirm an override
+    let allowNegativeStock = false;
     const isEnforcingStock = ["Pending", "Approved", "Delivered"].includes(finalOrderStatus);
     if (isEnforcingStock) {
       const productQuantities = new Map<string, number>();
@@ -962,9 +1057,10 @@ export function NewOrderModal({
 
       const reservedMap = getProductReservedStockMap(getOrders(), isEditing ? order?.id : undefined);
       const origItemsList = order ? (order.order_items || (order as any).items || []) : [];
+      const shortfalls: string[] = [];
 
       for (const [prodId, totalRequested] of productQuantities.entries()) {
-        const prod = allProducts.find((p) => p.id === prodId);
+        const prod = allProductsMap.get(prodId) || allProducts.find((p) => p.id === prodId);
         const prodName = prod?.name || "Product";
         const baseStock = Math.max(0, Number(prod?.stock_quantity ?? (prod as any)?.stock ?? 0));
         // Sum across ALL duplicate lines in the original Delivered order (not .find())
@@ -978,13 +1074,24 @@ export function NewOrderModal({
         const availableStock = Math.max(0, baseStock + origDeliveredQty - otherReserved);
 
         if (availableStock <= 0 || totalRequested > availableStock) {
-          toast.error(
-            `Insufficient available stock for ${prodName} (need ${totalRequested}, available ${availableStock}${
-              otherReserved > 0 ? `, ${otherReserved} reserved by other Pending/Approved orders` : ""
+          shortfalls.push(
+            `${prodName} (need ${totalRequested}, available ${availableStock}${
+              otherReserved > 0 ? `, ${otherReserved} reserved` : ""
             })`
           );
+        }
+      }
+
+      if (shortfalls.length > 0) {
+        if (!isAdmin) {
+          toast.error(`Insufficient available stock: ${shortfalls[0]}`);
           return;
         }
+        const confirmed = window.confirm(
+          `Super Admin Stock Override Required:\n\nInsufficient available stock for:\n- ${shortfalls.join("\n- ")}\n\nProceed anyway with Admin stock override?`
+        );
+        if (!confirmed) return;
+        allowNegativeStock = true;
       }
     }
 
@@ -995,6 +1102,8 @@ export function NewOrderModal({
         ? "Partial"
         : "Unpaid";
 
+    isSubmittingRef.current = true;
+    setLocalSubmitting(true);
     try {
       await Promise.resolve(
         onSave({
@@ -1016,11 +1125,15 @@ export function NewOrderModal({
           items: sanitizedItems,
           advance_applied: finalAppliedAdvance,
           additional_paid: finalAdditionalCash,
+          allow_negative_stock: allowNegativeStock,
         })
       );
       isDirtyRef.current = false;
     } catch (err: any) {
       toast.error(err?.message || "Failed to save order");
+    } finally {
+      isSubmittingRef.current = false;
+      setLocalSubmitting(false);
     }
   }
 
@@ -1142,7 +1255,7 @@ export function NewOrderModal({
                 items.map((it, idx) => {
                   const rowKey = it.id || it._rowId || `item-${idx}`;
                   const selectedCatId = rowCategoryFilters[rowKey] || "";
-                  const rowProductOptions = getProductOptionsForCategory(selectedCatId);
+                  const rowProductOptions = getProductOptionsForCategory(selectedCatId, it.product_id);
                   const isDraft = status === "Draft";
                   const selectedProd = allProductsMap.get(it.product_id) || (allProducts || []).find((p) => p?.id === it.product_id);
                   const baseStock = Math.max(0, Number(selectedProd?.stock_quantity ?? (selectedProd as any)?.stock ?? 0));
@@ -1316,6 +1429,7 @@ export function NewOrderModal({
                               );
                             })}
                             <option value="Custom">Custom</option>
+                            <option value="Free">{lang === "bn" ? "ফ্রি / বোনাস" : "Free / Bonus"}</option>
                           </Select>
                         </div>
                       </div>
@@ -1342,7 +1456,7 @@ export function NewOrderModal({
                             min="0"
                             value={it.discount}
                             onChange={(e) => updateItem(idx, "discount", e.target.value)}
-                            onBlur={() => updateItem(idx, "discount", Math.max(0, r2(Number(it.discount) || 0)))}
+                            onBlur={() => updateItem(idx, "discount", Math.min(Math.max(0, Number(it.unit_price) || 0), Math.max(0, r2(Number(it.discount) || 0))))}
                             className="h-10 font-mono text-right"
                           />
                         </div>
@@ -1393,7 +1507,7 @@ export function NewOrderModal({
                     items.map((it, idx) => {
                       const rowKey = it.id || it._rowId || `item-${idx}`;
                       const selectedCatId = rowCategoryFilters[rowKey] || "";
-                      const rowProductOptions = getProductOptionsForCategory(selectedCatId);
+                      const rowProductOptions = getProductOptionsForCategory(selectedCatId, it.product_id);
                       const isDraft = status === "Draft";
                       const selectedProd = allProductsMap.get(it.product_id) || (allProducts || []).find((p) => p?.id === it.product_id);
                       const baseStock = Math.max(0, Number(selectedProd?.stock_quantity ?? (selectedProd as any)?.stock ?? 0));
@@ -1548,6 +1662,7 @@ export function NewOrderModal({
                                     );
                                   })}
                                   <option value="Custom">Custom</option>
+                            <option value="Free">{lang === "bn" ? "ফ্রি / বোনাস" : "Free / Bonus"}</option>
                                 </Select>
                               );
                             })()}
@@ -1575,7 +1690,7 @@ export function NewOrderModal({
                               min="0"
                               value={it.discount}
                               onChange={(e) => updateItem(idx, "discount", e.target.value)}
-                              onBlur={() => updateItem(idx, "discount", Math.max(0, r2(Number(it.discount) || 0)))}
+                              onBlur={() => updateItem(idx, "discount", Math.min(Math.max(0, Number(it.unit_price) || 0), Math.max(0, r2(Number(it.discount) || 0))))}
                               className="h-9 max-h-9 w-full max-w-[60px] ml-auto px-1.5 md:text-[13px] font-mono text-right [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                             />
                           </TableCell>
@@ -1799,11 +1914,11 @@ export function NewOrderModal({
       </div>
 
       <div className="flex justify-end gap-2 mt-6">
-        <Button variant="outline" onClick={onClose} disabled={saving}>
+        <Button variant="outline" onClick={onClose} disabled={isBusy}>
           {t("cancel")}
         </Button>
-        <Button onClick={handleFormSubmit} disabled={saving}>
-          {saving && <Loader2 className="h-4 w-4 animate-spin mr-1.5" />}
+        <Button onClick={handleFormSubmit} disabled={isBusy}>
+          {isBusy && <Loader2 className="h-4 w-4 animate-spin mr-1.5" />}
           {isEditing ? t("updated") || "Update Order" : t("save")}
         </Button>
       </div>

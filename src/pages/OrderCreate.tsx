@@ -80,6 +80,7 @@ export interface OrderItemRow {
   product_id: string;
   quantity: number | string;
   price_tier: string;
+  is_free?: boolean;
   unit_price: number | string;
   discount: number | string;
   subtotal: number;
@@ -267,6 +268,8 @@ export function OrderCreate() {
     getLocalData<Array<{ id: string; name: string }>>(STORAGE_KEYS.CATEGORIES, []),
   );
   const [saving, setSaving] = useState(false);
+  const isSubmittingRef = useRef(false);
+  const pendingOrderIdRef = useRef<string | null>(null);
 
   // Strictly UI-only per-row category filter map (never persisted to Supabase or printed memos)
   const [rowCategoryFilters, setRowCategoryFilters] = useState<Record<string, string>>({});
@@ -614,7 +617,7 @@ export function OrderCreate() {
             subtotal: 0,
           };
         }
-        if (it.price_tier === "Custom") return it;
+        if (it.price_tier === "Custom" || it.price_tier === "Free" || it.is_free) return it;
         const prod = productsMap.get(it.product_id) || (products || []).find((p) => p?.id === it.product_id);
         if (!prod) {
           return {
@@ -763,7 +766,12 @@ export function OrderCreate() {
 
           const targetTierName = formatTierLabel(current.price_tier || customerDefaultTier);
           const targetKey = normalizeTierKey(targetTierName);
-          if (current.price_tier === "Custom" && current.unit_price) {
+          if (current.is_free || targetKey === "FREE" || targetKey === "BONUS") {
+            current.price_tier = "Free";
+            current.is_free = true;
+            current.unit_price = 0;
+            current.discount = 0;
+          } else if (current.price_tier === "Custom" && current.unit_price) {
             // keep custom override
           } else if (targetKey === "DP" || !targetKey) {
             current.price_tier = "DP";
@@ -788,8 +796,14 @@ export function OrderCreate() {
         }
       } else if (field === "price_tier") {
         const cleanVal = formatTierLabel(value) || value;
-        current.price_tier = cleanVal;
-        if (!current.product_id) {
+        const isFreeSelected = normalizeTierKey(cleanVal) === "FREE" || normalizeTierKey(cleanVal) === "BONUS";
+        current.price_tier = isFreeSelected ? "Free" : cleanVal;
+        current.is_free = isFreeSelected;
+        if (isFreeSelected) {
+          current.unit_price = 0;
+          current.discount = 0;
+          current.subtotal = 0;
+        } else if (!current.product_id) {
           current.unit_price = 0;
           current.subtotal = 0;
         } else {
@@ -812,21 +826,33 @@ export function OrderCreate() {
         }
       } else if (field === "unit_price") {
         current.unit_price = value;
-        current.price_tier = "Custom";
+        const numP = Number(value);
+        if (Number.isFinite(numP) && numP === 0) {
+          current.price_tier = "Free";
+          current.is_free = true;
+          current.discount = 0;
+        } else {
+          current.price_tier = "Custom";
+          current.is_free = false;
+        }
       } else if (field === "quantity") {
         current.quantity = value;
       } else if (field === "discount") {
-        current.discount = value;
+        current.discount = current.is_free ? 0 : value;
       }
 
-      // Dynamically calculate line item subtotal: (Unit Price - Discount) * Quantity
+      // Dynamically calculate line item subtotal: (Unit Price - Discount) * Quantity (0 for Free/Bonus)
       if (!current.product_id) {
         current.unit_price = 0;
+        current.subtotal = 0;
+      } else if (current.is_free || String(current.price_tier || "").toLowerCase() === "free") {
+        current.unit_price = 0;
+        current.discount = 0;
         current.subtotal = 0;
       } else {
         const qty = Math.max(0, Number(current.quantity) || 0);
         const uPrice = Math.max(0, Number(current.unit_price) || 0);
-        const lineDisc = Math.max(0, Number(current.discount) || 0);
+        const lineDisc = Math.min(uPrice, Math.max(0, Number(current.discount) || 0));
         current.subtotal = Math.max(0, r2((uPrice - lineDisc) * qty));
       }
 
@@ -899,7 +925,7 @@ export function OrderCreate() {
   }, [paymentStatusType, paidAmount, total, appliedAdvance, remainingAfterAdvance]);
 
   async function handleSaveOrder() {
-    if (saving) return;
+    if (isSubmittingRef.current || saving) return;
     if (!customerId) {
       toast.error("Please select a customer");
       return;
@@ -912,18 +938,19 @@ export function OrderCreate() {
 
     const deletedIds = getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS);
     const validItems = items.filter(
-      (it) => it.product_id && !deletedIds.has(it.product_id) && products.some((p) => p.id === it.product_id)
+      (it) => it.product_id && !deletedIds.has(it.product_id) && activeCleanProducts.some((p) => p.id === it.product_id)
     );
     if (validItems.length === 0) {
-      toast.error("Please add at least one valid product");
+      toast.error("Please add at least one valid active product");
       return;
     }
 
-    // Strict input validation (CRUD-05): reject <= 0 or NaN quantities & negative/excessive discounts
+    // Strict input validation (CRUD-05 / ORD-08): reject <= 0 or NaN quantities & negative/excessive discounts
     for (const it of validItems) {
       const rawQty = Number(it.quantity);
-      const uPrice = Number(it.unit_price);
-      const disc = Number(it.discount || 0);
+      const isFreeLine = Boolean(it.is_free || String(it.price_tier || "").trim().toLowerCase() === "free");
+      const uPrice = isFreeLine ? 0 : Number(it.unit_price);
+      const disc = isFreeLine ? 0 : Number(it.discount || 0);
       if (!Number.isFinite(rawQty) || rawQty <= 0) {
         toast.error("Every line item must have a quantity greater than 0");
         return;
@@ -938,14 +965,22 @@ export function OrderCreate() {
       }
     }
 
-    const orderId = generateUuid();
+    if (!pendingOrderIdRef.current) {
+      pendingOrderIdRef.current = generateUuid();
+    }
+    const orderId = pendingOrderIdRef.current;
     const nowIso = new Date().toISOString();
 
-    // 1. Build sanitized line items FIRST so header totals & stock validation use the exact clamped values (CALC-16)
+    // 1. Build sanitized line items FIRST so header totals & stock validation use the exact clamped values (CALC-16 / ORD-07)
     const sanitizedItems = validItems.map((it) => {
       const qty = Math.round(Number(it.quantity));
-      const uPrice = Math.max(0, r2(Number(it.unit_price) || 0));
-      const disc = Math.max(0, r2(Number(it.discount) || 0));
+      const isFreeLine = Boolean(
+        it.is_free ||
+        String(it.price_tier || "").trim().toLowerCase() === "free" ||
+        Number(it.unit_price || 0) === 0
+      );
+      const uPrice = isFreeLine ? 0 : Math.max(0, r2(Number(it.unit_price) || 0));
+      const disc = isFreeLine ? 0 : Math.min(uPrice, Math.max(0, r2(Number(it.discount) || 0)));
       const prod = products.find((p) => p.id === it.product_id);
       const prodCost = prod
         ? Math.max(0, r2(Number((prod as any).purchase_cost || prod.distributor_price || 0)))
@@ -960,8 +995,9 @@ export function OrderCreate() {
         quantity: qty,
         unit_price: uPrice,
         discount: disc,
-        subtotal: Math.max(0, r2((uPrice - disc) * qty)),
-        price_tier: it.price_tier || "DP",
+        subtotal: isFreeLine ? 0 : Math.max(0, r2((uPrice - disc) * qty)),
+        price_tier: isFreeLine ? "Free" : (it.price_tier || "DP"),
+        is_free: isFreeLine,
         created_at: nowIso,
         product: prod,
       };
@@ -1018,7 +1054,8 @@ export function OrderCreate() {
       }
     }
 
-    // 2. Aggregated real-time stock validation accounting for existing Pending/Approved reserved stock (CALC-01)
+    // 2. Aggregated real-time stock validation accounting for existing Pending/Approved reserved stock (CALC-01 / ORD-05 / ORD-07)
+    let allowNegativeStock = false;
     if (["Pending", "Approved", "Delivered"].includes(finalOrderStatus)) {
       const freshProducts = getProducts().length > 0 ? getProducts() : products;
       const productQuantities = new Map<string, number>();
@@ -1027,6 +1064,7 @@ export function OrderCreate() {
       }
 
       const reservedMap = getProductReservedStockMap(getOrders());
+      const shortfalls: string[] = [];
       for (const [prodId, totalRequested] of productQuantities.entries()) {
         const prod = freshProducts.find((p) => p.id === prodId) || products.find((p) => p.id === prodId);
         const prodName = prod?.name || "Product";
@@ -1035,16 +1073,28 @@ export function OrderCreate() {
         const availableStock = Math.max(0, baseStock - reservedByOthers);
 
         if (availableStock <= 0 || totalRequested > availableStock) {
-          toast.error(
-            `Insufficient available stock for ${prodName} (need ${totalRequested}, available ${availableStock}${
-              reservedByOthers > 0 ? `, ${reservedByOthers} reserved by Pending/Approved orders` : ""
+          shortfalls.push(
+            `${prodName} (need ${totalRequested}, available ${availableStock}${
+              reservedByOthers > 0 ? `, ${reservedByOthers} reserved` : ""
             })`
           );
+        }
+      }
+
+      if (shortfalls.length > 0) {
+        if (!isAdmin) {
+          toast.error(`Insufficient available stock: ${shortfalls[0]}`);
           return;
         }
+        const confirmed = window.confirm(
+          `Super Admin Stock Override Required:\n\nInsufficient available stock for:\n- ${shortfalls.join("\n- ")}\n\nProceed anyway with Admin stock override?`
+        );
+        if (!confirmed) return;
+        allowNegativeStock = true;
       }
     }
 
+    isSubmittingRef.current = true;
     setSaving(true);
     try {
       const orderNumber = generateOrderNumber();
@@ -1161,8 +1211,12 @@ export function OrderCreate() {
         p_order: {
           ...cleanOrderPayload,
           order_date: orderDateKey,
+          allow_negative_stock: allowNegativeStock,
         },
-        p_items: cleanItemsPayload,
+        p_items: cleanItemsPayload.map((it, i) => ({
+          ...it,
+          is_free: Boolean(sanitizedItems[i]?.is_free),
+        })),
         p_collection: rpcCollectionArg,
       });
 
@@ -1355,12 +1409,14 @@ export function OrderCreate() {
         }
       }
 
+      pendingOrderIdRef.current = null;
       dispatchGlobalStateUpdate({ customerId, type: "order_created" });
-      toast.success(`Order ${orderNumber} created successfully!`);
+      toast.success(`Order ${newOrderRecord.order_number || orderNumber} created successfully!`);
       navigate("/orders");
     } catch (e: any) {
       toast.error(e.message || "Failed to create order");
     } finally {
+      isSubmittingRef.current = false;
       setSaving(false);
     }
   }
@@ -1708,6 +1764,7 @@ export function OrderCreate() {
                               );
                             })}
                             <option value="Custom">Custom</option>
+                            <option value="Free">{lang === "bn" ? "ফ্রি / বোনাস" : "Free / Bonus"}</option>
                           </Select>
                         </div>
                       </div>
@@ -1734,7 +1791,7 @@ export function OrderCreate() {
                             min="0"
                             value={it.discount}
                             onChange={(e) => updateItem(idx, "discount", e.target.value)}
-                            onBlur={() => updateItem(idx, "discount", Math.max(0, r2(Number(it.discount) || 0)))}
+                            onBlur={() => updateItem(idx, "discount", Math.min(Math.max(0, Number(it.unit_price) || 0), Math.max(0, r2(Number(it.discount) || 0))))}
                             className="h-10 font-mono text-right"
                             placeholder="0"
                           />
@@ -1937,6 +1994,7 @@ export function OrderCreate() {
                                     );
                                   })}
                                   <option value="Custom">Custom</option>
+                            <option value="Free">{lang === "bn" ? "ফ্রি / বোনাস" : "Free / Bonus"}</option>
                                 </Select>
                               );
                             })()}
@@ -1963,7 +2021,7 @@ export function OrderCreate() {
                               min="0"
                               value={it.discount}
                               onChange={(e) => updateItem(idx, "discount", e.target.value)}
-                              onBlur={() => updateItem(idx, "discount", Math.max(0, r2(Number(it.discount) || 0)))}
+                              onBlur={() => updateItem(idx, "discount", Math.min(Math.max(0, Number(it.unit_price) || 0), Math.max(0, r2(Number(it.discount) || 0))))}
                               className="h-9 max-h-9 w-full max-w-[60px] ml-auto px-1.5 md:text-[13px] font-mono text-right [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                               placeholder="0"
                             />

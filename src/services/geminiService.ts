@@ -14,6 +14,7 @@ import {
   r2,
 } from "@/utils/localStore";
 import { pullFreshCloudStateToLocalStore } from "@/utils/cloudSync";
+import { getEffectiveReorderLevel, getEffectiveStockQuantity, needsStockReplenishment } from "@/utils/productUtils";
 
 /**
  * Server-side AI proxy availability check (API-01).
@@ -426,8 +427,8 @@ export async function analyzeSalesDataWithMeta(
         const name = prod?.name || it.product_name || "Hamko Cookware SKU";
         const qty = Number(it.quantity || 0);
         const subtotal = Number(it.subtotal || Number(it.unit_price || 0) * qty || 0);
-        const stock = Number(prod?.stock_quantity ?? prod?.stock ?? 0);
-        const reorderLevel = Number(prod?.reorder_level ?? prod?.minStockThreshold ?? 5);
+        const stock = getEffectiveStockQuantity(prod);
+        const reorderLevel = getEffectiveReorderLevel(prod);
         const cur = productSalesMap.get(name) || {
           name,
           qty: 0,
@@ -478,14 +479,9 @@ export async function analyzeSalesDataWithMeta(
     }, 0),
   );
 
-  // Identify low-stock products
+  // Identify low-stock products using unified ERP threshold classifier (INV-03)
   const lowStockItems = validProducts
-    .filter((p) => {
-      if (!p) return false;
-      const stock = Number(p.stock_quantity ?? p.stock ?? 0);
-      const minStock = Number(p.reorder_level ?? p.minStockThreshold ?? 5);
-      return stock <= minStock;
-    })
+    .filter((p) => Boolean(p && needsStockReplenishment(p)))
     .slice(0, 5);
 
   const sortedProducts = Array.from(productSalesMap.values()).sort((a, b) => b.revenue - a.revenue);
@@ -581,8 +577,8 @@ ${isBn ? "এখনই সম্পূর্ণ বাংলায় আপন�
         lowStockItems.length > 0
           ? lowStockItems
               .map((p) => {
-                const curr = Number(p.stock_quantity ?? p.stock ?? 0);
-                const reorder = Number(p.reorder_level ?? p.minStockThreshold ?? 5);
+                const curr = getEffectiveStockQuantity(p);
+                const reorder = getEffectiveReorderLevel(p);
                 const suggested = Math.max(20, reorder * 3 - curr);
                 return `- **${p.name}**: বর্তমান স্টক \`${toBengaliNumber(curr)} পিস\` (রিঅর্ডার লেভেল: \`${toBengaliNumber(reorder)} পিস\`) → দ্রুত **+${toBengaliNumber(suggested)} পিস** রিস্টক করার পরামর্শ দেওয়া হলো।`;
               })
@@ -644,8 +640,8 @@ ${bnRestockSection}
       lowStockItems.length > 0
         ? lowStockItems
             .map((p) => {
-              const curr = Number(p.stock_quantity ?? p.stock ?? 0);
-              const reorder = Number(p.reorder_level ?? p.minStockThreshold ?? 5);
+              const curr = getEffectiveStockQuantity(p);
+              const reorder = getEffectiveReorderLevel(p);
               const suggested = Math.max(20, reorder * 3 - curr);
               return `- **${p.name}**: Current Stock \`${curr} pcs\` (Reorder Level: \`${reorder} pcs\`) → Recommend restocking **+${suggested} pcs**.`;
             })

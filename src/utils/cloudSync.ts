@@ -278,17 +278,44 @@ export function normalizePaymentStatus(rawStatus: unknown, paidAmount: number, t
   return "Unpaid";
 }
 
+export type PaymentMethodBucket = "cash" | "mfs" | "cheque" | "bank";
+
+export function classifyPaymentMethodBucket(rawMethod: unknown): PaymentMethodBucket {
+  const lower = String(rawMethod || "").trim().toLowerCase();
+  if (!lower || lower === "cash" || lower === "cash on delivery" || lower === "cod") {
+    return "cash";
+  }
+  if (lower.includes("cheque") || lower.includes("check")) {
+    return "cheque";
+  }
+  if (
+    lower.includes("bkash") ||
+    lower.includes("b-kash") ||
+    lower.includes("nagad") ||
+    lower.includes("rocket") ||
+    lower.includes("upay") ||
+    lower.includes("mcash") ||
+    lower.includes("surecash") ||
+    lower.includes("mfs") ||
+    lower.includes("mobile")
+  ) {
+    return "mfs";
+  }
+  if (lower.includes("bank") || lower.includes("transfer") || lower.includes("eft") || lower.includes("rtgs") || lower.includes("beftn") || lower.includes("deposit")) {
+    return "bank";
+  }
+  return "cash";
+}
+
 export function normalizePaymentMethod(rawMethod: unknown): "Cash" | "Cheque" | "Bank Transfer" | "Mobile Banking" {
   const clean = String(rawMethod || "").trim();
   if (clean === "Cash" || clean === "Cheque" || clean === "Bank Transfer" || clean === "Mobile Banking") {
     return clean;
   }
-  const lower = clean.toLowerCase();
-  if (lower.includes("cheque") || lower.includes("check")) return "Cheque";
-  if (lower.includes("bank")) return "Bank Transfer";
-  if (lower.includes("mobile") || lower.includes("mfs") || lower.includes("nagad") || lower.includes("rocket") || lower.includes("upay")) {
-    return "Mobile Banking";
-  }
+  const bucket = classifyPaymentMethodBucket(clean);
+  if (bucket === "cheque") return "Cheque";
+  if (bucket === "bank") return "Bank Transfer";
+  if (bucket === "mfs") return "Mobile Banking";
   return "Cash";
 }
 

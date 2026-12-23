@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { formatBDT } from "@/lib/utils";
+import { formatBDT, getDhakaTodayDateKey, getDhakaDateKey } from "@/lib/utils";
 import { toast } from "sonner";
 import { supabase } from "@/lib/supabase";
 import { generateUuid } from "@/lib/payloadSanitizer";
@@ -67,18 +67,21 @@ export function SupplierPaymentModal({
   const [transactionId, setTransactionId] = useState<string>("");
   const [mfsProvider, setMfsProvider] = useState<string>("MFS");
 
-  const [paymentDate, setPaymentDate] = useState<string>(() =>
-    new Date().toISOString().slice(0, 10)
-  );
+  const [paymentDate, setPaymentDate] = useState<string>(() => getDhakaTodayDateKey());
   const [notes, setNotes] = useState<string>("");
+  const [allowAdvance, setAllowAdvance] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
   const isDirtyRef = useRef(false);
   const prevOpenRef = useRef(false);
+  const isSubmittingRef = useRef(false);
+  const pendingPaymentIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!open) {
       prevOpenRef.current = false;
       isDirtyRef.current = false;
+      pendingPaymentIdRef.current = null;
+      setAllowAdvance(false);
       return;
     }
     let mounted = true;
@@ -125,8 +128,9 @@ export function SupplierPaymentModal({
       setTransactionId("");
       setMfsProvider("MFS");
       setNotes("");
+      setAllowAdvance(false);
       setPaymentMode("Bank Transfer");
-      setPaymentDate(new Date().toISOString().slice(0, 10));
+      setPaymentDate(getDhakaTodayDateKey());
     }
     return () => {
       mounted = false;
@@ -148,16 +152,24 @@ export function SupplierPaymentModal({
 
   const selectedSupplier = suppliers.find((s) => s.id === supplierId);
   const currentPayable = Number(selectedSupplier?.current_payable || 0);
+  const selectedInvoice = selectedInvoiceId ? invoices.find((i) => i.id === selectedInvoiceId) : undefined;
+  const effectiveDueCap = selectedInvoice
+    ? Math.max(0, r2(Number(selectedInvoice.due_amount || 0)))
+    : Math.max(0, r2(currentPayable));
+  const numericAmount = r2(Number(amount) || 0);
+  const isOverpayment = Boolean(selectedSupplier && numericAmount > effectiveDueCap + 0.01);
+  const excessAdvanceAmount = isOverpayment ? r2(numericAmount - effectiveDueCap) : 0;
 
   function handlePayFull() {
     if (currentPayable > 0) {
       setAmount(currentPayable);
+      setAllowAdvance(false);
     }
   }
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
-    if (saving) return;
+    if (isSubmittingRef.current || saving) return;
     if (!supplierId || !selectedSupplier) {
       toast.error("Please select a supplier");
       return;
@@ -166,6 +178,15 @@ export function SupplierPaymentModal({
     const payAmount = r2(Number(amount));
     if (isNaN(payAmount) || payAmount <= 0) {
       toast.error("Please enter a valid positive payment amount");
+      return;
+    }
+    // PROC-02: Prevent accidental overpayment beyond invoice due or supplier payable unless explicitly marked as Supplier Advance
+    if (isOverpayment && !allowAdvance) {
+      toast.error(
+        selectedInvoice
+          ? `Payment (${formatBDT(payAmount)}) exceeds chalan ${selectedInvoice.invoice_number} due (${formatBDT(effectiveDueCap)}). Confirm "Record excess as Supplier Advance" or lower the amount.`
+          : `Payment (${formatBDT(payAmount)}) exceeds supplier payable (${formatBDT(effectiveDueCap)}). Confirm "Record excess as Supplier Advance" to continue.`
+      );
       return;
     }
     if (paymentMode === "Cheque" && (!chequeNo.trim() || !bankName.trim())) {
@@ -177,6 +198,7 @@ export function SupplierPaymentModal({
       return;
     }
 
+    isSubmittingRef.current = true;
     setSaving(true);
     try {
       // Determine primary sequential voucher ID (PAY-XXXX)
@@ -184,21 +206,34 @@ export function SupplierPaymentModal({
         ? voucherNumber
         : getNextSupplierPaymentNumber();
 
-      // Compile any cash memo or reference into remarks if provided
+      // Compile any cash memo, MFS provider, or supplier advance note
       let finalNotes = notes.trim();
       if (paymentMode === "Cash" && referenceNo.trim()) {
         const cashRefNote = `Cash Memo / Ref: ${referenceNo.trim()}`;
         finalNotes = finalNotes ? `${finalNotes} (${cashRefNote})` : cashRefNote;
       }
+      if (paymentMode === "MFS" && mfsProvider && mfsProvider !== "MFS") {
+        const providerTag = `Provider: ${mfsProvider}`;
+        if (!finalNotes.toLowerCase().includes(mfsProvider.toLowerCase())) {
+          finalNotes = finalNotes ? `${finalNotes} (${providerTag})` : providerTag;
+        }
+      }
+      if (isOverpayment && allowAdvance && !/\[SUPPLIER_ADVANCE\]/i.test(finalNotes)) {
+        finalNotes = finalNotes ? `[SUPPLIER_ADVANCE] ${finalNotes}` : "[SUPPLIER_ADVANCE] Advance payment to supplier";
+      }
 
-      const paymentId = generateUuid();
+      if (!pendingPaymentIdRef.current) {
+        pendingPaymentIdRef.current = generateUuid();
+      }
+      const paymentId = pendingPaymentIdRef.current;
+      const normalizedPayDate = getDhakaDateKey(paymentDate) || getDhakaTodayDateKey();
       const modeLower = paymentMode.toLowerCase();
       const dbPaymentMethod =
         modeLower.includes("cheque") || modeLower.includes("check")
           ? "cheque"
           : modeLower.includes("bank")
             ? "bank"
-            : modeLower.includes("mfs") || modeLower.includes("mobile")
+            : modeLower.includes("mfs") || modeLower.includes("mobile") || modeLower.includes("bkash") || modeLower.includes("nagad")
               ? "mfs"
               : "cash";
 
@@ -220,7 +255,8 @@ export function SupplierPaymentModal({
           : null,
         invoice_id: selectedInvoiceId || null,
         chalan_id: selectedInvoiceId || null,
-        payment_date: paymentDate,
+        payment_date: normalizedPayDate,
+        allow_advance: Boolean(isOverpayment && allowAdvance),
         notes: finalNotes || null,
       };
 
@@ -264,7 +300,7 @@ export function SupplierPaymentModal({
           transaction_id: (paymentMode === "Bank Transfer" || paymentMode === "MFS")
             ? (transactionId.trim() || referenceNo.trim() || null)
             : null,
-          payment_date: paymentDate,
+          payment_date: normalizedPayDate,
           notes: finalNotes || null,
           invoice_id: selectedInvoiceId || undefined,
           chalan_id: selectedInvoiceId || undefined,
@@ -276,6 +312,7 @@ export function SupplierPaymentModal({
         }
       );
 
+      pendingPaymentIdRef.current = null;
       toast.success(
         `Payment ${finalVoucherNumber} of ${formatBDT(payAmount)} (${paymentMode}) to ${selectedSupplier.name} recorded successfully.`
       );
@@ -284,6 +321,7 @@ export function SupplierPaymentModal({
     } catch (err: any) {
       toast.error(err?.message || "Failed to record payment");
     } finally {
+      isSubmittingRef.current = false;
       setSaving(false);
     }
   }
@@ -324,10 +362,18 @@ export function SupplierPaymentModal({
           </Select>
           {selectedSupplier && (
             <div className="flex items-center justify-between text-xs bg-muted/40 p-2.5 rounded-md border mt-1">
-              <span className="text-muted-foreground">Current Outstanding Payable:</span>
+              <span className="text-muted-foreground">
+                {currentPayable < 0 ? "Supplier Advance Balance:" : "Current Outstanding Payable:"}
+              </span>
               <div className="flex items-center gap-2">
-                <span className="font-mono font-bold text-amber-600 dark:text-amber-400">
-                  {formatBDT(currentPayable)}
+                <span
+                  className={
+                    currentPayable < 0
+                      ? "font-mono font-bold text-emerald-600 dark:text-emerald-400"
+                      : "font-mono font-bold text-amber-600 dark:text-amber-400"
+                  }
+                >
+                  {currentPayable < 0 ? `Advance ${formatBDT(Math.abs(currentPayable))}` : formatBDT(currentPayable)}
                 </span>
                 {currentPayable > 0 && (
                   <button
@@ -390,6 +436,24 @@ export function SupplierPaymentModal({
             className="font-mono text-base font-semibold"
             required
           />
+          {/* PROC-02: Explicit Supplier Advance confirmation when payment exceeds due */}
+          {isOverpayment && (
+            <div className="rounded-md border border-amber-400/60 bg-amber-50 dark:bg-amber-950/30 p-2.5 text-xs text-amber-900 dark:text-amber-200 space-y-2">
+              <p className="font-medium">
+                Payment exceeds {selectedInvoice ? `chalan ${selectedInvoice.invoice_number} due` : "current supplier payable"} ({formatBDT(effectiveDueCap)}) by{" "}
+                <span className="font-mono font-bold">{formatBDT(excessAdvanceAmount)}</span>.
+              </p>
+              <label className="flex items-center gap-2 cursor-pointer font-semibold select-none">
+                <input
+                  type="checkbox"
+                  checked={allowAdvance}
+                  onChange={(e) => setAllowAdvance(e.target.checked)}
+                  className="rounded border-amber-500 h-3.5 w-3.5"
+                />
+                <span>Confirm & record excess ({formatBDT(excessAdvanceAmount)}) as Supplier Advance</span>
+              </label>
+            </div>
+          )}
         </div>
 
         {/* Payment Mode Selector: [Bank Transfer, Cash, Cheque, MFS] */}
@@ -500,6 +564,7 @@ export function SupplierPaymentModal({
                   className="text-xs"
                 >
                   <option value="MFS">MFS</option>
+                  <option value="bKash">bKash</option>
                   <option value="Nagad">Nagad</option>
                   <option value="Rocket">Rocket (DBBL)</option>
                   <option value="Upay">Upay</option>
@@ -565,7 +630,7 @@ export function SupplierPaymentModal({
           <Button type="button" variant="outline" onClick={onClose} disabled={saving}>
             Cancel
           </Button>
-          <Button type="submit" disabled={saving || !supplierId} className="gap-2">
+          <Button type="submit" disabled={saving || !supplierId || (isOverpayment && !allowAdvance)} className="gap-2">
             {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <DollarSign className="h-4 w-4" />}
             Confirm Payment
           </Button>

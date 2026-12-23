@@ -24,6 +24,7 @@ import {
   isDeleteInFlight,
 } from "@/utils/localStore";
 import { sanitizePayload, generateUuid, isValidUuid } from "@/lib/payloadSanitizer";
+import { needsStockReplenishment, getEffectiveStockQuantity } from "@/utils/productUtils";
 import { useAutoSync } from "@/hooks/useAutoSync";
 
 const typeIcons: Record<string, any> = {
@@ -173,7 +174,12 @@ export function NotificationsPage() {
       const sinceIso = new Date(Date.now() - 3600_000).toISOString();
       const [products, customers, existing] = await Promise.all([
         fetchAllPaginated<any>(
-          (from, to) => supabase.from("products").select("name, stock_quantity, reorder_level").eq("is_active", true).range(from, to),
+          (from, to) =>
+            supabase
+              .from("products")
+              .select("name, stock_quantity, reorder_level, unit_price, dealer_price, distributor_price")
+              .eq("is_active", true)
+              .range(from, to),
           { label: "Notifications low-stock products" },
         ),
         fetchAllPaginated<any>(
@@ -202,16 +208,17 @@ export function NotificationsPage() {
         ...dismissed,
       ]);
 
-      const lowStock = products.data?.filter((p) => p.stock_quantity <= p.reorder_level) ?? [];
+      const lowStock = products.data?.filter((p) => needsStockReplenishment(p)) ?? [];
       const overdue = customers.data?.filter((c) => c.due_status === "Overdue") ?? [];
 
       const toInsert: any[] = [];
       lowStock.slice(0, 5).forEach((p) => {
+        const effStock = getEffectiveStockQuantity(p);
         const titleKey = "notifications.lowStockTitle";
         const messageKey = "notifications.lowStockMsg";
-        const params = { productName: p.name, count: p.stock_quantity };
+        const params = { productName: p.name, count: effStock };
         const title = "Low Stock Alert";
-        const message = `${p.name} is below reorder level (${p.stock_quantity} units)`;
+        const message = `${p.name} is below reorder level (${effStock} units)`;
         if (!existingKeys.has(`${title}|${message}`) && !existingKeys.has(`${titleKey}|${messageKey}|${p.name}`)) {
           toInsert.push({
             user_id: profile.id,

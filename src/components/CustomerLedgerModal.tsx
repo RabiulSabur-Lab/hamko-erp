@@ -24,6 +24,7 @@ import {
   deduplicateCollections,
   isPendingOfflineRecord,
   isDeleteInFlight,
+  isExcludedOrderStatus,
   type RecalculatedLedgerEntry,
 } from "@/utils/localStore";
 import { Printer, Download, BookOpen, Calendar, ExternalLink, CreditCard, ShieldCheck } from "lucide-react";
@@ -89,25 +90,25 @@ function getCustomerOrdersAndCollections(targetCustomer: Customer | null) {
   const customerOrders: Order[] = (Array.isArray(allOrders) ? allOrders : [])
     .filter((o: Order) => !deletedOrderIds.has(o.id))
     .filter((o: Order) => {
-      // Active confirmed orders (Pending, Approved, Delivered) debit customer ledger; Draft and Cancelled are excluded
-      if (o.status === "Cancelled" || o.status === "Draft") return false;
+      // Active confirmed orders (Pending, Approved, Delivered) debit customer ledger; Draft, Cancelled & Rejected are excluded
+      if (isExcludedOrderStatus(o.status)) return false;
       const oId = String(o.customer_id || (o as any).customer?.id || "").trim();
       if (targetId) return oId === targetId;
       const oName = String(o.customer?.name || (o as any).customer_name || "").trim().toLowerCase();
       return Boolean(targetName && oName && oName === targetName);
     });
 
-  const draftOrderIds = new Set<string>();
+  const excludedOrderIds = new Set<string>();
   (Array.isArray(allOrders) ? allOrders : []).forEach((o: any) => {
-    if (o && o.status === "Draft" && o.id) draftOrderIds.add(String(o.id).trim());
+    if (o && isExcludedOrderStatus(o.status) && o.id) excludedOrderIds.add(String(o.id).trim());
   });
 
   const deletedColIds = getDeletedIds(STORAGE_KEYS.DELETED_COLLECTIONS);
   const allCollections: Collection[] = getCollections();
   const customerCollections: Collection[] = (Array.isArray(allCollections) ? allCollections : [])
     .filter((c: Collection) => !deletedColIds.has(c.id))
-    // CALC-19: Exclude collections tied to unconfirmed Draft orders symmetrically
-    .filter((c: Collection) => !c.order_id || !draftOrderIds.has(String(c.order_id).trim()))
+    // CALC-19 / RPT-01: Exclude collections tied to unconfirmed Draft / Cancelled / Rejected orders symmetrically
+    .filter((c: Collection) => !c.order_id || !excludedOrderIds.has(String(c.order_id).trim()))
     .filter((c: Collection) => {
       const cId = String(c.customer_id || (c as any).customer?.id || "").trim();
       if (targetId) return cId === targetId;

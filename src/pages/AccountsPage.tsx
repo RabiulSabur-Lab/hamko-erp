@@ -80,8 +80,9 @@ import {
   isPendingOfflineRecord,
   isRpcMissingError,
   isDeleteInFlight,
+  isExcludedOrderStatus,
 } from "@/utils/localStore";
-import { normalizePaymentMethod, triggerGlobalLiveSync, clearCloudPullThrottle } from "@/utils/cloudSync";
+import { normalizePaymentMethod, classifyPaymentMethodBucket, triggerGlobalLiveSync, clearCloudPullThrottle } from "@/utils/cloudSync";
 import { CustomerLedgerModal } from "@/components/CustomerLedgerModal";
 import { OrderDetailsModal } from "@/components/OrderDetailsModal";
 import { CollectionDetailsModal } from "@/components/CollectionDetailsModal";
@@ -252,6 +253,8 @@ export function AccountsPage() {
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const loadVersionRef = useRef(0);
+  const isSubmittingRef = useRef(false);
+  const pendingColNumberRef = useRef<string | null>(null);
 
   // Tab-level date range filter states
   const [colStartDate, setColStartDate] = useState("");
@@ -605,16 +608,18 @@ export function AccountsPage() {
 
   const { dueMap, totalDue } = useMemo(() => {
     const uniqueCols = deduplicateCollections(collections);
-    const nonCancelledOrders = orders.filter((o: any) => o && o.status !== "Cancelled");
+    const nonCancelledOrders = orders.filter((o: any) => o && !isExcludedOrderStatus(o.status));
     return calculateCustomerDues(customers, nonCancelledOrders, uniqueCols);
   }, [customers, orders, collections]);
 
-  // BUG-023: Liquid account balance derived strictly from actual Cash Book entries
-  // (COLLECTIONS cash inflows and EXPENSES cash outflows).
-  // Raw order.paid_amount fields are NEVER added into liquid cash, preventing double-counting of collection receipts.
+  // BUG-023 & PAY-05: Liquid account balance derived strictly from actual Cash Book entries
+  // (COLLECTIONS cash inflows and EXPENSES cash outflows), separating Cash vs MFS vs Bank/Cheque cleanly.
   const {
     todayCollection,
     todayCollectionCount,
+    todayCashTotal,
+    todayMfsTotal,
+    todayBankChequeTotal,
     totalCollection,
     totalExpense,
     opexExpense,
@@ -627,6 +632,9 @@ export function AccountsPage() {
 
     let todayCol = 0;
     let todayColCount = 0;
+    let todayCash = 0;
+    let todayMfs = 0;
+    let todayBankChq = 0;
     let tc = 0;
     for (let i = 0; i < uniqueCols.length; i++) {
       const c = uniqueCols[i];
@@ -636,9 +644,16 @@ export function AccountsPage() {
       if (cDate === todayStr) {
         todayCol += amt;
         todayColCount++;
+        const bucket = classifyPaymentMethodBucket(c?.payment_method);
+        if (bucket === "cash") todayCash += amt;
+        else if (bucket === "mfs") todayMfs += amt;
+        else todayBankChq += amt;
       }
     }
     todayCol = r2(todayCol);
+    todayCash = r2(todayCash);
+    todayMfs = r2(todayMfs);
+    todayBankChq = r2(todayBankChq);
     tc = r2(tc);
 
     // CALC-07: Exclude non-cash Settlement Discount records from Cash outflows & Net Cash
@@ -657,6 +672,9 @@ export function AccountsPage() {
     return {
       todayCollection: todayCol,
       todayCollectionCount: todayColCount,
+      todayCashTotal: todayCash,
+      todayMfsTotal: todayMfs,
+      todayBankChequeTotal: todayBankChq,
       totalCollection: tc,
       totalExpense: te,
       opexExpense: oe,
@@ -791,6 +809,7 @@ export function AccountsPage() {
 
   function openCollection() {
     setCustomers((prev) => (prev.length > 0 ? prev : getCustomers()));
+    pendingColNumberRef.current = null;
     setDialogType("collection");
     setForm({
       customer_id: "",
@@ -801,6 +820,8 @@ export function AccountsPage() {
       branch_name: "",
       cheque_number: "",
       cheque_date: "",
+      settlement_discount: 0,
+      settlement_reason: "",
       notes: "",
       collection_date: getDhakaNowDateTimeLocal(),
     });
@@ -818,7 +839,7 @@ export function AccountsPage() {
   }
 
   async function save() {
-    if (saving) return;
+    if (isSubmittingRef.current || saving) return;
     if (dialogType === "collection") {
       if (!form.customer_id || !form.amount) { toast.error("Customer and amount required"); return; }
       const amt = r2(Number(form.amount));
@@ -839,11 +860,68 @@ export function AccountsPage() {
         return;
       }
 
+      // PAY-04: Validate Admin settlement discount if entered
+      const discAmt = isManagerOrAdmin ? r2(Number(form.settlement_discount || 0)) : 0;
+      const discReason = isManagerOrAdmin ? String(form.settlement_reason || "").trim() : "";
+      if (!Number.isFinite(discAmt) || discAmt < 0) {
+        toast.error("Settlement discount cannot be negative");
+        return;
+      }
+      if (discAmt > 0 && !discReason) {
+        toast.error("Settlement discount requires an explicit approval reason");
+        return;
+      }
+
+      const linkedOrder = form.order_id ? orders.find((o: Order) => String(o.id) === String(form.order_id)) : undefined;
+      if (linkedOrder) {
+        if (isExcludedOrderStatus(linkedOrder.status)) {
+          toast.error(`Cannot link collection to a ${linkedOrder.status} order.`);
+          return;
+        }
+        const orderRemDue = Math.max(
+          0,
+          r2(
+            Number(
+              linkedOrder.due_amount ??
+                Math.max(0, Number(linkedOrder.total_amount || 0) - Number(linkedOrder.paid_amount || 0))
+            )
+          )
+        );
+        if (r2(amt + discAmt) > orderRemDue + 0.01) {
+          toast.error(
+            `Collection (${formatBDT(r2(amt + discAmt))}) exceeds order ${linkedOrder.order_number} remaining due (${formatBDT(orderRemDue)}). Clear the order selection to record as unallocated customer advance.`
+          );
+          return;
+        }
+      }
+
+      // PAY-07: Rapid duplicate submission guard (10s window)
+      const normalizedMethodCheck = normalizePaymentMethod(form.payment_method || "Cash");
+      const nowMs = Date.now();
+      const dupCol = collections.find((c) => {
+        if (!c || String(c.customer_id) !== String(form.customer_id)) return false;
+        if (String(c.order_id || "") !== String(form.order_id || "")) return false;
+        if (Math.abs(r2(Number(c.amount || 0)) - amt) > 0.01) return false;
+        if (normalizePaymentMethod(c.payment_method) !== normalizedMethodCheck) return false;
+        const ts = new Date(c.created_at || 0).getTime();
+        return Number.isFinite(ts) && Math.abs(nowMs - ts) < 10_000;
+      });
+      if (dupCol) {
+        toast.error(
+          `Duplicate collection blocked: identical payment (${formatBDT(amt)}) was recorded seconds ago (${dupCol.collection_number || dupCol.id}).`
+        );
+        return;
+      }
+
+      isSubmittingRef.current = true;
       setSaving(true);
       try {
-        const colNum = generateCollectionNumber(collections);
+        if (!pendingColNumberRef.current) {
+          pendingColNumberRef.current = generateCollectionNumber(collections);
+        }
+        const colNum = pendingColNumberRef.current;
         const customer = customers.find((c: Customer) => c.id === form.customer_id);
-        const order = orders.find((o: Order) => o.id === form.order_id);
+        const order = linkedOrder;
         const tempId = crypto.randomUUID ? crypto.randomUUID() : `col-${Date.now()}`;
 
         // Format note with cheque details
@@ -853,15 +931,21 @@ export function AccountsPage() {
           const chequeTag = `Cheque: #${chequeNumber}${bankStr ? ` (${bankStr})` : ""}`;
           finalNotes = finalNotes ? `${chequeTag} · ${finalNotes}` : chequeTag;
         }
+        if (discAmt > 0) {
+          const discTag = `[Settlement Discount: ৳${discAmt} approved by ${profile?.full_name || "Admin"}: ${discReason}]`;
+          finalNotes = finalNotes ? `${finalNotes} · ${discTag}` : discTag;
+        }
 
         const normalizedColIso = parseDhakaDateTimeToIso(form.collection_date);
-        const normalizedMethod = normalizePaymentMethod(form.payment_method || "Cash");
+        const normalizedMethod = normalizedMethodCheck;
         const collectionPayload: Record<string, any> = {
           id: tempId,
           collection_number: colNum,
           customer_id: form.customer_id,
           order_id: form.order_id || null,
           amount: amt,
+          settlement_discount: discAmt,
+          settlement_reason: discReason || null,
           payment_method: normalizedMethod,
           collection_date: normalizedColIso,
           collected_by: profile?.id || user?.id || null,
@@ -872,6 +956,9 @@ export function AccountsPage() {
         let savedId: string | null = null;
         let rpcHandledBalances = false;
         let rpcAuthoritativeSignedDue: number | null = null;
+        let rpcOrderPaid: number | null = null;
+        let rpcOrderDue: number | null = null;
+        let rpcOrderPayStatus: string | null = null;
         let lastDbError: string | null = null;
         const colDateKey = getDhakaDateKey(normalizedColIso) || getDhakaTodayDateKey();
 
@@ -884,6 +971,8 @@ export function AccountsPage() {
           p_collection_date: colDateKey,
           p_collected_by: profile?.id || user?.id || null,
           p_notes: finalNotes || form.notes?.trim() || "",
+          p_settlement_discount: discAmt,
+          p_settlement_reason: discReason || null,
         });
         const resolvedRpcId = (rpcData as any)?.collection?.id || (rpcData as any)?.id;
         if (!rpcError && resolvedRpcId) {
@@ -891,6 +980,15 @@ export function AccountsPage() {
           rpcHandledBalances = true;
           if ((rpcData as any)?.customer_signed_due != null) {
             rpcAuthoritativeSignedDue = Number((rpcData as any).customer_signed_due);
+          }
+          if ((rpcData as any)?.order_paid_amount != null) {
+            rpcOrderPaid = Number((rpcData as any).order_paid_amount);
+          }
+          if ((rpcData as any)?.order_due_amount != null) {
+            rpcOrderDue = Number((rpcData as any).order_due_amount);
+          }
+          if ((rpcData as any)?.order_payment_status) {
+            rpcOrderPayStatus = String((rpcData as any).order_payment_status);
           }
         } else if (rpcError && !isRpcMissingError(rpcError)) {
           // NEVER fall back on network/timeout/permission errors (prevents duplicate inserts!)
@@ -922,7 +1020,7 @@ export function AccountsPage() {
         if (form.customer_id) {
           const bal = getCustomerCurrentBalance(form.customer_id, { orders, collections });
           prevDueCalc = bal.balance;
-          remDueCalc = r2(prevDueCalc - amt);
+          remDueCalc = r2(prevDueCalc - amt - discAmt);
         }
 
         const currentOfficerName = getUserName(profile?.id || user?.id, "Sales Officer");
@@ -932,6 +1030,8 @@ export function AccountsPage() {
           customer_id: form.customer_id,
           order_id: form.order_id || null,
           amount: amt,
+          settlement_discount: discAmt,
+          ...(discReason ? { settlement_reason: discReason } : {}),
           payment_method: form.payment_method || "Cash",
           collection_date: normalizedColIso,
           collected_by: profile?.id || user?.id || null,
@@ -990,12 +1090,26 @@ export function AccountsPage() {
           );
         }
 
-        // 4. If order linked, update local order state via upsert (and Supabase only when RPC did not already update atomically)
+        // 4. If order linked, hydrate local order state from authoritative RPC result (includes settlement_discount credit!)
         if (order) {
           const totalAmt = Number(order.total_amount || 0);
-          const newPaid = Math.min(totalAmt > 0 ? totalAmt : Number.MAX_SAFE_INTEGER, r2((order.paid_amount || 0) + amt));
-          const newDue = Math.max(0, r2(totalAmt - newPaid));
-          const newStatus = newDue <= 0 && totalAmt > 0 ? "Paid" : newPaid > 0 ? "Partial" : "Unpaid";
+          const totalCredit = r2(amt + discAmt);
+          const newPaid =
+            rpcHandledBalances && rpcOrderPaid != null
+              ? Math.max(0, r2(rpcOrderPaid))
+              : Math.min(totalAmt > 0 ? totalAmt : Number.MAX_SAFE_INTEGER, r2((order.paid_amount || 0) + totalCredit));
+          const newDue =
+            rpcHandledBalances && rpcOrderDue != null
+              ? Math.max(0, r2(rpcOrderDue))
+              : Math.max(0, r2(totalAmt - newPaid));
+          const newStatus =
+            rpcHandledBalances && rpcOrderPayStatus
+              ? rpcOrderPayStatus
+              : newDue <= 0.01 && totalAmt > 0
+              ? "Paid"
+              : newPaid > 0
+              ? "Partial"
+              : "Unpaid";
           const updatedOrderObj: Order = { ...order, paid_amount: newPaid, paidAmount: newPaid, due_amount: newDue, dueAmount: newDue, payment_status: newStatus as any };
           const nextOrdersList = upsertOrderInList(getOrders(), updatedOrderObj);
           saveOrders(nextOrdersList);
@@ -1011,6 +1125,7 @@ export function AccountsPage() {
           }
         }
 
+        pendingColNumberRef.current = null;
         if (secondaryErrors.length > 0) {
           toast.warning(`Collection recorded, but balance sync reported an issue (${secondaryErrors.join("; ")}).`);
         } else {
@@ -1018,19 +1133,30 @@ export function AccountsPage() {
         }
         setDialogOpen(false);
         dispatchGlobalStateUpdate({ customerId: form.customer_id, type: "collection_created" });
-      } catch (e: any) { toast.error(e.message); } finally { setSaving(false); }
+      } catch (e: any) { toast.error(e.message); } finally { isSubmittingRef.current = false; setSaving(false); }
     } else {
       if (!isManagerOrAdmin) {
         toast.error("Permission denied: Only Managers, Accountants, or Super Admins can record expenses.");
         return;
       }
-      if (!form.category || !form.amount) { toast.error("Category and amount required"); return; }
+      // PAY-10: Strict validation of category, positive amount, description, and Asia/Dhaka date key
+      if (!form.category || !(expenseCategories as readonly string[]).includes(String(form.category))) {
+        toast.error("Please select a valid expense category");
+        return;
+      }
       const amt = r2(Number(form.amount));
-      if (!Number.isFinite(amt) || amt <= 0) { toast.error("Amount must be greater than 0"); return; }
+      if (!Number.isFinite(amt) || amt <= 0) { toast.error("Expense amount must be greater than 0"); return; }
       if (!String(form.description || "").trim()) {
         toast.error("Expense description is required");
         return;
       }
+      const resolvedExpenseDate = form.expense_date ? getDhakaDateKey(form.expense_date) : getDhakaTodayDateKey();
+      if (!resolvedExpenseDate || !/^\d{4}-\d{2}-\d{2}$/.test(resolvedExpenseDate)) {
+        toast.error("Please select a valid expense date");
+        return;
+      }
+
+      isSubmittingRef.current = true;
       setSaving(true);
       try {
         // 1. Await authoritative Supabase insert FIRST before mutating local state or confirming success
@@ -1038,7 +1164,7 @@ export function AccountsPage() {
           category: form.category,
           description: form.description.trim(),
           amount: amt,
-          expense_date: form.expense_date || getDhakaTodayDateKey(),
+          expense_date: resolvedExpenseDate,
           recorded_by: profile?.id,
           notes: form.notes?.trim() || null,
         }, true);
@@ -1065,7 +1191,7 @@ export function AccountsPage() {
         setDialogOpen(false);
         window.dispatchEvent(new Event("sales_erp_storage_update"));
         dispatchGlobalStateUpdate({ type: "expense_created" });
-      } catch (e: any) { toast.error(e.message); } finally { setSaving(false); }
+      } catch (e: any) { toast.error(e.message); } finally { isSubmittingRef.current = false; setSaving(false); }
     }
   }
 
@@ -1323,6 +1449,23 @@ export function AccountsPage() {
                 ? `আজ ${toBnDigit(todayCollectionCount)}টি রিসিট আদায়`
                 : `${todayCollectionCount} ${todayCollectionCount === 1 ? "receipt" : "receipts"} today`}
             </p>
+            {todayCollection > 0 && (
+              <div className="flex items-center gap-1.5 mt-1 text-[10px] text-muted-foreground flex-wrap">
+                <span>Cash: {formatBDT(todayCashTotal, lang)}</span>
+                {todayMfsTotal > 0 && (
+                  <>
+                    <span>•</span>
+                    <span className="text-pink-600 dark:text-pink-400 font-medium">MFS: {formatBDT(todayMfsTotal, lang)}</span>
+                  </>
+                )}
+                {todayBankChequeTotal > 0 && (
+                  <>
+                    <span>•</span>
+                    <span>Bank/Chq: {formatBDT(todayBankChequeTotal, lang)}</span>
+                  </>
+                )}
+              </div>
+            )}
           </CardContent>
         </Card>
         <Card interactive>
@@ -2043,12 +2186,41 @@ export function AccountsPage() {
                 <Label>{t("orderNumber" as string) || "Order (optional)"}</Label>
                 <Select value={form.order_id} onChange={(e) => setForm({ ...form, order_id: e.target.value })}>
                   <option value="">— Link to specific order (optional) —</option>
-                  {orders.filter((o: Order) => o.customer_id === form.customer_id).map((o: Order) => (
-                    <option key={o.id} value={o.id}>
-                      {o.order_number} (Due: ৳ {Number(o.due_amount ?? 0).toLocaleString()})
-                    </option>
-                  ))}
+                  {orders
+                    .filter((o: Order) => o.customer_id === form.customer_id && !isExcludedOrderStatus(o.status))
+                    .map((o: Order) => (
+                      <option key={o.id} value={o.id}>
+                        {o.order_number} (Due: ৳ {Number(o.due_amount ?? 0).toLocaleString()})
+                      </option>
+                    ))}
                 </Select>
+                {(() => {
+                  if (!form.order_id) return null;
+                  const lo = orders.find((o: Order) => String(o.id) === String(form.order_id));
+                  if (!lo) return null;
+                  const remDue = Math.max(
+                    0,
+                    r2(Number(lo.due_amount ?? Math.max(0, Number(lo.total_amount || 0) - Number(lo.paid_amount || 0))))
+                  );
+                  const totalCredit = r2((Number(form.amount) || 0) + (isManagerOrAdmin ? Number(form.settlement_discount || 0) : 0));
+                  if (totalCredit <= remDue + 0.01) return null;
+                  return (
+                    <div className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive space-y-1.5">
+                      <p className="font-medium">
+                        Entered total ({formatBDT(totalCredit)}) exceeds invoice {lo.order_number} remaining due ({formatBDT(remDue)}).
+                      </p>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 text-xs border-destructive/40 text-destructive"
+                        onClick={() => setForm({ ...form, order_id: "" })}
+                      >
+                        Unlink Order & Record as Customer Advance
+                      </Button>
+                    </div>
+                  );
+                })()}
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5"><Label>{t("amount")}</Label><Input type="number" value={form.amount} onChange={(e) => setForm({ ...form, amount: Number(e.target.value) })} /></div>
@@ -2063,6 +2235,32 @@ export function AccountsPage() {
                   </Select>
                 </div>
               </div>
+
+              {/* PAY-04: Admin/Manager Authorized Settlement Discount */}
+              {isManagerOrAdmin && (
+                <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 space-y-2">
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div className="space-y-1">
+                      <Label className="text-xs font-medium">Settlement Discount (৳)</Label>
+                      <Input
+                        type="number"
+                        min="0"
+                        value={form.settlement_discount || ""}
+                        onChange={(e) => setForm({ ...form, settlement_discount: Math.max(0, Number(e.target.value) || 0) })}
+                        placeholder="0"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs font-medium">Discount Reason</Label>
+                      <Input
+                        value={form.settlement_reason || ""}
+                        onChange={(e) => setForm({ ...form, settlement_reason: e.target.value })}
+                        placeholder="Required if discount > 0"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Dynamic Cheque Details Section */}
               {(form.payment_method === "Cheque / Check" || form.payment_method === "Cheque") && (

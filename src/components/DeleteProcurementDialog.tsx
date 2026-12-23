@@ -6,6 +6,8 @@ import { toast } from "sonner";
 import {
   deletePurchaseInvoice,
   deleteSupplierPayment,
+  getPurchaseInvoices,
+  checkPurchaseInvoiceDeletionStockSafety,
 } from "@/utils/localStore";
 import {
   AlertTriangle,
@@ -48,8 +50,25 @@ export function DeleteProcurementDialog({
       ? "Debit Note (Purchase Return)"
       : "Payment Voucher";
 
+  // PROC-03: Check whether reversing this purchase chalan's stock would go negative because units were already sold
+  const targetInvoice =
+    item.type === "invoice"
+      ? getPurchaseInvoices().find((inv) => String(inv.id) === String(item.id))
+      : null;
+  const stockSafety =
+    item.type === "invoice"
+      ? checkPurchaseInvoiceDeletionStockSafety(targetInvoice)
+      : { safe: true, shortfalls: [] };
+
   const handleDelete = async () => {
     if (deleting) return;
+    if (item.type === "invoice" && !stockSafety.safe) {
+      const first = stockSafety.shortfalls[0];
+      toast.error(
+        `Cannot delete chalan ${item.reference}: "${first.product_name}" has only ${first.available} in stock (chalan added ${first.required}).`
+      );
+      return;
+    }
     setDeleting(true);
     try {
       const res =
@@ -111,6 +130,22 @@ export function DeleteProcurementDialog({
           </div>
         </div>
 
+        {/* PROC-03: Block deletion banner when chalan stock was already sold */}
+        {item.type === "invoice" && !stockSafety.safe && (
+          <div className="p-3 bg-destructive/10 border border-destructive/40 rounded-lg text-xs text-destructive space-y-1.5">
+            <p className="font-semibold">
+              Deletion blocked: Stock from this chalan has already been sold.
+            </p>
+            <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
+              {stockSafety.shortfalls.map((s) => (
+                <li key={s.product_id}>
+                  <span className="font-semibold">{s.product_name}</span>: current stock {s.available} &lt; chalan qty {s.required}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
         {/* Action Buttons */}
         <div className="flex items-center justify-end gap-2 pt-2 border-t">
           <Button
@@ -127,7 +162,7 @@ export function DeleteProcurementDialog({
             variant="destructive"
             size="sm"
             onClick={handleDelete}
-            disabled={deleting}
+            disabled={deleting || (item.type === "invoice" && !stockSafety.safe)}
             className="gap-1.5 bg-rose-600 hover:bg-rose-700 text-white"
           >
             {deleting ? (

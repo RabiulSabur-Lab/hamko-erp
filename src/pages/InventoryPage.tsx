@@ -13,7 +13,7 @@ import { Badge } from "@/components/ui/badge";
 import { Dialog } from "@/components/ui/dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { EmptyState } from "@/components/ui/empty";
-import { formatBDT, toBnDigit } from "@/lib/utils";
+import { formatBDT, toBnDigit, getDhakaTodayDateKey } from "@/lib/utils";
 import { exportToExcel } from "@/lib/export";
 import { Search, Download, Warehouse, Loader2, RefreshCw, AlertTriangle, PackageX, DollarSign, PackageCheck, Plus, ArrowUpDown, Clock, X } from "lucide-react";
 import { useRouter } from "@/router";
@@ -46,8 +46,8 @@ import {
 } from "@/utils/productUtils";
 import { sanitizeStockTxPayload, generateUuid } from "@/lib/payloadSanitizer";
 
-export type StockType = "Stock In" | "Stock Out" | "Damage";
-const txTypes: readonly StockType[] = ["Stock In", "Stock Out", "Damage"] as const;
+export type StockType = "Stock In" | "Stock Out" | "Adjustment" | "Damage";
+const txTypes: readonly StockType[] = ["Stock In", "Stock Out", "Adjustment", "Damage"] as const;
 
 interface PendingQtyBreakdown {
   pendingIn: number;
@@ -180,6 +180,7 @@ export function InventoryPage() {
   );
   const [dialogOpen, setDialogOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const isSubmittingRef = useRef(false);
   const [form, setForm] = useState<{
     transaction_type?: typeof txTypes[number];
     product_id?: string;
@@ -506,7 +507,7 @@ export function InventoryPage() {
   }
 
   async function save() {
-    if (saving) return;
+    if (isSubmittingRef.current || saving) return;
     if (!isSuperAdmin) {
       toast.error("Permission denied: Only administrators can record manual stock adjustments.");
       return;
@@ -521,19 +522,39 @@ export function InventoryPage() {
       toast.error(String(txType) === "Adjustment" ? "Adjusted stock cannot be negative" : "Quantity must be greater than 0");
       return;
     }
+    // INV-01: Require explicit audit reason for every manual stock adjustment
+    const cleanReason = String(form.notes || "").trim();
+    if (!cleanReason) {
+      toast.error("Audit reason / notes are required for every manual stock adjustment");
+      return;
+    }
+
     const qty = Math.round(rawQty);
     const targetProduct = products.find((p) => p.id === form.product_id);
     if (!targetProduct) return;
+
+    const curStockBefore = Math.max(0, Math.round(Number(targetProduct.stock_quantity ?? 0)));
+    if ((txType === "Stock Out" || txType === "Damage") && qty > curStockBefore) {
+      toast.error(`Insufficient stock available for ${targetProduct.name} (current ${curStockBefore}, requested ${qty})`);
+      return;
+    }
+
+    const expectedAfter =
+      txType === "Adjustment"
+        ? Math.max(0, qty)
+        : txType === "Stock In"
+        ? curStockBefore + qty
+        : Math.max(0, curStockBefore - qty);
+    const actorName = profile?.full_name || user?.email || "Admin";
+    const auditNotes = `${cleanReason} [Before: ${curStockBefore} -> After: ${expectedAfter} | By: ${actorName}]`;
+    const txDateKey = getDhakaTodayDateKey();
+
+    isSubmittingRef.current = true;
     setSaving(true);
     try {
-      const delta = txType === "Stock In" ? qty : -qty;
+      const delta = expectedAfter - curStockBefore;
       const nowIso = new Date().toISOString();
       const txId = generateUuid();
-      const curStockBefore = Math.max(0, Math.round(Number(targetProduct.stock_quantity ?? 0)));
-      if ((txType === "Stock Out" || txType === "Damage") && qty > curStockBefore) {
-        toast.error(`Insufficient stock available for ${targetProduct.name} (current ${curStockBefore}, requested ${qty})`);
-        return;
-      }
 
       // 1. Persist atomically in Supabase FIRST (RPC with FOR UPDATE lock + single fallback)
       const { data: rpcData, error: rpcErr } = await supabase.rpc("record_stock_transaction", {
@@ -545,9 +566,9 @@ export function InventoryPage() {
           from_warehouse: "Main",
           to_warehouse: "Main",
           reference: form.reference?.trim() ?? "",
-          notes: form.notes?.trim() ?? "",
+          notes: cleanReason,
           performed_by: profile?.id ?? "",
-          transaction_date: nowIso,
+          transaction_date: txDateKey,
         },
       });
 
@@ -555,6 +576,14 @@ export function InventoryPage() {
         !rpcErr && rpcData && typeof rpcData.stock_quantity === "number"
           ? Number(rpcData.stock_quantity)
           : null;
+      const serverBefore =
+        !rpcErr && rpcData && typeof rpcData.before_quantity === "number"
+          ? Number(rpcData.before_quantity)
+          : curStockBefore;
+      const serverAfter =
+        !rpcErr && rpcData && typeof rpcData.after_quantity === "number"
+          ? Number(rpcData.after_quantity)
+          : (serverStockQuantity ?? expectedAfter);
 
       if (rpcErr) {
         // NEVER fall back on network/timeout/RBAC/business errors (prevents double stock deduction/addition!)
@@ -564,7 +593,7 @@ export function InventoryPage() {
         }
 
         // Only fall back to direct table writes if RPC function is missing on this DB
-        const nextStock = String(txType) === "Adjustment" ? Math.max(0, qty) : Math.max(0, curStockBefore + delta);
+        const nextStock = expectedAfter;
         const cleanTx = sanitizeStockTxPayload({
           id: txId,
           product_id: form.product_id,
@@ -573,9 +602,9 @@ export function InventoryPage() {
           from_warehouse: "Main",
           to_warehouse: "Main",
           reference: form.reference?.trim() || null,
-          notes: form.notes?.trim() || null,
+          notes: auditNotes,
           performed_by: profile?.id ?? null,
-          transaction_date: nowIso,
+          transaction_date: txDateKey,
         }, true);
 
         const { error: insErr } = await supabase.from("stock_transactions").insert(cleanTx);
@@ -612,6 +641,7 @@ export function InventoryPage() {
       ).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
       setProducts(sorted);
 
+      const confirmedAuditNotes = `${cleanReason} [Before: ${serverBefore} -> After: ${serverAfter} | By: ${actorName}]`;
       const newTxRecord = {
         id: txId,
         product_id: form.product_id,
@@ -620,9 +650,12 @@ export function InventoryPage() {
         from_warehouse: "Main",
         to_warehouse: "Main",
         reference: form.reference?.trim() || null,
-        notes: form.notes?.trim() || null,
+        notes: confirmedAuditNotes,
         performed_by: profile?.id ?? null,
-        transaction_date: nowIso,
+        performed_by_name: actorName,
+        before_quantity: serverBefore,
+        after_quantity: serverAfter,
+        transaction_date: txDateKey,
         created_at: nowIso,
         product: targetProduct,
         _unsynced: false,
@@ -632,13 +665,14 @@ export function InventoryPage() {
       const existingTx = getLocalData<any[]>(STORAGE_KEYS.TRANSACTIONS, []);
       setLocalData(STORAGE_KEYS.TRANSACTIONS, [newTxRecord, ...(Array.isArray(existingTx) ? existingTx.filter((t) => t?.id !== txId) : [])]);
 
-      toast.success(`${txType} updated successfully`);
+      toast.success(`${txType} saved (${serverBefore} → ${serverAfter})`);
       setDialogOpen(false);
       window.dispatchEvent(new Event("sales_erp_storage_update"));
       dispatchGlobalStateUpdate({ type: "inventory_adjusted", recordId: form.product_id });
     } catch (e: any) {
       toast.error(e.message);
     } finally {
+      isSubmittingRef.current = false;
       setSaving(false);
     }
   }
@@ -1213,13 +1247,35 @@ export function InventoryPage() {
             </Select>
           </div>
           <div className="space-y-1.5">
-            <Label>{t("quantity")}</Label>
+            <Label>{form.transaction_type === "Adjustment" ? "Target Stock Quantity (Set Exact)" : t("quantity")}</Label>
             <Input
               type="number"
-              min="1"
+              min={form.transaction_type === "Adjustment" ? "0" : "1"}
               value={form.quantity}
               onChange={(e) => setForm({ ...form, quantity: Number(e.target.value) })}
             />
+            {(() => {
+              const selProd = products.find((p) => p.id === form.product_id);
+              if (!selProd) return null;
+              const beforeQty = Math.max(0, Math.round(Number(selProd.stock_quantity ?? 0)));
+              const qVal = Math.max(0, Math.round(Number(form.quantity) || 0));
+              const txT = form.transaction_type || "Stock In";
+              const afterQty =
+                txT === "Adjustment"
+                  ? qVal
+                  : txT === "Stock In"
+                  ? beforeQty + qVal
+                  : Math.max(0, beforeQty - qVal);
+              return (
+                <div className="flex items-center justify-between rounded-md border border-border/60 bg-muted/40 px-3 py-1.5 text-xs font-mono">
+                  <span className="text-muted-foreground">Audit Preview:</span>
+                  <span>
+                    Before: <strong>{beforeQty}</strong> → After:{" "}
+                    <strong className={afterQty < beforeQty ? "text-amber-600" : "text-emerald-600"}>{afterQty}</strong>
+                  </span>
+                </div>
+              );
+            })()}
           </div>
           <div className="space-y-1.5">
             <Label>{t("reference")}</Label>
@@ -1230,12 +1286,13 @@ export function InventoryPage() {
             />
           </div>
           <div className="space-y-1.5">
-            <Label>{t("notes")}</Label>
+            <Label>{t("notes")} / Reason *</Label>
             <Textarea
               value={form.notes ?? ""}
               onChange={(e) => setForm({ ...form, notes: e.target.value })}
               rows={2}
-              placeholder="Optional notes..."
+              placeholder="Required: explain reason for stock adjustment (e.g. physical audit recount, warehouse damage)..."
+              required
             />
           </div>
         </div>

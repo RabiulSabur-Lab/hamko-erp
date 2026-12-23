@@ -35,6 +35,7 @@ import {
   type HandoverRecord,
   type Collection,
 } from "@/utils/localStore";
+import { classifyPaymentMethodBucket } from "@/utils/cloudSync";
 
 const formatCurrency = (val: number) =>
   Number(val || 0).toLocaleString("en-BD", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -146,12 +147,12 @@ export function EveningHandoverModal({
 
     myTodayCollections.forEach((c) => {
       const amt = Number(c.amount) || 0;
-      const method = (c.payment_method || "").toLowerCase();
-      if (method.includes("cash")) {
+      const bucket = classifyPaymentMethodBucket(c.payment_method);
+      if (bucket === "cash") {
         cash += amt;
-      } else if (method.includes("mobile") || method.includes("mfs") || method.includes("nagad") || method.includes("rocket") || method.includes("upay")) {
+      } else if (bucket === "mfs") {
         mfs += amt;
-      } else if (method.includes("cheque") || method.includes("check")) {
+      } else if (bucket === "cheque") {
         cheque += amt;
       } else {
         bankTransfer += amt;

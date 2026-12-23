@@ -10,7 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import { Dialog } from "@/components/ui/dialog";
 import { SearchableSelect, type SearchableOption } from "@/components/SearchableSelect";
 import { formatBDT, getDhakaTodayDateKey } from "@/lib/utils";
-import { firstPositivePrice } from "@/utils/productUtils";
+import { firstPositivePrice, filterActiveProducts } from "@/utils/productUtils";
 import { useRouter } from "@/router";
 import { toast } from "sonner";
 import { supabase } from "@/lib/supabase";
@@ -57,7 +57,9 @@ export function PurchaseInvoice() {
   const { navigate } = useRouter();
 
   const [suppliers, setSuppliers] = useState<Supplier[]>(() => getSuppliers());
-  const [products, setProducts] = useState<Product[]>(() => getProducts());
+  const [products, setProducts] = useState<Product[]>(() =>
+    filterActiveProducts(getProducts(), getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS))
+  );
 
   // Form Header State
   const [supplierId, setSupplierId] = useState<string>(() => {
@@ -83,6 +85,8 @@ export function PurchaseInvoice() {
   const [newSupplierAddress, setNewSupplierAddress] = useState<string>("");
   const [creatingSupplier, setCreatingSupplier] = useState<boolean>(false);
   const fetchVersionRef = useRef(0);
+  const isSubmittingRef = useRef(false);
+  const pendingInvoiceIdRef = useRef<string | null>(null);
 
   // Line Items State
   const [items, setItems] = useState<PurchaseItemRow[]>([
@@ -126,17 +130,15 @@ export function PurchaseInvoice() {
           setSuppliers(getSuppliers());
         }
         if (!prodRes.error && Array.isArray(prodRes.data)) {
-          const filteredProds = (prodRes.data as Product[]).filter(
-            (p) => !deletedProdIds.has(String(p.id)) && p.is_active !== false
-          );
+          const filteredProds = filterActiveProducts(prodRes.data as Product[], deletedProdIds);
           setProducts(filteredProds);
         } else {
-          setProducts(getProducts());
+          setProducts(filterActiveProducts(getProducts(), deletedProdIds));
         }
       } catch {
         if (mounted && myVersion === fetchVersionRef.current) {
           setSuppliers(getSuppliers());
-          setProducts(getProducts());
+          setProducts(filterActiveProducts(getProducts(), getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS)));
         }
       }
     };
@@ -148,7 +150,7 @@ export function PurchaseInvoice() {
       storageTimer = setTimeout(() => {
         if (!mounted) return;
         setSuppliers(getSuppliers());
-        setProducts(getProducts());
+        setProducts(filterActiveProducts(getProducts(), getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS)));
       }, 450);
     };
 
@@ -167,10 +169,10 @@ export function PurchaseInvoice() {
     return suppliers.find((s) => s.id === supplierId);
   }, [suppliers, supplierId]);
 
-  // Searchable Product Options
+  // Searchable Product Options (INV-04: strictly exclude soft-deleted / inactive products)
   const productOptions: SearchableOption[] = useMemo(() => {
-    return [...products]
-      .filter((p) => p.is_active !== false)
+    const deletedProdIds = getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS);
+    return filterActiveProducts(products, deletedProdIds)
       .sort((a, b) => (a.name || "").localeCompare(b.name || ""))
       .map((p) => {
         const catName = p.category?.name || "";
@@ -320,7 +322,7 @@ export function PurchaseInvoice() {
 
   // Handle Save Purchase Invoice
   async function handleSaveInvoice() {
-    if (saving) return;
+    if (isSubmittingRef.current || saving) return;
     if (!supplierId || !selectedSupplier) {
       toast.error("Please select a supplier");
       return;
@@ -336,9 +338,12 @@ export function PurchaseInvoice() {
       return;
     }
 
-    const validItems = items.filter((it) => it.product_id);
+    const activeProdIds = new Set(
+      filterActiveProducts(products, getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS)).map((p) => String(p.id))
+    );
+    const validItems = items.filter((it) => it.product_id && activeProdIds.has(String(it.product_id)));
     if (validItems.length === 0) {
-      toast.error("Please add at least one product with quantity and rate");
+      toast.error("Please add at least one active product with quantity and rate");
       return;
     }
 
@@ -362,9 +367,14 @@ export function PurchaseInvoice() {
       return;
     }
 
+    isSubmittingRef.current = true;
     setSaving(true);
     try {
-      const invoiceId = generateUuid();
+      // PROC-01: Keep stable UUID per creation attempt so retries hit server-side idempotency without duplicating stock
+      if (!pendingInvoiceIdRef.current) {
+        pendingInvoiceIdRef.current = generateUuid();
+      }
+      const invoiceId = pendingInvoiceIdRef.current;
       const lineItems: PurchaseInvoiceItem[] = validItems.map((it) => {
         const prod = products.find((p) => p.id === it.product_id);
         const qty = Math.round(Number(it.quantity));
@@ -452,7 +462,8 @@ export function PurchaseInvoice() {
       );
 
       // 3. Refresh local products state from single source of truth
-      setProducts(getProducts());
+      pendingInvoiceIdRef.current = null;
+      setProducts(filterActiveProducts(getProducts(), getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS)));
 
       toast.success(
         `Procurement Chalan ${invoiceNumber} saved! Inventory stock increased by ${totalQuantity} pcs and ${formatBDT(computedDue)} added to ${selectedSupplier.name} payable.`
@@ -462,6 +473,7 @@ export function PurchaseInvoice() {
     } catch (err: any) {
       toast.error(err?.message || "Failed to save purchase invoice");
     } finally {
+      isSubmittingRef.current = false;
       setSaving(false);
     }
   }

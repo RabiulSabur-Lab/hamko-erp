@@ -5,6 +5,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
 import { Sparkles, Mic, MicOff, Send, Loader2, Bot, Wand2, AlertCircle, CheckCircle2 } from "lucide-react";
 import { parseVoiceOrder, type ParsedVoiceItem } from "@/services/geminiService";
+import { filterActiveProducts } from "@/utils/productUtils";
+import { getDeletedIds, STORAGE_KEYS } from "@/utils/localStore";
 import { toast } from "sonner";
 
 interface SmartOrderAIModalProps {
@@ -110,7 +112,8 @@ export function SmartOrderAIModal({
     setParsedPreview(null);
 
     try {
-      const items = await parseVoiceOrder(textToParse, products);
+      const activeProducts = filterActiveProducts(products || [], getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS));
+      const items = await parseVoiceOrder(textToParse, activeProducts);
       if (items.length === 0) {
         toast.error("Could not match any products in the catalog. Please check your wording.");
         setLoading(false);

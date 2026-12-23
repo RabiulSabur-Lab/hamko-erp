@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input";
 
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
-import { formatBDT } from "@/lib/utils";
+import { formatBDT, getDhakaDateKey } from "@/lib/utils";
 import { useRouter } from "@/router";
 
 import { SupplierPaymentModal } from "@/components/SupplierPaymentModal";
@@ -321,10 +321,10 @@ export function SupplierLedger() {
       (inv) => inv.supplier_id === selectedSupplierId || matchesSupplierRecord(inv, targetSup, suppliers.length)
     );
     if (startDate) {
-      list = list.filter((inv) => (inv.invoice_date || inv.created_at.slice(0, 10)) >= startDate);
+      list = list.filter((inv) => getDhakaDateKey(inv.invoice_date || inv.created_at) >= startDate);
     }
     if (endDate) {
-      list = list.filter((inv) => (inv.invoice_date || inv.created_at.slice(0, 10)) <= endDate);
+      list = list.filter((inv) => getDhakaDateKey(inv.invoice_date || inv.created_at) <= endDate);
     }
     return list;
   }, [selectedSupplierId, suppliers, purchaseInvoices, startDate, endDate, dataVersion]);
@@ -370,7 +370,7 @@ export function SupplierLedger() {
     const rawList: RawEvent[] = [];
 
     invoices.forEach((inv) => {
-      const date = inv.invoice_date || (inv.created_at ? inv.created_at.slice(0, 10) : "");
+      const date = getDhakaDateKey(inv.invoice_date || inv.created_at);
       const totalQty = inv.items?.reduce((s, it) => s + Number(it.quantity || 0), 0) || 0;
       rawList.push({
         id: inv.id,
@@ -386,7 +386,7 @@ export function SupplierLedger() {
     });
 
     payments.forEach((pay) => {
-      const date = pay.payment_date || (pay.created_at ? pay.created_at.slice(0, 10) : "");
+      const date = getDhakaDateKey(pay.payment_date || pay.created_at);
       const isDebitNote =
         pay.payment_type === "Debit Note" ||
         pay.payment_mode === "Debit Note" ||

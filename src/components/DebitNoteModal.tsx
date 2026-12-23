@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { formatBDT } from "@/lib/utils";
+import { formatBDT, getDhakaTodayDateKey, getDhakaDateKey } from "@/lib/utils";
 import { toast } from "sonner";
 import { supabase } from "@/lib/supabase";
 import { generateUuid } from "@/lib/payloadSanitizer";
@@ -66,18 +66,19 @@ export function DebitNoteModal({
   const [debitNoteNumber, setDebitNoteNumber] = useState<string>("");
   const [amount, setAmount] = useState<number | string>("");
   const [reasonCategory, setReasonCategory] = useState<string>(COMMON_RETURN_REASONS[0]);
-  const [returnDate, setReturnDate] = useState<string>(() =>
-    new Date().toISOString().slice(0, 10)
-  );
+  const [returnDate, setReturnDate] = useState<string>(() => getDhakaTodayDateKey());
   const [notes, setNotes] = useState<string>("");
   const [saving, setSaving] = useState<boolean>(false);
   const isDirtyRef = useRef(false);
   const prevOpenRef = useRef(false);
+  const isSubmittingRef = useRef(false);
+  const pendingDnIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!open) {
       prevOpenRef.current = false;
       isDirtyRef.current = false;
+      pendingDnIdRef.current = null;
       return;
     }
     let mounted = true;
@@ -120,7 +121,7 @@ export function DebitNoteModal({
       setAmount("");
       setReasonCategory(COMMON_RETURN_REASONS[0]);
       setNotes("");
-      setReturnDate(new Date().toISOString().slice(0, 10));
+      setReturnDate(getDhakaTodayDateKey());
     }
     return () => {
       mounted = false;
@@ -145,7 +146,7 @@ export function DebitNoteModal({
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
-    if (saving) return;
+    if (isSubmittingRef.current || saving) return;
     if (!supplierId || !selectedSupplier) {
       toast.error("Please select a supplier");
       return;
@@ -157,6 +158,7 @@ export function DebitNoteModal({
       return;
     }
 
+    isSubmittingRef.current = true;
     setSaving(true);
     try {
       const finalDnNumber = debitNoteNumber.trim() || generateDebitNoteNumber();
@@ -166,7 +168,11 @@ export function DebitNoteModal({
       // CALC-12: Embed [DEBIT_NOTE] marker so cloud sync never converts a Debit Note into a fake Cash Expense
       const combinedNotes = /\[DEBIT_NOTE\]/i.test(baseNotes) ? baseNotes : `[DEBIT_NOTE] ${baseNotes}`;
 
-      const paymentId = generateUuid();
+      if (!pendingDnIdRef.current) {
+        pendingDnIdRef.current = generateUuid();
+      }
+      const paymentId = pendingDnIdRef.current;
+      const normalizedReturnDate = getDhakaDateKey(returnDate) || getDhakaTodayDateKey();
       const dnPayload = {
         id: paymentId,
         payment_number: finalDnNumber,
@@ -180,7 +186,7 @@ export function DebitNoteModal({
         reason: reasonCategory,
         invoice_id: selectedInvoiceId || null,
         chalan_id: selectedInvoiceId || null,
-        payment_date: returnDate,
+        payment_date: normalizedReturnDate,
         notes: combinedNotes,
       };
 
@@ -218,7 +224,7 @@ export function DebitNoteModal({
           supplier_name: selectedSupplier.name,
           amount: returnAmount,
           reference_no: finalDnNumber,
-          payment_date: returnDate,
+          payment_date: normalizedReturnDate,
           reason: reasonCategory,
           notes: combinedNotes,
           invoice_id: selectedInvoiceId || undefined,
@@ -226,6 +232,7 @@ export function DebitNoteModal({
         { skipCloudSync: rpcHandled, synced: true }
       );
 
+      pendingDnIdRef.current = null;
       toast.success(
         `Debit Note ${finalDnNumber} of ${formatBDT(returnAmount)} recorded. Amount deducted from ${selectedSupplier.name} payable.`
       );
@@ -234,6 +241,7 @@ export function DebitNoteModal({
     } catch (err: any) {
       toast.error(err?.message || "Failed to record Debit Note");
     } finally {
+      isSubmittingRef.current = false;
       setSaving(false);
     }
   }

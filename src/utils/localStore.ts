@@ -866,7 +866,7 @@ export function adjustProductStock(
     );
     let nextWhQty = hasOtherWarehouseRows ? Math.max(0, Math.round(deltaQty)) : updatedStock;
     if (invIdx >= 0) {
-      const curInvQty = Number(inventoryList[invIdx].quantity) || 0;
+      const curInvQty = Math.max(0, Math.round(Number(inventoryList[invIdx].quantity) || 0));
       nextWhQty = Math.max(0, Math.round(curInvQty + deltaQty));
       inventoryList[invIdx] = {
         ...inventoryList[invIdx],
@@ -2045,11 +2045,9 @@ export function generateReferenceId(
     });
   }
 
-  // 2. Build prefix segment
-  const now = new Date();
-  const yearStr = String(now.getFullYear());
-  const monthStr = String(now.getMonth() + 1).padStart(2, "0");
-  const dayStr = String(now.getDate()).padStart(2, "0");
+  // 2. Build prefix segment using Asia/Dhaka calendar date (prevents midnight date-shift collisions)
+  const dhakaToday = getDhakaTodayDateKey();
+  const [yearStr = "2026", monthStr = "01", dayStr = "01"] = dhakaToday.split("-");
   const dateStr = `${yearStr}${monthStr}${dayStr}`;
 
   let prefixSegment = prefix;
@@ -2118,6 +2116,11 @@ export function generateOrderNumber(
     ...options,
   });
 }
+
+/**
+ * Alias for collision-safe sales invoice / order number generation (ORD-06).
+ */
+export const generateInvoiceNumber = generateOrderNumber;
 
 export function generateCollectionNumber(
   existingCollections?: Collection[],
@@ -3304,7 +3307,15 @@ export function reconcileSupplierPaymentsWithRemote(
           ? "Cheque"
           : rawMethod.includes("bank")
           ? "Bank Transfer"
-          : rawMethod.includes("mfs") || rawMethod.includes("mobile") || rawMethod.includes("nagad")
+          : rawMethod.includes("mfs") ||
+            rawMethod.includes("mobile") ||
+            rawMethod.includes("bkash") ||
+            rawMethod.includes("b-kash") ||
+            rawMethod.includes("nagad") ||
+            rawMethod.includes("rocket") ||
+            rawMethod.includes("upay") ||
+            rawMethod.includes("mcash") ||
+            rawMethod.includes("surecash")
           ? "MFS"
           : "Cash";
 
@@ -4297,10 +4308,58 @@ export const getOrders = (): Order[] => {
 };
 
 /**
+ * Returns true if an order status represents a non-revenue / excluded state
+ * (Draft, Cancelled, Canceled, Rejected, Void, Voided).
+ */
+export function isExcludedOrderStatus(status?: unknown): boolean {
+  const s = String(status || "").trim().toLowerCase();
+  return (
+    s === "draft" ||
+    s === "cancelled" ||
+    s === "canceled" ||
+    s === "rejected" ||
+    s === "void" ||
+    s === "voided"
+  );
+}
+
+/**
+ * Enforces ORD-09 invariant on every order record:
+ * due_amount = Math.max(0, total_amount - paid_amount) (or 0 when Cancelled/Rejected),
+ * keeping paid_amount, due_amount, and payment_status mathematically synchronized.
+ */
+export function normalizeOrderPaymentFields<T extends Partial<Order>>(order: T): T {
+  if (!order || typeof order !== "object") return order;
+  const st = String((order as any).status || "").trim().toLowerCase();
+  if (st === "cancelled" || st === "canceled" || st === "rejected" || st === "void" || st === "voided") {
+    return {
+      ...order,
+      paid_amount: 0,
+      due_amount: 0,
+      payment_status: "Unpaid",
+    };
+  }
+  const total = Math.max(0, r2(Number((order as any).total_amount || 0)));
+  const rawPaid = Math.max(0, r2(Number((order as any).paid_amount || 0)));
+  const paid = total > 0 ? Math.min(total, rawPaid) : rawPaid;
+  const due = Math.max(0, r2(total - paid));
+  const paymentStatus: "Paid" | "Partial" | "Unpaid" =
+    due <= 0.01 && total > 0 ? "Paid" : paid > 0 ? "Partial" : "Unpaid";
+  return {
+    ...order,
+    total_amount: total,
+    paid_amount: paid,
+    due_amount: due,
+    payment_status: paymentStatus,
+  };
+}
+
+/**
  * Saves orders array to persistent localStore and triggers global storage synchronization.
  */
 export const saveOrders = (orders: Order[]): void => {
-  setLocalData(STORAGE_KEYS.ORDERS, orders);
+  const normalized = Array.isArray(orders) ? orders.map((o) => normalizeOrderPaymentFields(o)) : [];
+  setLocalData(STORAGE_KEYS.ORDERS, normalized);
 };
 
 /**
@@ -4311,13 +4370,13 @@ export function saveOrder(order: Order | (Partial<Order> & { id: string })): Ord
   const index = current.findIndex((o: Order) => String(o.id) === String(order.id));
   const existing = index >= 0 ? current[index] : null;
   const now = new Date().toISOString();
-  const orderToSave: Order = {
+  const orderToSave: Order = normalizeOrderPaymentFields({
     ...(existing || {}),
     ...order,
     updated_at: now,
     _modifiedAt: Date.now(),
     _unsynced: order._unsynced !== undefined ? order._unsynced : (existing?._unsynced ?? true),
-  } as Order;
+  } as Order);
 
   let updated: Order[];
   if (index >= 0) {
@@ -4761,6 +4820,56 @@ export async function deleteCollectionVerified(
     saveDeletedId(STORAGE_KEYS.DELETED_COLLECTIONS, id);
     const remaining = source.filter((c: Collection) => String(c.id) !== String(id));
     setLocalData(STORAGE_KEYS.COLLECTIONS, remaining);
+
+    // PAY-08: Restore linked order paid_amount, due_amount, and payment_status immediately
+    const linkedOrderId = String(rpcResult?.order_id || targetCol?.order_id || "").trim();
+    if (linkedOrderId) {
+      const localOrders = getOrders();
+      const targetOrdIdx = localOrders.findIndex((o: any) => String(o.id) === linkedOrderId);
+      if (targetOrdIdx >= 0) {
+        const ord = localOrders[targetOrdIdx];
+        const ordTotal = Math.max(0, r2(Number(ord.total_amount || 0)));
+        let nextPaid: number;
+        let nextDue: number;
+        let nextPayStatus: "Paid" | "Partial" | "Unpaid";
+
+        if (rpcHandledBalances && rpcResult?.order_paid_amount != null && rpcResult?.order_due_amount != null) {
+          nextPaid = Math.max(0, r2(Number(rpcResult.order_paid_amount)));
+          nextDue = Math.max(0, r2(Number(rpcResult.order_due_amount)));
+          nextPayStatus =
+            rpcResult.order_payment_status === "Paid" || rpcResult.order_payment_status === "Partial" || rpcResult.order_payment_status === "Unpaid"
+              ? rpcResult.order_payment_status
+              : nextDue <= 0.01 && ordTotal > 0
+              ? "Paid"
+              : nextPaid > 0
+              ? "Partial"
+              : "Unpaid";
+        } else {
+          const remainingLinkedSum = r2(
+            remaining
+              .filter((c: any) => String(c.order_id || "").trim() === linkedOrderId)
+              .reduce((s: number, c: any) => s + Number(c.amount || 0) + getEffectiveSettlementDiscount(c), 0)
+          );
+          const colReversal = Number(targetCol?.amount || 0) + getEffectiveSettlementDiscount(targetCol);
+          nextPaid = Math.max(0, Math.min(ordTotal, r2(Math.min(remainingLinkedSum, Math.max(0, Number(ord.paid_amount || 0) - colReversal)))));
+          if (remainingLinkedSum > nextPaid) {
+            nextPaid = Math.min(ordTotal, remainingLinkedSum);
+          }
+          nextDue = Math.max(0, r2(ordTotal - nextPaid));
+          nextPayStatus = nextDue <= 0.01 && ordTotal > 0 ? "Paid" : nextPaid > 0 ? "Partial" : "Unpaid";
+        }
+
+        const updatedOrders = [...localOrders];
+        updatedOrders[targetOrdIdx] = normalizeOrderPaymentFields({
+          ...ord,
+          paid_amount: nextPaid,
+          due_amount: nextDue,
+          payment_status: nextPayStatus,
+          updated_at: new Date().toISOString(),
+        });
+        setLocalData(STORAGE_KEYS.ORDERS, updatedOrders);
+      }
+    }
 
     const affectedCustomerId = rpcResult?.customer_id || targetCol?.customer_id;
     if (affectedCustomerId) {
@@ -5312,13 +5421,14 @@ export function calculateOrdersCogs(
   let totalItemsSold = 0;
 
   ordersList.forEach((order) => {
-    if (order.status === "Cancelled" || order.status === "Draft") return;
+    if (!order || isExcludedOrderStatus(order.status)) return;
 
-    const items = (Array.isArray(order.order_items) && order.order_items.length > 0)
+    const rawItems = (Array.isArray(order.order_items) && order.order_items.length > 0)
       ? order.order_items
       : (Array.isArray(order.items) && order.items.length > 0)
       ? order.items
       : [];
+    const items = deduplicateOrderItems(rawItems);
 
     items.forEach((item: any) => {
       const qty = Math.max(0, Number(item.quantity || 0));
@@ -5337,7 +5447,7 @@ export function calculateOrdersCogs(
 
 /**
  * Deduplicates orders by ID and order_number, excluding deleted orders.
- * By default, excludes 'Draft' and 'Cancelled' orders for revenue and ledger consistency (CRIT-001).
+ * By default, excludes 'Draft', 'Cancelled', and 'Rejected' orders for revenue and ledger consistency (CRIT-001 / RPT-01).
  */
 export function deduplicateOrders(
   orders: any[],
@@ -5354,9 +5464,14 @@ export function deduplicateOrders(
 
   for (const o of orders) {
     if (!o || deletedOrderIds.has(o.id)) continue;
-    const st = String(o.status || "").trim();
-    if (shouldExcludeCancelled && st === "Cancelled") continue;
-    if (shouldExcludeDrafts && st === "Draft") continue;
+    const st = String(o.status || "").trim().toLowerCase();
+    if (
+      shouldExcludeCancelled &&
+      (st === "cancelled" || st === "canceled" || st === "rejected" || st === "void" || st === "voided")
+    ) {
+      continue;
+    }
+    if (shouldExcludeDrafts && st === "draft") continue;
 
     const oId = o.id ? String(o.id).trim() : "";
     const oNum = o.order_number ? String(o.order_number).trim().toUpperCase() : "";
@@ -5383,37 +5498,29 @@ export function calculateTotalRevenue(orders: any[]): number {
 }
 
 /**
- * Calculates monthly sales revenue for non-cancelled, non-draft deduplicated orders (CRIT-001).
+ * Calculates monthly sales revenue for non-cancelled, non-draft deduplicated orders using Asia/Dhaka dates (RPT-02).
  */
 export function calculateMonthlySales(orders: any[], monthPrefix?: string): number {
   if (!Array.isArray(orders)) return 0;
-  const now = new Date();
-  const pad = (n: number) => String(n).padStart(2, "0");
-  const prefix = monthPrefix || `${now.getFullYear()}-${pad(now.getMonth() + 1)}`;
+  const prefix = monthPrefix || getDhakaTodayDateKey().slice(0, 7);
   const validOrders = deduplicateOrders(orders, { excludeDrafts: true, excludeCancelled: true });
   return r2(
     validOrders
-      .filter(
-        (o: any) => (o.order_date || o.created_at || "").slice(0, 7) === prefix
-      )
+      .filter((o: any) => getDhakaDateKey(o.order_date || o.created_at).slice(0, 7) === prefix)
       .reduce((s: number, o: any) => s + Number(o.total_amount || 0), 0)
   );
 }
 
 /**
- * Calculates daily sales revenue for non-cancelled, non-draft deduplicated orders (CRIT-001).
+ * Calculates daily sales revenue for non-cancelled, non-draft deduplicated orders using Asia/Dhaka dates (RPT-02).
  */
 export function calculateDailySales(orders: any[], dateStr?: string): number {
   if (!Array.isArray(orders)) return 0;
-  const now = new Date();
-  const pad = (n: number) => String(n).padStart(2, "0");
-  const target = dateStr || `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  const target = dateStr || getDhakaTodayDateKey();
   const validOrders = deduplicateOrders(orders, { excludeDrafts: true, excludeCancelled: true });
   return r2(
     validOrders
-      .filter(
-        (o: any) => (o.order_date || o.created_at || "").slice(0, 10) === target
-      )
+      .filter((o: any) => getDhakaDateKey(o.order_date || o.created_at) === target)
       .reduce((s: number, o: any) => s + Number(o.total_amount || 0), 0)
   );
 }
@@ -5483,14 +5590,18 @@ export function calculateOfficerCommissions(
     commissionRate?: number; // Default 2% (0.02)
   }
 ): OfficerCommissionDetail[] {
-  const allOrders = Array.isArray(ordersList) ? ordersList : getOrders();
+  const allOrders = deduplicateOrders(Array.isArray(ordersList) ? ordersList : getOrders(), {
+    excludeDrafts: true,
+    excludeCancelled: false,
+  });
   const rate = options?.commissionRate !== undefined ? options.commissionRate : 0.02;
-  const sDate = options?.startDate || "";
-  const eDate = options?.endDate || "";
+  const sDate = options?.startDate ? getDhakaDateKey(options.startDate) : "";
+  const eDate = options?.endDate ? getDhakaDateKey(options.endDate) : "";
 
   const inRange = (dStr: any) => {
     if (!dStr) return false;
-    const d = String(dStr).slice(0, 10);
+    const d = getDhakaDateKey(dStr);
+    if (!d) return false;
     if (sDate && d < sDate) return false;
     if (eDate && d > eDate) return false;
     return true;
@@ -5549,7 +5660,7 @@ export function calculateOfficerCommissions(
     const status = String(o.status || "").toLowerCase().trim();
     const totalAmt = Number(o.total_amount || 0);
 
-    if (status === "cancelled") {
+    if (status === "cancelled" || status === "canceled" || status === "rejected" || status === "void" || status === "voided") {
       data.cancelledCount += 1;
       data.cancelledSales = r2(data.cancelledSales + totalAmt);
     } else if (status === "delivered") {
@@ -5662,8 +5773,8 @@ export function calculateCustomerDues(
   const seenOrderNumbers = new Set<string>();
   const validOrders: any[] = [];
   for (const o of (Array.isArray(allOrders) ? allOrders : [])) {
-    // Active confirmed orders (Pending, Approved, Delivered) debit customer dues; Draft and Cancelled are excluded
-    if (!o || deletedOrderIds.has(o.id) || o.status === "Cancelled" || o.status === "Draft") continue;
+    // Active confirmed orders (Pending, Approved, Delivered) debit customer dues; Draft, Cancelled & Rejected are excluded
+    if (!o || deletedOrderIds.has(o.id) || isExcludedOrderStatus(o.status)) continue;
     const oId = o.id ? String(o.id).trim() : "";
     const oNum = o.order_number ? String(o.order_number).trim().toUpperCase() : "";
     if (oId && seenOrderIds.has(oId)) continue;
@@ -5673,11 +5784,11 @@ export function calculateCustomerDues(
     validOrders.push(o);
   }
 
-  // CRIT-003: Collect Draft order IDs so unconfirmed draft order collections do not offset customer dues asymmetrically
-  const draftOrderIds = new Set<string>();
+  // CRIT-003 / RPT-01: Collect Draft/Cancelled/Rejected order IDs so unconfirmed or void order collections do not offset customer dues asymmetrically
+  const excludedOrderIds = new Set<string>();
   for (const o of (Array.isArray(allOrders) ? allOrders : [])) {
-    if (o && o.status === "Draft" && o.id) {
-      draftOrderIds.add(String(o.id).trim());
+    if (o && isExcludedOrderStatus(o.status) && o.id) {
+      excludedOrderIds.add(String(o.id).trim());
     }
   }
 
@@ -5688,8 +5799,8 @@ export function calculateCustomerDues(
 
   const colTotalsByCustId = new Map<string, number>();
   validCols.forEach((c: any) => {
-    // Guard CRIT-003: Do not credit collections tied to an unconfirmed Draft order against customer dues
-    if (c.order_id && draftOrderIds.has(String(c.order_id).trim())) {
+    // Guard CRIT-003: Do not credit collections tied to an unconfirmed Draft / Cancelled / Rejected order against customer dues
+    if (c.order_id && excludedOrderIds.has(String(c.order_id).trim())) {
       return;
     }
     // Exact cash amount collected plus any audited authorized settlement discount (column or fallback tag)
@@ -5764,6 +5875,13 @@ export interface RecalculatedLedgerEntry {
 export function formatLedgerDate(dateStr: string): string {
   if (!dateStr) return "—";
   try {
+    const dhakaKey = getDhakaDateKey(dateStr);
+    if (dhakaKey && /^\d{4}-\d{2}-\d{2}$/.test(dhakaKey)) {
+      const [yyyy, mm, dd] = dhakaKey.split("-");
+      const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+      const mIdx = Math.max(0, Math.min(11, parseInt(mm, 10) - 1));
+      return `${dd}/${months[mIdx]}/${yyyy.slice(-2)}`;
+    }
     const d = new Date(dateStr);
     if (isNaN(d.getTime())) return dateStr;
     const day = String(d.getDate()).padStart(2, "0");
@@ -5900,8 +6018,8 @@ export function getCustomerLedgerDetails(
 
   const deletedOrderIds = getDeletedIds(STORAGE_KEYS.DELETED_ORDERS);
   const customerOrders = (Array.isArray(allOrders) ? allOrders : [])
-    // Active confirmed orders (Pending, Approved, Delivered) debit customer ledger statements; Draft and Cancelled are excluded
-    .filter((o: any) => !deletedOrderIds.has(o.id) && o.status !== "Cancelled" && o.status !== "Draft")
+    // Active confirmed orders (Pending, Approved, Delivered) debit customer ledger statements; Draft, Cancelled & Rejected are excluded
+    .filter((o: any) => !deletedOrderIds.has(o.id) && !isExcludedOrderStatus(o.status))
     .filter((o: any) => {
       const oId = String(o.customer_id || o.customer?.id || "").trim();
       if (targetId) return oId === targetId;
@@ -5909,17 +6027,17 @@ export function getCustomerLedgerDetails(
       return Boolean(targetName && oName && oName === targetName);
     });
 
-  const draftLedgerOrderIds = new Set<string>();
+  const excludedLedgerOrderIds = new Set<string>();
   (Array.isArray(allOrders) ? allOrders : []).forEach((o: any) => {
-    if (o && o.status === "Draft" && o.id) {
-      draftLedgerOrderIds.add(String(o.id).trim());
+    if (o && isExcludedOrderStatus(o.status) && o.id) {
+      excludedLedgerOrderIds.add(String(o.id).trim());
     }
   });
 
   const deletedColIds = getDeletedIds(STORAGE_KEYS.DELETED_COLLECTIONS);
   const rawCustomerCollections = (Array.isArray(allCollections) ? allCollections : [])
     .filter((c: any) => !deletedColIds.has(c.id))
-    .filter((c: any) => !c.order_id || !draftLedgerOrderIds.has(String(c.order_id).trim()))
+    .filter((c: any) => !c.order_id || !excludedLedgerOrderIds.has(String(c.order_id).trim()))
     .filter((c: any) => {
       const cId = String(c.customer_id || c.customer?.id || "").trim();
       if (targetId) return cId === targetId;
@@ -6051,11 +6169,12 @@ export function getCustomerLedgerDetails(
     });
   });
 
-  // Deterministic, mathematically transitive chronological sort (Asia/Dhaka calendar day + type rank):
+  // PAY-09: Deterministic chronological sort (Asia/Dhaka calendar day + exact creation timestamp):
   // 1. Primary: Asia/Dhaka calendar date (YYYY-MM-DD) ascending
   //    (If a collection is explicitly linked to an order and backdated earlier than its order, clamp sortDay to the order's day)
-  // 2. Secondary (within same Dhaka day): Opening (0) -> Invoice (1) -> Collection/Payment/Return (2)
-  // 3. Tertiary: Creation timestamp ascending
+  // 2. Secondary (within same Dhaka day): Chronological timestamp (created_at / timestamp) ascending
+  //    (If a collection explicitly references a same-day order, guarantee it sorts right after that order even if timestamps tie)
+  // 3. Tertiary (when timestamps tie): Opening (0) -> Invoice (1) -> Collection/Payment/Return (2)
   // 4. Tiebreaker: ID ascending
   const getTypeRank = (t: string) => {
     const upper = (t || "").toUpperCase();
@@ -6065,30 +6184,37 @@ export function getCustomerLedgerDetails(
     return 3;
   };
 
-  const invoiceDayByKey = new Map<string, string>();
+  const invoiceMetaByKey = new Map<string, { day: string; timeMs: number }>();
   for (const it of rawItems) {
     if (it.type === "INVOICE") {
       const dKey = getDhakaDateKey(it.date) || "";
-      if (it.id) invoiceDayByKey.set(String(it.id), dKey);
-      if (it.ref) invoiceDayByKey.set(String(it.ref).toUpperCase(), dKey);
+      const meta = { day: dKey, timeMs: it.createdAtTimestamp || it.dateTimestamp || 0 };
+      if (it.id) invoiceMetaByKey.set(String(it.id), meta);
+      if (it.ref) invoiceMetaByKey.set(String(it.ref).toUpperCase(), meta);
     }
   }
 
   const keyedItems = rawItems.map((item) => {
     let sortDay = getDhakaDateKey(item.date) || "";
+    let sortTimeMs = item.createdAtTimestamp || item.dateTimestamp || 0;
     if ((item.type === "COLLECTION" || item.type === "PAYMENT") && item.orderId) {
-      const linkedOrdDay =
-        invoiceDayByKey.get(String(item.orderId)) ||
-        invoiceDayByKey.get(String(item.orderId).toUpperCase());
-      if (linkedOrdDay && sortDay && sortDay < linkedOrdDay) {
-        sortDay = linkedOrdDay;
+      const linkedMeta =
+        invoiceMetaByKey.get(String(item.orderId)) ||
+        invoiceMetaByKey.get(String(item.orderId).toUpperCase());
+      if (linkedMeta) {
+        if (linkedMeta.day && sortDay && sortDay < linkedMeta.day) {
+          sortDay = linkedMeta.day;
+        }
+        if (linkedMeta.day === sortDay && sortTimeMs <= linkedMeta.timeMs) {
+          sortTimeMs = linkedMeta.timeMs + 1;
+        }
       }
     }
     return {
       item,
       sortDay,
       typeRank: getTypeRank(item.type),
-      timeMs: item.createdAtTimestamp || item.dateTimestamp || 0,
+      timeMs: sortTimeMs,
     };
   });
 
@@ -6096,11 +6222,14 @@ export function getCustomerLedgerDetails(
     if (a.sortDay !== b.sortDay) {
       return a.sortDay.localeCompare(b.sortDay);
     }
-    if (a.typeRank !== b.typeRank) {
-      return a.typeRank - b.typeRank;
+    if (a.typeRank === 0 || b.typeRank === 0) {
+      if (a.typeRank !== b.typeRank) return a.typeRank - b.typeRank;
     }
     if (a.timeMs !== b.timeMs) {
       return a.timeMs - b.timeMs;
+    }
+    if (a.typeRank !== b.typeRank) {
+      return a.typeRank - b.typeRank;
     }
     return String(a.item.id || "").localeCompare(String(b.item.id || ""));
   });
@@ -6654,19 +6783,27 @@ export function sortAndCalculateCustomerLedger<T extends {
   };
 
   const sorted = [...combinedEntries].sort((a, b) => {
-    const timeA = new Date(a.date).getTime() || 0;
-    const timeB = new Date(b.date).getTime() || 0;
-    const dayA = a.date ? String(a.date).slice(0, 10) : "";
-    const dayB = b.date ? String(b.date).slice(0, 10) : "";
-
-    if (dayA && dayB && dayA !== dayB) {
-      return timeA - timeB || dayA.localeCompare(dayB);
+    const rankA = getTypeRank(a.type);
+    const rankB = getTypeRank(b.type);
+    if (rankA === 0 || rankB === 0) {
+      if (rankA !== rankB) return rankA - rankB;
     }
 
-    const rankDiff = getTypeRank(a.type) - getTypeRank(b.type);
-    if (rankDiff !== 0) return rankDiff;
+    const dayA = getDhakaDateKey(a.date) || "";
+    const dayB = getDhakaDateKey(b.date) || "";
+    if (dayA && dayB && dayA !== dayB) {
+      return dayA.localeCompare(dayB);
+    }
 
-    return (timeA - timeB) || (String(a.id || "")).localeCompare(String(b.id || ""));
+    const timeA = new Date(a.created_at || a.timestamp || a.date).getTime() || 0;
+    const timeB = new Date(b.created_at || b.timestamp || b.date).getTime() || 0;
+    if (timeA !== timeB) {
+      return timeA - timeB;
+    }
+
+    if (rankA !== rankB) return rankA - rankB;
+
+    return String(a.id || "").localeCompare(String(b.id || ""));
   });
 
   return sorted.map((entry) => {
@@ -6759,12 +6896,13 @@ export function applyAuthoritativeCustomerBalance(
  * so remote-created orders are never dropped when updating local storage.
  */
 export function upsertOrderInList(list: Order[], record: Order): Order[] {
-  const targetId = String(record.id);
+  const normalized = normalizeOrderPaymentFields(record);
+  const targetId = String(normalized.id);
   const exists = list.some((item) => String(item.id) === targetId);
   if (exists) {
-    return list.map((item) => (String(item.id) === targetId ? record : item));
+    return list.map((item) => (String(item.id) === targetId ? normalized : item));
   }
-  return [record, ...list];
+  return [normalized, ...list];
 }
 
 /**
@@ -7269,7 +7407,17 @@ export function reconstructProcurementFromCloudData(
         const mStr = modeMatch[1].trim().toLowerCase();
         if (mStr.includes("bank")) paymentMode = "Bank Transfer";
         else if (mStr.includes("cheque") || mStr.includes("check")) paymentMode = "Cheque";
-        else if (mStr.includes("mfs") || mStr.includes("mobile") || mStr.includes("nagad")) paymentMode = "MFS";
+        else if (
+          mStr.includes("mfs") ||
+          mStr.includes("mobile") ||
+          mStr.includes("bkash") ||
+          mStr.includes("b-kash") ||
+          mStr.includes("nagad") ||
+          mStr.includes("rocket") ||
+          mStr.includes("upay") ||
+          mStr.includes("mcash") ||
+          mStr.includes("surecash")
+        ) paymentMode = "MFS";
         else paymentMode = "Cash";
       }
 
@@ -7860,27 +8008,54 @@ export function savePurchaseInvoice(
   setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, [newInvoice, ...invoices]);
 
   // 2. Increment stock quantity for each line item in Product Inventory & Warehouse (Single source of truth)
+  // PROC-01: Aggregate duplicate product lines & prevent duplicate Stock In transactions for the same (reference, product_id)
   if (Array.isArray(newInvoice.items) && newInvoice.items.length > 0) {
     const existingTransactions = getLocalData<any>(STORAGE_KEYS.TRANSACTIONS, []);
     const newTransactions: any[] = [];
     const whName = (newInvoice as any).warehouse || "Main Warehouse";
+    const invRefUpper = String(newInvoice.invoice_number || "").trim().toUpperCase();
+    const txDateKey = getDhakaDateKey(newInvoice.invoice_date) || getDhakaTodayDateKey();
 
+    const aggregatedItems = new Map<string, { product_id: string; product_name: string; quantity: number; purchase_rate: number }>();
     newInvoice.items.forEach((item) => {
-      const qty = Math.max(1, Math.round(Number(item.quantity) || 1));
+      const pid = String(item.product_id || "").trim();
+      const qty = Math.max(0, Math.round(Number(item.quantity) || 0));
+      if (!pid || qty <= 0) return;
+      const prev = aggregatedItems.get(pid);
+      if (prev) {
+        prev.quantity += qty;
+      } else {
+        aggregatedItems.set(pid, {
+          product_id: pid,
+          product_name: item.product_name || "Product",
+          quantity: qty,
+          purchase_rate: Number(item.purchase_rate || 0),
+        });
+      }
+    });
 
-      // Single source of truth: adjustProductStock updates products, warehouse inventory (skip remote update when RPC already applied atomically)
-      adjustProductStock(item.product_id, qty, whName, { skipRemoteProductUpdate: skipCloud });
+    aggregatedItems.forEach((agg) => {
+      const alreadyHasStockIn = existingTransactions.some(
+        (tx: any) =>
+          String(tx?.reference || "").trim().toUpperCase() === invRefUpper &&
+          String(tx?.product_id || "").trim() === agg.product_id &&
+          String(tx?.transaction_type || "").toLowerCase() === "stock in"
+      );
+      if (alreadyHasStockIn) return;
+
+      // Single source of truth: adjustProductStock updates products & warehouse inventory (skip remote update when RPC already applied atomically)
+      adjustProductStock(agg.product_id, agg.quantity, whName, { skipRemoteProductUpdate: skipCloud });
 
       newTransactions.push({
         id: generateUuid(),
-        product_id: item.product_id,
+        product_id: agg.product_id,
         transaction_type: "Stock In",
-        quantity: qty,
+        quantity: agg.quantity,
         from_warehouse: `Supplier: ${newInvoice.supplier_name}`,
         to_warehouse: whName,
         reference: newInvoice.invoice_number,
-        notes: `Procurement Chalan ${newInvoice.invoice_number} - ${item.product_name} (${qty} pcs @ ${formatCurrency(item.purchase_rate)})`,
-        transaction_date: newInvoice.invoice_date || now,
+        notes: `Procurement Chalan ${newInvoice.invoice_number} - ${agg.product_name} (${agg.quantity} pcs @ ${formatCurrency(agg.purchase_rate)})`,
+        transaction_date: txDateKey,
         created_at: now,
         _unsynced: !isSynced,
         is_offline: !isSynced,
@@ -7888,10 +8063,12 @@ export function savePurchaseInvoice(
       });
     });
 
-    setLocalData(STORAGE_KEYS.TRANSACTIONS, [...newTransactions, ...existingTransactions], null, true, false);
+    if (newTransactions.length > 0) {
+      setLocalData(STORAGE_KEYS.TRANSACTIONS, [...newTransactions, ...existingTransactions], null, true, false);
+    }
 
     // Background sync stock transactions to Supabase (skipped when atomic RPC already inserted them)
-    if (!skipCloud) {
+    if (!skipCloud && newTransactions.length > 0) {
       try {
         const dbTxPayload = newTransactions.map((tx: any) => sanitizeStockTxPayload(tx, true));
         supabase
@@ -8047,7 +8224,7 @@ export function recordSupplierPaymentExpense(
 
   const legacyExpenseId = `exp-spay-${payment.id}`;
   const now = new Date().toISOString();
-  const dateVal = payment.payment_date || (payment.created_at ? payment.created_at.slice(0, 10) : now.slice(0, 10));
+  const dateVal = getDhakaDateKey(payment.payment_date || payment.created_at) || getDhakaTodayDateKey();
   const voucherRef = payment.payment_number || payment.reference_no || `PAY-${String(payment.id).slice(0, 6)}`;
   const supplierName = payment.supplier_name || "Supplier";
   const desc = `Supplier Payment - ${supplierName} (${voucherRef})`;
@@ -8878,8 +9055,57 @@ export function updatePurchaseInvoice(
 }
 
 /**
- * Awaited, tombstone-persisting Purchase Chalan deletion (DEL-03).
+ * PROC-03: Verifies whether reversing a purchase invoice's stock is safe
+ * (i.e. warehouse stock has not already been sold below the invoice quantity).
+ */
+export function checkPurchaseInvoiceDeletionStockSafety(invoice: PurchaseInvoice | null | undefined): {
+  safe: boolean;
+  shortfalls: Array<{ product_id: string; product_name: string; required: number; available: number }>;
+} {
+  if (!invoice || !Array.isArray(invoice.items) || invoice.items.length === 0) {
+    return { safe: true, shortfalls: [] };
+  }
+  const products = getProducts();
+  const prodById = new Map<string, any>();
+  products.forEach((p: any) => {
+    if (p?.id) prodById.set(String(p.id), p);
+  });
+
+  const qtyByProduct = new Map<string, { name: string; qty: number }>();
+  invoice.items.forEach((item: any) => {
+    const pid = String(item?.product_id || "").trim();
+    const qty = Math.max(0, Math.round(Number(item?.quantity) || 0));
+    if (!pid || qty <= 0) return;
+    const prev = qtyByProduct.get(pid);
+    if (prev) {
+      prev.qty += qty;
+    } else {
+      qtyByProduct.set(pid, { name: item?.product_name || prodById.get(pid)?.name || pid, qty });
+    }
+  });
+
+  const shortfalls: Array<{ product_id: string; product_name: string; required: number; available: number }> = [];
+  qtyByProduct.forEach((entry, pid) => {
+    const prod = prodById.get(pid);
+    if (!prod) return;
+    const available = Math.max(0, Math.round(Number(prod.stock_quantity ?? prod.stock ?? 0)));
+    if (available < entry.qty) {
+      shortfalls.push({
+        product_id: pid,
+        product_name: prod.name || entry.name,
+        required: entry.qty,
+        available,
+      });
+    }
+  });
+
+  return { safe: shortfalls.length === 0, shortfalls };
+}
+
+/**
+ * Awaited, tombstone-persisting Purchase Chalan deletion (DEL-03 / PROC-03).
  * Deletes from Supabase first (purchase_invoices, mirrored stock_transactions, linked payments & expenses),
+ * blocks deletion if stock has already been sold below the chalan quantity,
  * persists full tombstones so reconstructProcurementFromCloudData() never resurrects the chalan,
  * reverts inventory stock, and recalculates supplier balances.
  */
@@ -8910,6 +9136,15 @@ export async function deletePurchaseInvoice(invoiceId: string): Promise<{ succes
     }
 
     if (!rpcHandledCascade) {
+      // PROC-03 client fallback guard: never allow stock reversal if units were already sold
+      const stockCheck = checkPurchaseInvoiceDeletionStockSafety(invoice);
+      if (!stockCheck.safe) {
+        const first = stockCheck.shortfalls[0];
+        return {
+          success: false,
+          error: `Cannot delete chalan ${invoice.invoice_number}: stock for "${first.product_name}" is already sold below invoice quantity (current stock: ${first.available}, chalan qty: ${first.required}).`,
+        };
+      }
       if (isValidUuid(invoiceId)) {
         const { data: deletedRows, error: piErr } = await supabase
           .from("purchase_invoices")

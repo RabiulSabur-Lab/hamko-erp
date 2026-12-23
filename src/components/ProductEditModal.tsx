@@ -14,6 +14,7 @@ import {
   calculateDefaultPriceTiers,
   calculateChainedTierPrice,
   parseTierPercent,
+  getEffectiveReorderLevel,
 } from "@/utils/productUtils";
 import { toast } from "sonner";
 import { useAuth, resolveVerifiedRole } from "@/lib/auth";
@@ -598,7 +599,7 @@ export function ProductEditModal({
           purchase_cost: purchaseCost,
           cost_price: purchaseCost,
           purchase_price: purchaseCost,
-          reorder_level: Math.max(0, Math.round(Number(form.reorder_level) || 0)),
+          reorder_level: getEffectiveReorderLevel(form),
           price_tiers: cleanedTiers,
         })
       );

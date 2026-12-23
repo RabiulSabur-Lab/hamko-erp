@@ -44,6 +44,7 @@ import {
   r2,
   generateCollectionNumber,
   isRpcMissingError,
+  isExcludedOrderStatus,
 } from "@/utils/localStore";
 import { normalizePaymentMethod } from "@/utils/cloudSync";
 import {
@@ -183,6 +184,8 @@ export function CashCollectionModal({
   const isDirtyRef = useRef(false);
   const prevOpenRef = useRef(false);
   const prevCollectionIdRef = useRef<string | null | undefined>(undefined);
+  const isSubmittingRef = useRef(false);
+  const pendingColNumberRef = useRef<string | null>(null);
   const [handoverLockInfo, setHandoverLockInfo] = useState<{ locked: boolean; handoverNumber?: string }>({ locked: false });
 
   useEffect(() => {
@@ -190,6 +193,7 @@ export function CashCollectionModal({
     if (!open) {
       prevOpenRef.current = false;
       isDirtyRef.current = false;
+      pendingColNumberRef.current = null;
       setHandoverLockInfo({ locked: false });
       return;
     }
@@ -295,17 +299,44 @@ export function CashCollectionModal({
   );
   const resultingAdvanceAmount = projectedBalanceAfter < 0 ? Math.abs(projectedBalanceAfter) : 0;
 
+  // PAY-03: Check over-collection strictly against a specifically linked invoice's remaining due
+  const selectedLinkedOrder = React.useMemo(
+    () => (orderId ? allOrders.find((o: Order) => String(o.id) === String(orderId)) : undefined),
+    [orderId, allOrders]
+  );
+  const selectedOrderRemainingDue = React.useMemo(() => {
+    if (!selectedLinkedOrder) return 0;
+    const baseDue = Math.max(
+      0,
+      r2(
+        Number(
+          selectedLinkedOrder.due_amount ??
+            Math.max(0, Number(selectedLinkedOrder.total_amount || 0) - Number(selectedLinkedOrder.paid_amount || 0))
+        )
+      )
+    );
+    if (editingCollection?.id && String(editingCollection.order_id || "") === String(selectedLinkedOrder.id)) {
+      const priorSelfCredit = r2(Number(editingCollection.amount || 0) + getEffectiveSettlementDiscount(editingCollection));
+      return r2(Math.min(Number(selectedLinkedOrder.total_amount || baseDue + priorSelfCredit), baseDue + priorSelfCredit));
+    }
+    return baseDue;
+  }, [selectedLinkedOrder, editingCollection]);
+  const isOrderOverCollection = Boolean(
+    selectedLinkedOrder &&
+      numericAmount + activeSettlementDisc > selectedOrderRemainingDue + 0.01
+  );
+
   async function handleSave(e?: React.FormEvent | React.MouseEvent) {
     if (e && typeof e.preventDefault === "function") {
       e.preventDefault();
     }
-    if (saving) return;
+    if (isSubmittingRef.current || saving) return;
     if (!customerId || !amount) {
       toast.error("Customer and amount are required");
       return;
     }
     const amt = r2(Number(amount));
-    if (amt <= 0) {
+    if (!Number.isFinite(amt) || amt <= 0) {
       toast.error("Amount must be greater than 0");
       return;
     }
@@ -317,7 +348,7 @@ export function CashCollectionModal({
 
     // BUG-015: Strictly gate any manual settlement discount / waiver to Admins with explicit validation
     const discAmt = enableSettlementDiscount && isUserAdmin ? r2(Number(settlementDiscount)) : 0;
-    if (discAmt < 0) {
+    if (!Number.isFinite(discAmt) || discAmt < 0) {
       toast.error("Settlement discount cannot be negative");
       return;
     }
@@ -326,6 +357,42 @@ export function CashCollectionModal({
       return;
     }
 
+    // PAY-03: Block over-collection against a specific invoice beyond its remaining due
+    if (selectedLinkedOrder) {
+      if (isExcludedOrderStatus(selectedLinkedOrder.status)) {
+        toast.error(`Cannot record a payment against a ${selectedLinkedOrder.status} order.`);
+        return;
+      }
+      if (r2(amt + discAmt) > selectedOrderRemainingDue + 0.01) {
+        toast.error(
+          `Collection (${formatBDT(r2(amt + discAmt))}) exceeds invoice ${selectedLinkedOrder.order_number} remaining due (${formatBDT(selectedOrderRemainingDue)}). Clear the order link to record as unallocated customer advance.`
+        );
+        return;
+      }
+    }
+
+    // PAY-07: Rapid duplicate submission guard (10s window for identical customer/order/amount/method)
+    if (!editingCollection?.id) {
+      const normalizedCurMethod = normalizePaymentMethod(paymentMethod || "Cash");
+      const recentStoredCols = getLocalData<Collection[]>(STORAGE_KEYS.COLLECTIONS, []);
+      const nowMs = Date.now();
+      const duplicateHit = recentStoredCols.find((c) => {
+        if (!c || String(c.customer_id) !== String(customerId)) return false;
+        if (String(c.order_id || "") !== String(orderId || "")) return false;
+        if (Math.abs(r2(Number(c.amount || 0)) - amt) > 0.01) return false;
+        if (normalizePaymentMethod(c.payment_method) !== normalizedCurMethod) return false;
+        const createdMs = new Date(c.created_at || 0).getTime();
+        return Number.isFinite(createdMs) && Math.abs(nowMs - createdMs) < 10_000;
+      });
+      if (duplicateHit) {
+        toast.error(
+          `Duplicate collection blocked: an identical payment (${formatBDT(amt)}) was already recorded seconds ago (${duplicateHit.collection_number || duplicateHit.id}).`
+        );
+        return;
+      }
+    }
+
+    isSubmittingRef.current = true;
     setSaving(true);
     try {
       const isEditing = Boolean(editingCollection && editingCollection.id);
@@ -343,7 +410,10 @@ export function CashCollectionModal({
           return;
         }
       }
-      const colNum = editingCollection?.collection_number || generateCollectionNumber();
+      if (!isEditing && !pendingColNumberRef.current) {
+        pendingColNumberRef.current = generateCollectionNumber();
+      }
+      const colNum = editingCollection?.collection_number || pendingColNumberRef.current || generateCollectionNumber();
       const targetCustomer: Customer | undefined = customers.find((c: Customer) => c.id === customerId);
       const targetOrder: Order | undefined = allOrders.find((o: Order) => o.id === orderId);
       const colId = isEditing
@@ -422,6 +492,9 @@ export function CashCollectionModal({
       let rpcHandledBalances = false;
       let rpcSignedDue: number | null = null;
       let rpcOldSignedDue: number | null = null;
+      let rpcOrderPaid: number | null = null;
+      let rpcOrderDue: number | null = null;
+      let rpcOrderPayStatus: string | null = null;
       let saveErr: any = null;
       const normalizedMethod = normalizePaymentMethod(paymentMethod || "Cash");
       const colDateKey = getDhakaDateKey(normalizedColIso) || getDhakaTodayDateKey();
@@ -450,6 +523,15 @@ export function CashCollectionModal({
           if ((rpcData as any)?.old_customer_signed_due != null) {
             rpcOldSignedDue = Number((rpcData as any).old_customer_signed_due);
           }
+          if ((rpcData as any)?.order_paid_amount != null) {
+            rpcOrderPaid = Number((rpcData as any).order_paid_amount);
+          }
+          if ((rpcData as any)?.order_due_amount != null) {
+            rpcOrderDue = Number((rpcData as any).order_due_amount);
+          }
+          if ((rpcData as any)?.order_payment_status) {
+            rpcOrderPayStatus = String((rpcData as any).order_payment_status);
+          }
         } else if (rpcErr && !isRpcMissingError(rpcErr)) {
           saveErr = rpcErr;
         } else {
@@ -477,32 +559,41 @@ export function CashCollectionModal({
           }
         }
       } else {
-        // Prefer atomic `record_collection` RPC when no settlement discount is applied
-        let shouldDirectInsert = discAmt > 0 && isUserAdmin;
-        if (!shouldDirectInsert) {
-          const { data: rpcData, error: rpcErr } = await supabase.rpc("record_collection", {
-            p_collection_number: colNum,
-            p_customer_id: customerId,
-            p_order_id: orderId || null,
-            p_amount: amt,
-            p_payment_method: normalizedMethod,
-            p_collection_date: colDateKey,
-            p_collected_by: isValidUuid(profile?.id) ? profile?.id : null,
-            p_notes: cleanBaseNote || "",
-          });
-          const resolvedRpcId = (rpcData as any)?.collection?.id || (rpcData as any)?.id;
-          if (!rpcErr && resolvedRpcId) {
-            savedColId = String(resolvedRpcId);
-            rpcHandledBalances = true;
-            if ((rpcData as any)?.customer_signed_due != null) {
-              rpcSignedDue = Number((rpcData as any).customer_signed_due);
-            }
-          } else if (rpcErr && isRpcMissingError(rpcErr)) {
-            shouldDirectInsert = true;
-          } else {
-            // Do NOT fall back on network/timeout/permission errors (prevents duplicate inserts!)
-            saveErr = rpcErr || { message: "No database confirmation returned from record_collection." };
+        // PAY-04: Always prefer atomic `record_collection` RPC (including Admin settlement_discount!)
+        let shouldDirectInsert = false;
+        const { data: rpcData, error: rpcErr } = await supabase.rpc("record_collection", {
+          p_collection_number: colNum,
+          p_customer_id: customerId,
+          p_order_id: orderId || null,
+          p_amount: amt,
+          p_payment_method: normalizedMethod,
+          p_collection_date: colDateKey,
+          p_collected_by: isValidUuid(profile?.id) ? profile?.id : null,
+          p_notes: cleanBaseNote || "",
+          p_settlement_discount: discAmt > 0 && isUserAdmin ? discAmt : 0,
+          p_settlement_reason: settlementReasonClean || null,
+        });
+        const resolvedRpcId = (rpcData as any)?.collection?.id || (rpcData as any)?.id;
+        if (!rpcErr && resolvedRpcId) {
+          savedColId = String(resolvedRpcId);
+          rpcHandledBalances = true;
+          if ((rpcData as any)?.customer_signed_due != null) {
+            rpcSignedDue = Number((rpcData as any).customer_signed_due);
           }
+          if ((rpcData as any)?.order_paid_amount != null) {
+            rpcOrderPaid = Number((rpcData as any).order_paid_amount);
+          }
+          if ((rpcData as any)?.order_due_amount != null) {
+            rpcOrderDue = Number((rpcData as any).order_due_amount);
+          }
+          if ((rpcData as any)?.order_payment_status) {
+            rpcOrderPayStatus = String((rpcData as any).order_payment_status);
+          }
+        } else if (rpcErr && isRpcMissingError(rpcErr)) {
+          shouldDirectInsert = true;
+        } else {
+          // Do NOT fall back on network/timeout/permission errors (prevents duplicate inserts!)
+          saveErr = rpcErr || { message: "No database confirmation returned from record_collection." };
         }
 
         if (shouldDirectInsert) {
@@ -673,9 +764,22 @@ export function CashCollectionModal({
         const previousCreditForThisOrder = isEditing && previousOrderId === currentOrderId ? previousCredit : 0;
         const difference = r2(currentCredit - previousCreditForThisOrder);
         const totalAmt = Number(targetOrder.total_amount || 0);
-        const newPaid = Math.min(totalAmt > 0 ? totalAmt : Number.MAX_SAFE_INTEGER, Math.max(0, r2((Number(targetOrder.paid_amount) || 0) + difference)));
-        const newDue = Math.max(0, r2(totalAmt - newPaid));
-        const newStatus = newDue <= 0 && totalAmt > 0 ? "Paid" : newPaid > 0 ? "Partial" : "Unpaid";
+        const newPaid =
+          rpcHandledBalances && rpcOrderPaid != null
+            ? Math.max(0, r2(rpcOrderPaid))
+            : Math.min(totalAmt > 0 ? totalAmt : Number.MAX_SAFE_INTEGER, Math.max(0, r2((Number(targetOrder.paid_amount) || 0) + difference)));
+        const newDue =
+          rpcHandledBalances && rpcOrderDue != null
+            ? Math.max(0, r2(rpcOrderDue))
+            : Math.max(0, r2(totalAmt - newPaid));
+        const newStatus =
+          rpcHandledBalances && rpcOrderPayStatus
+            ? rpcOrderPayStatus
+            : newDue <= 0.01 && totalAmt > 0
+            ? "Paid"
+            : newPaid > 0
+            ? "Partial"
+            : "Unpaid";
 
         const patchedTargetOrder: Order = {
           ...targetOrder,
@@ -715,11 +819,13 @@ export function CashCollectionModal({
         toast.success(isEditing ? (t("updated") || "Collection updated successfully") : (t("created") || "Collection recorded successfully"));
       }
       isDirtyRef.current = false;
+      pendingColNumberRef.current = null;
       onSaved?.(collectionRecord);
       onClose();
     } catch (e: any) {
       toast.error(e.message || "Failed to record collection");
     } finally {
+      isSubmittingRef.current = false;
       setSaving(false);
     }
   }
@@ -785,7 +891,11 @@ export function CashCollectionModal({
           <Select value={orderId} onChange={(e) => { isDirtyRef.current = true; setOrderId(e.target.value); }}>
             <option value="">— Link to specific order (optional) —</option>
             {allOrders
-              .filter((o: Order) => o.customer_id === customerId)
+              .filter(
+                (o: Order) =>
+                  o.customer_id === customerId &&
+                  (!isExcludedOrderStatus(o.status) || String(o.id) === String(orderId))
+              )
               .map((o: Order) => (
                 <option key={o.id} value={o.id}>
                   {o.order_number} (Due: {formatBDT(o.due_amount)})
@@ -793,6 +903,29 @@ export function CashCollectionModal({
               ))}
           </Select>
         </div>
+
+        {/* PAY-03: Block over-collection against a specific linked order */}
+        {isOrderOverCollection && selectedLinkedOrder && (
+          <div className="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive space-y-2 animate-in fade-in">
+            <p className="font-medium">
+              Amount + discount ({formatBDT(r2(numericAmount + activeSettlementDisc))}) exceeds invoice{" "}
+              <span className="font-semibold">{selectedLinkedOrder.order_number}</span> remaining due (
+              {formatBDT(selectedOrderRemainingDue)}).
+            </p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 text-xs border-destructive/40 text-destructive hover:bg-destructive/10"
+              onClick={() => {
+                isDirtyRef.current = true;
+                setOrderId("");
+              }}
+            >
+              Unlink Invoice & Record as Unallocated Customer Advance
+            </Button>
+          </div>
+        )}
 
         {/* Amount and Payment Method */}
         <div className="grid grid-cols-2 gap-3">
@@ -970,7 +1103,7 @@ export function CashCollectionModal({
           <Button type="button" variant="outline" onClick={onClose} disabled={saving}>
             {t("cancel")}
           </Button>
-          <Button type="submit" disabled={saving || handoverLockInfo.locked}>
+          <Button type="submit" disabled={saving || handoverLockInfo.locked || isOrderOverCollection}>
             {saving && <Loader2 className="h-4 w-4 animate-spin mr-1.5" />}
             {t("save")}
           </Button>

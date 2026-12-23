@@ -647,7 +647,18 @@ export function sanitizeSupplierPaymentPayload<T extends Record<string, any>>(ra
       sanitized.payment_method = "cheque";
     } else if (rawMethod.includes("bank")) {
       sanitized.payment_method = "bank";
-    } else if (rawMethod.includes("mfs") || rawMethod.includes("nagad") || rawMethod.includes("rocket") || rawMethod.includes("upay") || rawMethod.includes("mobile")) {
+    } else if (
+      rawMethod.includes("mfs") ||
+      rawMethod.includes("bkash") ||
+      rawMethod.includes("b-kash") ||
+      rawMethod.includes("nagad") ||
+      rawMethod.includes("rocket") ||
+      rawMethod.includes("upay") ||
+      rawMethod.includes("mcash") ||
+      rawMethod.includes("surecash") ||
+      rawMethod.includes("tap") ||
+      rawMethod.includes("mobile")
+    ) {
       sanitized.payment_method = "mfs";
     } else {
       sanitized.payment_method = "cash";
@@ -681,7 +692,17 @@ export function sanitizeCollectionPayload<T extends Record<string, any>>(raw: T,
     const pm = String(sanitized.payment_method).toLowerCase();
     if (pm.includes("cheque") || pm.includes("check")) sanitized.payment_method = "Cheque";
     else if (pm.includes("bank")) sanitized.payment_method = "Bank Transfer";
-    else if (pm.includes("mobile") || pm.includes("mfs") || pm.includes("nagad") || pm.includes("rocket") || pm.includes("upay")) sanitized.payment_method = "Mobile Banking";
+    else if (
+      pm.includes("mobile") ||
+      pm.includes("mfs") ||
+      pm.includes("bkash") ||
+      pm.includes("b-kash") ||
+      pm.includes("nagad") ||
+      pm.includes("rocket") ||
+      pm.includes("upay") ||
+      pm.includes("mcash") ||
+      pm.includes("surecash")
+    ) sanitized.payment_method = "Mobile Banking";
     else sanitized.payment_method = "Cash";
   }
   return sanitized;

@@ -31,6 +31,7 @@ import {
   reconcileOrdersWithRemote,
   reconcileCollectionsWithRemote,
   mergeAndEnrichCustomers,
+  isExcludedOrderStatus,
 } from "@/utils/localStore";
 import { filterActiveProducts } from "@/utils/productUtils";
 
@@ -186,9 +187,18 @@ function computePreviousMetrics(
   monthStart: string,
   prevWeekEndDateKey: string,
 ): PrevDashboardMetrics {
+  // CALC-19 / RPT-01: Exclude Draft/Cancelled/Rejected orders & their collections symmetrically
+  const excludedIds = new Set<string>();
+  for (const o of Array.isArray(ordersList) ? ordersList : []) {
+    if (o && isExcludedOrderStatus(o.status) && o.id) {
+      excludedIds.add(String(o.id).trim());
+    }
+  }
+
   let prevCollection = 0;
   for (let i = 0; i < collectionsList.length; i++) {
     const c = collectionsList[i];
+    if (c?.order_id && excludedIds.has(String(c.order_id).trim())) continue;
     const cDate = getDhakaDateKey(c?.collection_date || c?.created_at);
     if (cDate && cDate >= prevMonthStart && cDate < monthStart) {
       prevCollection += Number(c?.amount || 0);
@@ -197,10 +207,12 @@ function computePreviousMetrics(
 
   // CALC-19: Compute true historical customer due as of 7 days ago instead of summing today's current_due
   const ordersUpToPrevWeek = (Array.isArray(ordersList) ? ordersList : []).filter((o: any) => {
+    if (!o || isExcludedOrderStatus(o.status)) return false;
     const d = getDhakaDateKey(o?.order_date || o?.created_at);
     return !d || d <= prevWeekEndDateKey;
   });
   const colsUpToPrevWeek = (Array.isArray(collectionsList) ? collectionsList : []).filter((c: any) => {
+    if (c?.order_id && excludedIds.has(String(c.order_id).trim())) return false;
     const d = getDhakaDateKey(c?.collection_date || c?.created_at);
     return !d || d <= prevWeekEndDateKey;
   });

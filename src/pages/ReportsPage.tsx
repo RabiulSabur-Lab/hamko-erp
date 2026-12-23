@@ -59,6 +59,7 @@ import {
   parseCustomerNotes,
   isPendingOfflineRecord,
   isDeleteInFlight,
+  isExcludedOrderStatus,
   type Customer,
   type Supplier,
   type PurchaseInvoice,
@@ -89,6 +90,7 @@ export function ReportsPage() {
   const { salesOfficers: contextOfficers } = useUsers();
   const [salesOfficers, setSalesOfficers] = useState<ManagedUser[]>(() => getLocalSalesOfficers());
   const [officerFilter, setOfficerFilter] = useState("");
+  const [territoryFilter, setTerritoryFilter] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -399,6 +401,30 @@ export function ReportsPage() {
     };
   }, [syncRemoteData]);
 
+  // RPT-04: Enriched customer lookup + canonical territory options aligned with Customer Ledger
+  const { enrichedCustomers, customerById, territoryOptions } = useMemo(() => {
+    const map = new Map<string, Customer>();
+    const territories = new Set<string>();
+    const enriched = (customers || []).map((c: any) => {
+      const parsed = parseCustomerNotes(c?.notes);
+      const area = String(c?.area || parsed?.area || c?.city || (c?.territory as any)?.name || "").trim();
+      const item: Customer = {
+        ...c,
+        outlet_name: c?.outlet_name || c?.name,
+        party_code: c?.party_code || parsed?.party_code || null,
+        area: area || null,
+      };
+      if (item.id) map.set(String(item.id), item);
+      if (area) territories.add(area);
+      return item;
+    });
+    return {
+      enrichedCustomers: enriched,
+      customerById: map,
+      territoryOptions: Array.from(territories).sort((a, b) => a.localeCompare(b)),
+    };
+  }, [customers]);
+
   // 4. Stable Memoized Calculations: Zero infinite loops, recalculates only on filter or data array change
   const { data, chartData, summaryMetrics, balanceSheetAudit } = useMemo(() => {
     const effStart = (startDate && endDate && startDate > endDate) ? endDate : startDate;
@@ -410,14 +436,60 @@ export function ReportsPage() {
       return d >= effStart && d <= effEnd;
     };
 
-    const dedupedAllOrders = deduplicateOrders(orders, { excludeDrafts: false, excludeCancelled: false });
-    const effectiveOrders = officerFilter
-      ? dedupedAllOrders.filter((o: any) => String(o.sales_rep_id) === String(officerFilter))
-      : dedupedAllOrders;
+    const resolveTerritoryName = (custId?: string | null, embeddedCust?: any): string => {
+      const lookup = custId ? customerById.get(String(custId).trim()) : undefined;
+      if (lookup?.area) return String(lookup.area).trim();
+      if (lookup?.city) return String(lookup.city).trim();
+      if ((lookup?.territory as any)?.name) return String((lookup?.territory as any).name).trim();
+      if (embeddedCust) {
+        const parsed = parseCustomerNotes(embeddedCust.notes);
+        const area = embeddedCust.area || parsed?.area || embeddedCust.city || embeddedCust.territory?.name;
+        if (area) return String(area).trim();
+      }
+      return "General Area";
+    };
 
-    const effectiveCollections = officerFilter
-      ? collections.filter((c: any) => String(c.collected_by) === String(officerFilter))
-      : collections;
+    const matchesTerritory = (custId?: string | null, embeddedCust?: any): boolean => {
+      if (!territoryFilter) return true;
+      return resolveTerritoryName(custId, embeddedCust).toLowerCase() === territoryFilter.trim().toLowerCase();
+    };
+
+    const dedupedAllOrders = deduplicateOrders(orders, { excludeDrafts: false, excludeCancelled: false });
+    const excludedOrderIds = new Set<string>();
+    for (const o of dedupedAllOrders) {
+      if (o && isExcludedOrderStatus(o.status) && o.id) {
+        excludedOrderIds.add(String(o.id).trim());
+      }
+    }
+
+    const effectiveOrders = dedupedAllOrders.filter((o: any) => {
+      if (officerFilter && String(o.sales_rep_id) !== String(officerFilter)) return false;
+      if (!matchesTerritory(o.customer_id || o.customer?.id, o.customer)) return false;
+      return true;
+    });
+
+    const effectiveCollections = collections.filter((c: any) => {
+      if (officerFilter && String(c.collected_by) !== String(officerFilter)) return false;
+      if (!matchesTerritory(c.customer_id || c.customer?.id, c.customer)) return false;
+      return true;
+    });
+
+    // RPT-04: True Customer Ledger dues up to effEnd across ALL non-excluded orders & valid collections
+    const allOrdersUpToEnd = dedupedAllOrders.filter((o: any) => {
+      if (!o || isExcludedOrderStatus(o.status)) return false;
+      const d = getDateOnly(o.order_date || o.created_at);
+      return !effEnd || !d || d <= effEnd;
+    });
+    const allColsUpToEnd = deduplicateCollections(collections).filter((c: any) => {
+      if (c?.order_id && excludedOrderIds.has(String(c.order_id).trim())) return false;
+      const d = getDateOnly(c.collection_date || c.created_at);
+      return !effEnd || !d || d <= effEnd;
+    });
+    const { dueMap: authoritativeDueMap } = calculateCustomerDues(
+      enrichedCustomers,
+      allOrdersUpToEnd,
+      allColsUpToEnd
+    );
 
     let tableRows: any[] = [];
     let chartRows: any[] = [];
@@ -440,7 +512,7 @@ export function ReportsPage() {
 
     if (reportType === "daily") {
       const filtered = effectiveOrders.filter(
-        (o: any) => o.status !== "Cancelled" && o.status !== "Draft" && inDateRange(o.order_date || o.created_at)
+        (o: any) => !isExcludedOrderStatus(o.status) && inDateRange(o.order_date || o.created_at)
       );
 
       const map = new Map<string, { date: string; rawDate: string; sales: number; orders: number; avgTicket: number }>();
@@ -474,7 +546,7 @@ export function ReportsPage() {
 
     } else if (reportType === "monthly") {
       const filtered = effectiveOrders.filter(
-        (o: any) => o.status !== "Cancelled" && o.status !== "Draft" && inDateRange(o.order_date || o.created_at)
+        (o: any) => !isExcludedOrderStatus(o.status) && inDateRange(o.order_date || o.created_at)
       );
 
       const map = new Map<string, { month: string; rawMonth: string; sales: number; orders: number; avgOrder: number }>();
@@ -505,7 +577,7 @@ export function ReportsPage() {
 
     } else if (reportType === "product") {
       const filtered = effectiveOrders.filter(
-        (o: any) => o.status !== "Cancelled" && o.status !== "Draft" && inDateRange(o.order_date || o.created_at)
+        (o: any) => !isExcludedOrderStatus(o.status) && inDateRange(o.order_date || o.created_at)
       );
 
       // CALC-19: Group by product_id (not name) and proportionally allocate order.discount so Product Sales matches Net Sales
@@ -550,78 +622,158 @@ export function ReportsPage() {
 
     } else if (reportType === "customer") {
       const filtered = effectiveOrders.filter(
-        (o: any) => o.status !== "Cancelled" && o.status !== "Draft" && inDateRange(o.order_date || o.created_at)
+        (o: any) => !isExcludedOrderStatus(o.status) && inDateRange(o.order_date || o.created_at)
+      );
+      const filteredRangeCols = deduplicateCollections(effectiveCollections).filter(
+        (c: any) => (!c?.order_id || !excludedOrderIds.has(String(c.order_id).trim())) && inDateRange(c.collection_date || c.created_at)
       );
 
-      const map = new Map<string, { customer: string; area: string; revenue: number; orders: number; avgOrder: number }>();
-      filtered.forEach((o: any) => {
-        const cId = String(o.customer_id || o.customer?.id || "").trim();
-        const partyCode = (o.customer?.party_code || (o.customer as any)?.code || "").trim();
-        const rawName = o.customer?.outlet_name || o.customer?.name || o.customer_name || "Outlet";
+      const map = new Map<string, { customer: string; area: string; revenue: number; collected: number; currentDue: number; orders: number; avgOrder: number }>();
+      const ensureCustomerEntry = (cId: string, embeddedCust?: any, fallbackName?: string) => {
+        const masterCust = cId ? customerById.get(cId) : undefined;
+        const partyCode = (masterCust?.party_code || embeddedCust?.party_code || (embeddedCust as any)?.code || "").trim();
+        const rawName = masterCust?.outlet_name || masterCust?.name || embeddedCust?.outlet_name || embeddedCust?.name || fallbackName || "Outlet";
         const cDisplayName = partyCode ? `${rawName} (${partyCode})` : rawName;
         const key = cId || cDisplayName;
-        const area = o.customer?.area || o.customer?.city || (o.customer?.territory as any)?.name || "—";
+        if (!map.has(key)) {
+          const area = resolveTerritoryName(cId, embeddedCust);
+          const ledgerDue = cId ? (authoritativeDueMap.get(cId)?.due ?? 0) : 0;
+          map.set(key, {
+            customer: cDisplayName,
+            area,
+            revenue: 0,
+            collected: 0,
+            currentDue: ledgerDue,
+            orders: 0,
+            avgOrder: 0,
+          });
+        }
+        return map.get(key)!;
+      };
+
+      filtered.forEach((o: any) => {
+        const cId = String(o.customer_id || o.customer?.id || "").trim();
+        const curr = ensureCustomerEntry(cId, o.customer, o.customer_name);
         const amt = Number(o.total_amount || 0);
-        const curr = map.get(key) || { customer: cDisplayName, area, revenue: 0, orders: 0, avgOrder: 0 };
         curr.revenue = r2(curr.revenue + amt);
         curr.orders += 1;
         curr.avgOrder = r2(curr.revenue / curr.orders);
-        map.set(key, curr);
       });
 
-      const sorted = Array.from(map.values()).sort((a, b) => b.revenue - a.revenue);
+      filteredRangeCols.forEach((c: any) => {
+        const cId = String(c.customer_id || c.customer?.id || "").trim();
+        const curr = ensureCustomerEntry(cId, c.customer, c.customer_name);
+        curr.collected = r2(curr.collected + Number(c.amount || 0));
+      });
+
+      const sorted = Array.from(map.values()).sort((a, b) => b.revenue - a.revenue || b.collected - a.collected);
       const totalSales = r2(sorted.reduce((s, r) => s + r.revenue, 0));
-      const totalOrders = sorted.reduce((s, r) => s + r.orders, 0);
+      const totalColPeriod = r2(sorted.reduce((s, r) => s + r.collected, 0));
 
       tableRows = sorted;
       chartRows = sorted.slice(0, 10);
       metrics = {
-        title1: "Purchasing Outlets", val1: String(sorted.length),
+        title1: "Active Outlets", val1: String(sorted.length),
         title2: "Total Sales", val2: formatBDT(totalSales),
-        title3: "Average / Outlet", val3: formatBDT(sorted.length > 0 ? r2(totalSales / sorted.length) : 0),
+        title3: "Period Collected", val3: formatBDT(totalColPeriod),
       };
 
     } else if (reportType === "territory") {
       const filtered = effectiveOrders.filter(
-        (o: any) => o.status !== "Cancelled" && o.status !== "Draft" && inDateRange(o.order_date || o.created_at)
+        (o: any) => !isExcludedOrderStatus(o.status) && inDateRange(o.order_date || o.created_at)
+      );
+      const filteredRangeCols = deduplicateCollections(effectiveCollections).filter(
+        (c: any) => (!c?.order_id || !excludedOrderIds.has(String(c.order_id).trim())) && inDateRange(c.collection_date || c.created_at)
       );
 
-      const map = new Map<string, { territory: string; revenue: number; orders: number }>();
+      const map = new Map<string, { territory: string; revenue: number; collected: number; currentDue: number; orders: number }>();
+      const ensureTerr = (tName: string) => {
+        if (!map.has(tName)) {
+          map.set(tName, { territory: tName, revenue: 0, collected: 0, currentDue: 0, orders: 0 });
+        }
+        return map.get(tName)!;
+      };
+
       filtered.forEach((o: any) => {
-        const tName = o.customer?.area || o.customer?.city || (o.customer?.territory as any)?.name || "General Area";
-        const amt = Number(o.total_amount || 0);
-        const curr = map.get(tName) || { territory: tName, revenue: 0, orders: 0 };
-        curr.revenue = r2(curr.revenue + amt);
+        const tName = resolveTerritoryName(o.customer_id || o.customer?.id, o.customer);
+        const curr = ensureTerr(tName);
+        curr.revenue = r2(curr.revenue + Number(o.total_amount || 0));
         curr.orders += 1;
-        map.set(tName, curr);
       });
 
-      const sorted = Array.from(map.values()).sort((a, b) => b.revenue - a.revenue);
+      filteredRangeCols.forEach((c: any) => {
+        const tName = resolveTerritoryName(c.customer_id || c.customer?.id, c.customer);
+        const curr = ensureTerr(tName);
+        curr.collected = r2(curr.collected + Number(c.amount || 0));
+      });
+
+      // RPT-04: Roll up authoritative Customer Ledger dues per territory so territory due totals match Customer Ledger
+      const officerCustomerIds = officerFilter
+        ? new Set<string>([
+            ...effectiveOrders.map((o: any) => String(o.customer_id || o.customer?.id || "").trim()).filter(Boolean),
+            ...effectiveCollections.map((c: any) => String(c.customer_id || c.customer?.id || "").trim()).filter(Boolean),
+          ])
+        : null;
+
+      enrichedCustomers.forEach((c) => {
+        if (officerCustomerIds && !officerCustomerIds.has(String(c.id))) return;
+        const tName = resolveTerritoryName(c.id, c);
+        if (territoryFilter && tName.toLowerCase() !== territoryFilter.trim().toLowerCase()) return;
+        const due = authoritativeDueMap.get(c.id)?.due ?? 0;
+        if (due > 0 || map.has(tName)) {
+          const curr = ensureTerr(tName);
+          curr.currentDue = r2(curr.currentDue + due);
+        }
+      });
+
+      const sorted = Array.from(map.values()).sort((a, b) => b.revenue - a.revenue || b.currentDue - a.currentDue);
       const totalSales = r2(sorted.reduce((s, r) => s + r.revenue, 0));
+      const totalTerrDue = r2(sorted.reduce((s, r) => s + r.currentDue, 0));
 
       tableRows = sorted;
       chartRows = sorted;
       metrics = {
         title1: "Active Markets / Areas", val1: String(sorted.length),
         title2: "Total Market Sales", val2: formatBDT(totalSales),
-        title3: "Top Market", val3: sorted[0]?.territory || "—",
+        title3: "Market Ledger Due", val3: formatBDT(totalTerrDue),
       };
 
     } else if (reportType === "due") {
-      // CALC-19: Scope Customer Due Report strictly up to selected effEnd date
-      const dueOrdersUpToEnd = effectiveOrders.filter((o: any) => {
-        const d = getDateOnly(o.order_date || o.created_at);
-        return !effEnd || !d || d <= effEnd;
-      });
-      const dueColsUpToEnd = deduplicateCollections(effectiveCollections).filter((c: any) => {
-        const d = getDateOnly(c.collection_date || c.created_at);
-        return !effEnd || !d || d <= effEnd;
-      });
-      const { dueMap, totalDue } = calculateCustomerDues(customers, dueOrdersUpToEnd, dueColsUpToEnd);
+      // RPT-04: True Customer Ledger due balances as of effEnd + accurate FIFO due aging buckets (0-30d, 31-60d, 61-90d, 90+d)
+      const officerCustomerIds = officerFilter
+        ? new Set<string>([
+            ...dedupedAllOrders
+              .filter((o: any) => !isExcludedOrderStatus(o.status) && String(o.sales_rep_id) === String(officerFilter))
+              .map((o: any) => String(o.customer_id || o.customer?.id || "").trim())
+              .filter(Boolean),
+            ...collections
+              .filter((c: any) => String(c.collected_by) === String(officerFilter))
+              .map((c: any) => String(c.customer_id || c.customer?.id || "").trim())
+              .filter(Boolean),
+          ])
+        : null;
 
-      tableRows = customers
+      const ordersByCustomer = new Map<string, any[]>();
+      allOrdersUpToEnd.forEach((o: any) => {
+        const cid = String(o.customer_id || o.customer?.id || "").trim();
+        if (!cid) return;
+        const arr = ordersByCustomer.get(cid) || [];
+        arr.push(o);
+        ordersByCustomer.set(cid, arr);
+      });
+
+      const asOfKey = effEnd || getDhakaTodayDateKey();
+      const asOfMs = new Date(`${asOfKey}T12:00:00+06:00`).getTime();
+      const MS_PER_DAY = 86_400_000;
+
+      tableRows = enrichedCustomers
+        .filter((c: Customer) => {
+          if (territoryFilter && !matchesTerritory(c.id, c)) return false;
+          if (officerCustomerIds && !officerCustomerIds.has(String(c.id))) return false;
+          return true;
+        })
         .map((c: Customer) => {
-          const info = dueMap.get(c.id) || {
+          const info = authoritativeDueMap.get(c.id) || {
             due: r2(Number(c.current_due !== undefined ? c.current_due : (c.opening_balance || 0))),
             status: (c.due_status as any) || "Clear",
             opening: r2(Number(c.opening_balance || 0)),
@@ -629,14 +781,48 @@ export function ReportsPage() {
             collected: 0,
           };
 
+          // Allocate currentDue across newest invoices backward (FIFO payment matching)
+          let remainingToAge = info.due;
+          let age0_30 = 0;
+          let age31_60 = 0;
+          let age61_90 = 0;
+          let age90Plus = 0;
+
+          if (remainingToAge > 0) {
+            const custOrds = [...(ordersByCustomer.get(String(c.id)) || [])].sort((a, b) =>
+              getDateOnly(b.order_date || b.created_at).localeCompare(getDateOnly(a.order_date || a.created_at))
+            );
+            for (const o of custOrds) {
+              if (remainingToAge <= 0.005) break;
+              const ordAmt = Math.max(0, r2(Number(o.total_amount || 0)));
+              if (ordAmt <= 0) continue;
+              const alloc = r2(Math.min(remainingToAge, ordAmt));
+              const oDay = getDateOnly(o.order_date || o.created_at) || asOfKey;
+              const oMs = new Date(`${oDay}T12:00:00+06:00`).getTime();
+              const ageDays = Math.max(0, Math.floor((asOfMs - oMs) / MS_PER_DAY));
+              if (ageDays <= 30) age0_30 = r2(age0_30 + alloc);
+              else if (ageDays <= 60) age31_60 = r2(age31_60 + alloc);
+              else if (ageDays <= 90) age61_90 = r2(age61_90 + alloc);
+              else age90Plus = r2(age90Plus + alloc);
+              remainingToAge = r2(remainingToAge - alloc);
+            }
+            if (remainingToAge > 0.005) {
+              age90Plus = r2(age90Plus + remainingToAge);
+            }
+          }
+
           return {
             partyCode: c.party_code || "—",
             customer: c.outlet_name || c.name,
-            area: c.area || c.city || (c.territory as any)?.name || "—",
+            area: resolveTerritoryName(c.id, c),
             phone: c.phone || "—",
             openingBalance: info.opening,
             totalBilled: info.billed,
             totalCollected: info.collected,
+            age0_30,
+            age31_60,
+            age61_90,
+            age90Plus,
             currentDue: info.due,
             status: info.status,
           };
@@ -644,19 +830,20 @@ export function ReportsPage() {
         .filter((r) => r.currentDue > 0)
         .sort((a, b) => b.currentDue - a.currentDue);
 
+      const filteredTotalDue = r2(tableRows.reduce((s, r) => s + r.currentDue, 0));
       chartRows = tableRows.slice(0, 10).map((r) => ({ customer: r.customer, due: r.currentDue }));
       metrics = {
         title1: "Outlets with Due", val1: String(tableRows.length),
-        title2: "Total Outstanding Due", val2: formatBDT(totalDue),
-        title3: "Average Due / Outlet", val3: formatBDT(tableRows.length > 0 ? r2(totalDue / tableRows.length) : 0),
+        title2: "Total Outstanding Due", val2: formatBDT(filteredTotalDue),
+        title3: "Average Due / Outlet", val3: formatBDT(tableRows.length > 0 ? r2(filteredTotalDue / tableRows.length) : 0),
       };
 
     } else if (reportType === "profit_loss") {
       const filteredOrders = effectiveOrders.filter(
-        (o: any) => o.status !== "Cancelled" && o.status !== "Draft" && inDateRange(o.order_date || o.created_at)
+        (o: any) => !isExcludedOrderStatus(o.status) && inDateRange(o.order_date || o.created_at)
       );
       const filteredCols = deduplicateCollections(effectiveCollections).filter(
-        (c: any) => inDateRange(c.collection_date || c.created_at)
+        (c: any) => (!c?.order_id || !excludedOrderIds.has(String(c.order_id).trim())) && inDateRange(c.collection_date || c.created_at)
       );
       // CALC-19: Respect officerFilter on expenses when filtered by Sales Officer
       const filteredExps = expenses.filter((e: any) => {
@@ -666,13 +853,26 @@ export function ReportsPage() {
       });
 
       const netSalesRevenue = r2(filteredOrders.reduce((s: number, o: any) => s + Number(o.total_amount || 0), 0));
-      const totalDiscounts = r2(filteredOrders.reduce((s: number, o: any) => s + Number(o.discount || 0), 0));
+      // RPT-03: Account for BOTH line-item discounts and order-level discounts accurately
+      const lineItemDiscounts = r2(
+        filteredOrders.reduce((sum: number, o: any) => {
+          const items = deduplicateOrderItems(o.order_items || (o as any).items || []);
+          const orderLineDisc = items.reduce((ls: number, it: any) => {
+            const qty = Math.max(0, Number(it?.quantity || 0));
+            const disc = Math.max(0, Number(it?.discount || 0));
+            return ls + disc * qty;
+          }, 0);
+          return sum + orderLineDisc;
+        }, 0)
+      );
+      const orderLevelDiscounts = r2(filteredOrders.reduce((s: number, o: any) => s + Math.max(0, Number(o.discount || 0)), 0));
+      const totalDiscounts = r2(lineItemDiscounts + orderLevelDiscounts);
       const settlementDiscounts = r2(
         filteredCols.reduce((s: number, c: any) => s + getEffectiveSettlementDiscount(c), 0)
       );
       const grossRevenue = r2(netSalesRevenue + totalDiscounts);
 
-      // Dynamic COGS: prefers immutable order_items.purchase_cost snapshot (CALC-17)
+      // Dynamic COGS: prefers immutable order_items.purchase_cost snapshot (CALC-17 / RPT-03)
       const { totalCogs: dynamicCogs, totalItemsSold } = calculateOrdersCogs(filteredOrders, products);
       const grossProfit = r2(netSalesRevenue - dynamicCogs);
       // CALC-07: Segregate cash Operating Expenses (OPEX) from Supplier Payments AND non-cash Settlement Discount expenses
@@ -686,8 +886,8 @@ export function ReportsPage() {
       const netOperatingProfit = r2(grossProfit - operatingExpenses - settlementDiscounts);
 
       tableRows = [
-        { metric: "1. Gross Sales Revenue", amount: grossRevenue, ratio: "100.0%", notes: `${filteredOrders.length} orders recorded` },
-        { metric: "2. Trade Discounts Given", amount: totalDiscounts, ratio: grossRevenue > 0 ? `${r2((totalDiscounts / grossRevenue) * 100)}%` : "0.0%", notes: "Volume and special tier discounts" },
+        { metric: "1. Gross Sales Revenue", amount: grossRevenue, ratio: "100.0%", notes: `${filteredOrders.length} active orders recorded (Cancelled/Rejected/Draft excluded)` },
+        { metric: "2. Trade Discounts Given (Line + Order)", amount: totalDiscounts, ratio: grossRevenue > 0 ? `${r2((totalDiscounts / grossRevenue) * 100)}%` : "0.0%", notes: `Line discounts: ${formatBDT(lineItemDiscounts)} · Order discounts: ${formatBDT(orderLevelDiscounts)}` },
         { metric: "3. Net Recognized Sales", amount: netSalesRevenue, ratio: grossRevenue > 0 ? `${r2((netSalesRevenue / grossRevenue) * 100)}%` : "0.0%", notes: "Actual invoiced revenue" },
         { metric: "4. Cost of Goods Sold (COGS)", amount: dynamicCogs, ratio: netSalesRevenue > 0 ? `${r2((dynamicCogs / netSalesRevenue) * 100)}%` : "0.0%", notes: totalItemsSold > 0 ? `Dynamic purchase cost (${totalItemsSold} items)` : "Item purchase costs" },
         { metric: "5. Gross Operating Margin", amount: grossProfit, ratio: netSalesRevenue > 0 ? `${r2((grossProfit / netSalesRevenue) * 100)}%` : "0.0%", notes: "Revenue minus dynamic production/purchase cost" },
@@ -723,15 +923,9 @@ export function ReportsPage() {
     } else if (reportType === "balance_sheet") {
       const uniqueCols = deduplicateCollections(effectiveCollections);
 
-      // CALC-13: Identify Draft order IDs so Draft-order collections are excluded symmetrically from BOTH Cash and Receivables
-      const draftOrderIds = new Set<string>();
-      for (const o of effectiveOrders) {
-        if (o && o.status === "Draft" && o.id) draftOrderIds.add(String(o.id).trim());
-      }
-
-      // CALC-13: Consistently use swapped `effEnd` across ALL Balance Sheet components (never unswapped `endDate`)
+      // CALC-13 / RPT-01: Consistently use swapped `effEnd` and exclude Draft/Cancelled/Rejected orders & linked collections symmetrically
       const colsUpToDate = uniqueCols.filter((c: any) => {
-        if (c.order_id && draftOrderIds.has(String(c.order_id).trim())) return false;
+        if (c.order_id && excludedOrderIds.has(String(c.order_id).trim())) return false;
         const d = getDateOnly(c.collection_date || c.created_at);
         return !effEnd || !d || d <= effEnd;
       });
@@ -743,7 +937,7 @@ export function ReportsPage() {
       });
       const ordersUpToDate = effectiveOrders.filter((o: any) => {
         const d = getDateOnly(o.order_date || o.created_at);
-        return (!effEnd || !d || d <= effEnd) && o.status !== "Cancelled" && o.status !== "Draft";
+        return (!effEnd || !d || d <= effEnd) && !isExcludedOrderStatus(o.status);
       });
 
       // 1. Assets Calculation (as of swapped effEnd)
@@ -756,7 +950,7 @@ export function ReportsPage() {
       const cashAndBankAsset = isOverdrawn ? 0 : netCashAndBank;
 
       // Separate positive Customer Receivables (Asset) from negative Customer Advance Deposits (Current Liability - CALC-13)
-      const { dueMap: bsDueMap, totalDue: accountsReceivable } = calculateCustomerDues(customers, ordersUpToDate, colsUpToDate);
+      const { dueMap: bsDueMap, totalDue: accountsReceivable } = calculateCustomerDues(enrichedCustomers, ordersUpToDate, colsUpToDate);
       let customerAdvanceLiabilities = 0;
       bsDueMap.forEach((info) => {
         if (info.advanceDeposit > 0) {
@@ -785,7 +979,7 @@ export function ReportsPage() {
       // 3. Equity & Retained Earnings Calculation (including Customer/Supplier Opening Balance Net Worth - CALC-13)
       const manualOpeningCapital = r2(Number(getLocalData("sales_erp_opening_capital", 0)) || 0);
       const openingCustomerReceivables = r2(
-        customers.reduce((s, c) => s + Number((c as any)?.opening_due ?? c?.opening_balance ?? 0), 0)
+        enrichedCustomers.reduce((s, c) => s + Number((c as any)?.opening_due ?? c?.opening_balance ?? 0), 0)
       );
       const openingSupplierPayables = r2(
         cloudSuppliers.reduce((s, sup) => s + Number(sup?.opening_balance || 0), 0)
@@ -795,7 +989,7 @@ export function ReportsPage() {
       // Cumulative Prior Retained Earnings (strictly prior to effStart):
       const priorOrders = effectiveOrders.filter((o: any) => {
         const d = getDateOnly(o.order_date || o.created_at);
-        return d && d < effStart && o.status !== "Cancelled" && o.status !== "Draft";
+        return d && d < effStart && !isExcludedOrderStatus(o.status);
       });
       const priorCols = colsUpToDate.filter((c: any) => {
         const d = getDateOnly(c.collection_date || c.created_at);
@@ -814,7 +1008,7 @@ export function ReportsPage() {
 
       // Current Period Net Profit [effStart, effEnd]:
       const plOrders = effectiveOrders.filter(
-        (o: any) => o.status !== "Cancelled" && o.status !== "Draft" && inDateRange(o.order_date || o.created_at)
+        (o: any) => !isExcludedOrderStatus(o.status) && inDateRange(o.order_date || o.created_at)
       );
       const plCols = colsUpToDate.filter((c: any) => inDateRange(c.collection_date || c.created_at));
       const plExps = expenses.filter(
@@ -892,8 +1086,11 @@ export function ReportsPage() {
         val3: isBalanced ? "Balanced ✓" : formatBDT(reconciliationMismatch),
       };
     } else if (reportType === "commission") {
-      // BUG-020: Net Sales = Gross Delivered Sales - Product Returns (Sales Returns) - Cancelled Invoices
-      const rawCommissions = calculateOfficerCommissions(effectiveOrders, salesOfficers, { startDate, endDate });
+      // BUG-020 / RPT-02: Net Sales = Gross Delivered Sales - Product Returns - Cancelled/Rejected Invoices (using canonical Dhaka effStart/effEnd)
+      const rawCommissions = calculateOfficerCommissions(effectiveOrders, salesOfficers, {
+        startDate: effStart,
+        endDate: effEnd,
+      });
       const filteredCommissions = officerFilter
         ? rawCommissions.filter((c) => String(c.officerId) === String(officerFilter))
         : rawCommissions;
@@ -927,7 +1124,7 @@ export function ReportsPage() {
     }
 
     return { data: tableRows, chartData: chartRows, summaryMetrics: metrics, balanceSheetAudit: bsAudit };
-  }, [reportType, startDate, endDate, orders, collections, customers, expenses, products, officerFilter, cloudSuppliers, cloudPurchaseInvoices, cloudSupplierPayments]);
+  }, [reportType, startDate, endDate, orders, collections, enrichedCustomers, customerById, expenses, products, officerFilter, territoryFilter, cloudSuppliers, cloudPurchaseInvoices, cloudSupplierPayments]);
 
   // Handle Manual Click on Generate Button
   const handleGenerate = async () => {
@@ -1013,7 +1210,7 @@ export function ReportsPage() {
       {/* Filters Toolbar */}
       <Card>
         <CardContent className="p-4">
-          <div className="grid gap-3 sm:grid-cols-5">
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
             <div className="space-y-1.5">
               <Label>{t("filter" as string) || "Report Type"}</Label>
               <Select value={reportType} onChange={(e) => setReportType(e.target.value as ReportType)}>
@@ -1031,6 +1228,17 @@ export function ReportsPage() {
                 {(contextOfficers && contextOfficers.length > 0 ? contextOfficers : salesOfficers).map((so) => (
                   <option key={so.id} value={so.id}>
                     {so.full_name || so.email}
+                  </option>
+                ))}
+              </Select>
+            </div>
+            <div className="space-y-1.5">
+              <Label>{t("territory" as string) || "Territory / Area"}</Label>
+              <Select value={territoryFilter} onChange={(e) => setTerritoryFilter(e.target.value)}>
+                <option value="">All Territories</option>
+                {territoryOptions.map((terr) => (
+                  <option key={terr} value={terr}>
+                    {terr}
                   </option>
                 ))}
               </Select>
@@ -1261,11 +1469,21 @@ export function ReportsPage() {
               <Table containerClassName="max-h-[calc(100vh-300px)]">
                 <TableHeader>
                   <TableRow className="hover:bg-transparent">
-                    {Object.keys(data[0]).map((k) => (
-                      <TableHead key={k} className="capitalize">
-                        {k.replace(/([A-Z])/g, " $1")}
-                      </TableHead>
-                    ))}
+                    {Object.keys(data[0]).map((k) => {
+                      const prettyLabels: Record<string, string> = {
+                        age0_30: "0–30 Days",
+                        age31_60: "31–60 Days",
+                        age61_90: "61–90 Days",
+                        age90Plus: "90+ Days",
+                        collected: "Collected",
+                        currentDue: "Current Due",
+                      };
+                      return (
+                        <TableHead key={k} className="capitalize whitespace-nowrap">
+                          {prettyLabels[k] || k.replace(/([A-Z])/g, " $1")}
+                        </TableHead>
+                      );
+                    })}
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -1279,6 +1497,11 @@ export function ReportsPage() {
                             k === "amount" ||
                             k === "due" ||
                             k === "currentDue" ||
+                            k === "collected" ||
+                            k === "age0_30" ||
+                            k === "age31_60" ||
+                            k === "age61_90" ||
+                            k === "age90Plus" ||
                             k === "value" ||
                             k === "totalValue" ||
                             k === "unitPrice" ||

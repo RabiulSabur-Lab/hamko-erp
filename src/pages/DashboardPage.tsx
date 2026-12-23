@@ -26,6 +26,7 @@ import {
   calculateCustomerDues,
   getDeletedIds,
   STORAGE_KEYS,
+  isExcludedOrderStatus,
 } from "@/utils/localStore";
 import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import { filterActiveProducts, needsStockReplenishment } from "@/utils/productUtils";
@@ -200,10 +201,7 @@ export function DashboardPage() {
     [orders],
   );
   const dedupedValidOrders = useMemo(
-    () => dedupedAllOrders.filter((o) => {
-      const st = String(o.status || "").trim().toLowerCase();
-      return st !== "draft" && st !== "cancelled" && st !== "canceled";
-    }),
+    () => dedupedAllOrders.filter((o) => !isExcludedOrderStatus(o.status)),
     [dedupedAllOrders],
   );
 
@@ -418,11 +416,11 @@ export function DashboardPage() {
     }
   }, [dedupedValidOrders, products]);
 
-  // ── Recent Orders (Deduplicated) ───────────────────────────────────────────
+  // ── Recent Orders (Deduplicated, excluding Cancelled / Rejected) ──────────
   const recentOrders = useMemo(() => {
     const deduped = dedupedAllOrders.filter((o) => {
       const st = String(o.status || "").trim().toLowerCase();
-      return st !== "cancelled" && st !== "canceled";
+      return st !== "cancelled" && st !== "canceled" && st !== "rejected" && st !== "void" && st !== "voided";
     });
     if (deduped.length === 0) return [];
     try {
@@ -438,9 +436,9 @@ export function DashboardPage() {
     }
   }, [dedupedAllOrders]);
 
-  // ── Sales by Status (Deduplicated) ─────────────────────────────────────────
+  // ── Sales by Status (Deduplicated, excluding Cancelled / Rejected / Draft) ─
   const salesByStatus = useMemo(() => {
-    const deduped = dedupedAllOrders;
+    const deduped = dedupedValidOrders;
     if (deduped.length === 0) return [];
     try {
       const statusMap: Record<string, number> = {};
@@ -455,7 +453,7 @@ export function DashboardPage() {
     } catch {
       return [];
     }
-  }, [dedupedAllOrders]);
+  }, [dedupedValidOrders]);
 
   // ── KPI Card definitions ────────────────────────────────────────────────────
   const kpiCards = useMemo(

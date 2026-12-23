@@ -262,7 +262,7 @@ export function OrdersPage() {
   const { profile, user } = useAuth();
   const { query, navigate } = useRouter();
 
-  const { isManagerOrAdmin } = resolveVerifiedRole(profile, user);
+  const { isSuperAdmin: isAdmin, isManagerOrAdmin } = resolveVerifiedRole(profile, user);
 
   const currentUserId = profile?.id || user?.id;
 
@@ -302,6 +302,8 @@ export function OrdersPage() {
   const [deletingOrderId, setDeletingOrderId] = useState<string | null>(null);
   const loadVersionRef = useRef(0);
   const updatingStatusIdsRef = useRef<Set<string>>(new Set());
+  const isSubmittingOrderRef = useRef(false);
+  const pendingCreateOrderIdRef = useRef<string | null>(null);
 
   // Globally accessible User Lookup Map in state, populated synchronously on mount
   const [usersMap, setUsersMap] = useState<Record<string, UserLookupInfo>>(() => buildUserLookupMap(profile));
@@ -680,6 +682,7 @@ export function OrdersPage() {
 
   function openNew() {
     setEditingOrder(null);
+    pendingCreateOrderIdRef.current = null;
     setDialogOpen(true);
   }
 
@@ -738,8 +741,9 @@ export function OrdersPage() {
     dueAmount?: number;
     payment_method?: string;
     items: OrderItemForm[];
+    allow_negative_stock?: boolean;
   }) {
-    if (saving) return;
+    if (isSubmittingOrderRef.current || saving) return;
     if (!orderFormData.customer_id) {
       toast.error(t("selectCustomer") || "Please select a customer");
       return;
@@ -754,9 +758,10 @@ export function OrdersPage() {
     const effectiveSubmittedStatus =
       orderFormData.status === "Draft" && incomingCash > 0 ? "Pending" : (orderFormData.status || "Pending");
 
-    // Backend/submission handler re-validates aggregated stock accounting for reserved Pending/Approved stock
+    // Backend/submission handler re-validates aggregated stock accounting for reserved Pending/Approved stock (ORD-05)
     // Skips Draft & Cancelled so cancelling out-of-stock orders is never blocked (CALC-01, CALC-15)
-    if (["Pending", "Approved", "Delivered"].includes(effectiveSubmittedStatus)) {
+    let allowNegativeStock = Boolean(orderFormData.allow_negative_stock && isAdmin);
+    if (["Pending", "Approved", "Delivered"].includes(effectiveSubmittedStatus) && !allowNegativeStock) {
       const freshProducts = getProducts();
       const productQuantities = new Map<string, number>();
       for (const it of orderFormData.items) {
@@ -767,6 +772,7 @@ export function OrdersPage() {
 
       const reservedMap = getProductReservedStockMap(getOrders(), editingOrder?.id);
       const origItemsList = editingOrder ? (editingOrder.order_items || (editingOrder as any).items || []) : [];
+      const shortfalls: string[] = [];
 
       for (const [prodId, totalRequested] of productQuantities.entries()) {
         const prod = freshProducts.find((p) => p.id === prodId) || (Array.isArray(products) ? products : []).find((p: Product) => p.id === prodId);
@@ -783,16 +789,28 @@ export function OrdersPage() {
         const availableStock = Math.max(0, baseStock + origDeliveredQty - otherReserved);
 
         if (availableStock <= 0 || totalRequested > availableStock) {
-          toast.error(
-            `Insufficient available stock for ${prodName} (need ${totalRequested}, available ${availableStock}${
-              otherReserved > 0 ? `, ${otherReserved} reserved by other Pending/Approved orders` : ""
+          shortfalls.push(
+            `${prodName} (need ${totalRequested}, available ${availableStock}${
+              otherReserved > 0 ? `, ${otherReserved} reserved` : ""
             })`
           );
+        }
+      }
+
+      if (shortfalls.length > 0) {
+        if (!isAdmin) {
+          toast.error(`Insufficient available stock: ${shortfalls[0]}`);
           return;
         }
+        const confirmed = window.confirm(
+          `Super Admin Stock Override Required:\n\nInsufficient available stock for:\n- ${shortfalls.join("\n- ")}\n\nProceed anyway with Admin stock override?`
+        );
+        if (!confirmed) return;
+        allowNegativeStock = true;
       }
     }
 
+    isSubmittingOrderRef.current = true;
     setSaving(true);
     try {
       const customer = (Array.isArray(customers) ? customers : []).find((c: Customer) => c.id === orderFormData.customer_id);
@@ -1012,8 +1030,16 @@ export function OrdersPage() {
             paid_amount: rpcOrderPaidBeforeNewCash,
             due_amount: Math.max(0, r2(newTotal - rpcOrderPaidBeforeNewCash)),
             order_date: editOrderDateKey,
+            allow_negative_stock: allowNegativeStock,
           },
-          p_items: dbItemsPayload,
+          p_items: dbItemsPayload.map((it, idx) => ({
+            ...it,
+            is_free: Boolean(
+              (orderFormData.items[idx] as any)?.is_free ||
+                String(orderFormData.items[idx]?.price_tier || "").trim().toLowerCase() === "free" ||
+                Number(it.unit_price || 0) === 0
+            ),
+          })),
         });
         if (!rpcEditErr && rpcEditData?.order?.id) {
           atomicEditRpcSucceeded = true;
@@ -1400,7 +1426,10 @@ export function OrdersPage() {
               : "Unpaid";
 
         const orderNumber = generateOrderNumber(orders);
-        const realOrderId = generateUuid();
+        if (!pendingCreateOrderIdRef.current) {
+          pendingCreateOrderIdRef.current = generateUuid();
+        }
+        const realOrderId = pendingCreateOrderIdRef.current;
         const currentOfficerName = profile?.full_name || user?.user_metadata?.full_name || (user as any)?.name || "Sales Officer";
         const repId: string | null = (profile?.id && isValidUuid(profile.id)) ? profile.id : ((user?.id && isValidUuid(user.id)) ? user.id : null);
 
@@ -1498,8 +1527,16 @@ export function OrdersPage() {
           p_order: {
             ...dbOrderPayload,
             order_date: createOrderDateKey,
+            allow_negative_stock: allowNegativeStock,
           },
-          p_items: dbItemsPayload,
+          p_items: dbItemsPayload.map((it, idx) => ({
+            ...it,
+            is_free: Boolean(
+              (orderFormData.items[idx] as any)?.is_free ||
+                String(orderFormData.items[idx]?.price_tier || "").trim().toLowerCase() === "free" ||
+                Number(it.unit_price || 0) === 0
+            ),
+          })),
           p_collection: rpcCollectionArg,
         });
 
@@ -1720,6 +1757,7 @@ export function OrdersPage() {
           setCustomers(getCustomers());
         }
 
+        pendingCreateOrderIdRef.current = null;
         dispatchGlobalStateUpdate({ customerId: orderFormData.customer_id, type: "order_created" });
         toast.success(t("created") || "Order created successfully");
         setDialogOpen(false);
@@ -1727,6 +1765,7 @@ export function OrdersPage() {
     } catch (e: any) {
       toast.error(e.message || "Failed to save order");
     } finally {
+      isSubmittingOrderRef.current = false;
       setSaving(false);
     }
   }
@@ -1755,7 +1794,8 @@ export function OrdersPage() {
       const isNowDelivered = status === "Delivered";
       const wasDelivered = oldStatus === "Delivered";
 
-      // 1. Strict stock validation BEFORE any state, DB, stock, or collection mutation
+      // 1. Strict stock validation BEFORE any state, DB, stock, or collection mutation (ORD-05 / ORD-07)
+      let allowNegativeStock = false;
       const isEnforcingStock = ["Pending", "Approved", "Delivered"].includes(status);
       if (
         orderItemsList.length > 0 &&
@@ -1776,6 +1816,7 @@ export function OrdersPage() {
         }
 
         const reservedMap = getProductReservedStockMap(currentOrders, o.id);
+        const shortfalls: string[] = [];
         for (const [pid, req] of requiredByProduct.entries()) {
           const prod = freshProds.find((p: Product) => String(p.id) === pid);
           const prodName = prod?.name || req.fallbackName;
@@ -1783,13 +1824,23 @@ export function OrdersPage() {
           const otherReserved = reservedMap.get(pid) || 0;
           const availStock = Math.max(0, curStock - otherReserved);
           if (availStock <= 0 || req.qty > availStock) {
-            toast.error(
-              `Insufficient available stock for ${prodName} (need ${req.qty}, available ${availStock}${
-                otherReserved > 0 ? `, ${otherReserved} reserved by other orders` : ""
+            shortfalls.push(
+              `${prodName} (need ${req.qty}, available ${availStock}${
+                otherReserved > 0 ? `, ${otherReserved} reserved` : ""
               })`
             );
+          }
+        }
+        if (shortfalls.length > 0) {
+          if (!isAdmin) {
+            toast.error(`Insufficient available stock: ${shortfalls[0]}`);
             return;
           }
+          const confirmed = window.confirm(
+            `Super Admin Stock Override Required:\n\nInsufficient available stock to mark order ${o.order_number} as ${status}:\n- ${shortfalls.join("\n- ")}\n\nProceed anyway with Admin stock override?`
+          );
+          if (!confirmed) return;
+          allowNegativeStock = true;
         }
       }
 
@@ -1802,10 +1853,15 @@ export function OrdersPage() {
 
       // 2. Confirm order status transition in Supabase FIRST (prefer atomic Postgres RPC)
       if (!isOfflineOnly) {
-        const { data: rpcData, error: rpcErr } = await supabase.rpc("transition_order_status_atomic", {
+        const rpcStatusPayload: Record<string, any> = {
           p_order_id: o.id,
           p_new_status: status,
-        });
+          ...(allowNegativeStock ? { p_allow_negative_stock: true } : {}),
+        };
+        const { data: rpcData, error: rpcErr } = await supabase.rpc(
+          "transition_order_status_atomic",
+          rpcStatusPayload
+        );
 
         if (!rpcErr && rpcData) {
           rpcHandledAll = true;

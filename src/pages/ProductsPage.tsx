@@ -50,6 +50,7 @@ import {
   filterActiveProducts,
   getEffectiveStockQuantity,
   getEffectiveReorderLevel,
+  classifyProductStock,
   canonicalizeCategoryName,
   getCategoryNormalizationKey,
   extractUniqueProductCategories,
@@ -903,7 +904,7 @@ export function ProductsPage() {
       const purchaseCost = Math.max(0, r2(parseFloat(String(rawCost)) || 0));
       const distributorPrice = purchaseCost;
       const dealerPrice = finalDp; // DP = Dealer Price (Selling Base Rate)
-      const reorderLevel = Math.max(0, Math.round(Number(data.reorder_level) || 0));
+      const reorderLevel = getEffectiveReorderLevel(data);
       const unit = data.unit?.trim() || "pcs";
       const isActive = data.is_active ?? true;
 
@@ -1532,7 +1533,29 @@ export function ProductsPage() {
                               >
                                 {p.name}
                               </button>
-                              <p className="text-xs text-muted-foreground">{p.brand ?? "—"}</p>
+                              <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+                                <p className="text-xs text-muted-foreground">{p.brand ?? "—"}</p>
+                                {(() => {
+                                  const stockState = classifyProductStock(p);
+                                  const effStock = getEffectiveStockQuantity(p);
+                                  const effReorder = getEffectiveReorderLevel(p);
+                                  if (stockState === "out_of_stock") {
+                                    return (
+                                      <Badge variant="destructive" className="text-[10px] py-0 px-1.5 h-4">
+                                        {t("outOfStock")} (0)
+                                      </Badge>
+                                    );
+                                  }
+                                  if (stockState === "low_stock") {
+                                    return (
+                                      <Badge variant="warning" className="text-[10px] py-0 px-1.5 h-4">
+                                        {t("lowStockAlert")} ({effStock}/{effReorder})
+                                      </Badge>
+                                    );
+                                  }
+                                  return null;
+                                })()}
+                              </div>
                             </div>
                           </TableCell>
                           <TableCell className="text-sm whitespace-nowrap">{p.category?.name ?? "—"}</TableCell>
