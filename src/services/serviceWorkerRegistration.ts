@@ -1,10 +1,71 @@
 import { toast } from "sonner";
 
-export const ACTIVE_SW_CACHE_NAME = "hamko-erp-cache-v28-20261206";
-export const APP_BUNDLE_VERSION = "v28-20261206";
+export const ACTIVE_SW_CACHE_NAME = "hamko-erp-cache-v29-20261223";
+export const APP_BUNDLE_VERSION = "v29-20261223";
 const BUNDLE_VERSION_STORAGE_KEY = "hamko_erp_bundle_version";
 const RELOAD_GUARD_SESSION_KEY = "hamko_sw_reloaded_version";
+const CHUNK_RECOVERY_SESSION_KEY = "hamko_chunk_reload_at";
 const SW_UPDATE_COOLDOWN_MS = 5 * 60 * 1000; // Debounce SW update probes to at most once per 5 minutes
+
+/**
+ * [PWA-01] Detects Vite/Rollup dynamic import & stale chunk load failures after a new Vercel deployment.
+ */
+export function isChunkLoadError(errLike: unknown): boolean {
+  if (!errLike) return false;
+  const msg = String(
+    (errLike as any)?.message ||
+      (errLike as any)?.reason?.message ||
+      (typeof errLike === "string" ? errLike : ""),
+  ).toLowerCase();
+  const name = String((errLike as any)?.name || "").toLowerCase();
+  return (
+    name === "chunkloaderror" ||
+    msg.includes("chunkloaderror") ||
+    msg.includes("loading chunk") ||
+    msg.includes("failed to fetch dynamically imported module") ||
+    msg.includes("importing a module script failed") ||
+    msg.includes("error loading dynamically imported module") ||
+    msg.includes("unable to preload css")
+  );
+}
+
+/**
+ * [PWA-01] Automatically purges stale caches and performs a single guarded reload when a
+ * stale deployment chunk fails to load (at most once per 60 seconds to prevent reload loops).
+ */
+export function attemptChunkLoadRecovery(errLike: unknown): boolean {
+  if (typeof window === "undefined") return false;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
+  if (!isChunkLoadError(errLike)) return false;
+
+  try {
+    const lastAttemptAt = Number(window.sessionStorage?.getItem(CHUNK_RECOVERY_SESSION_KEY) || "0");
+    if (Number.isFinite(lastAttemptAt) && Date.now() - lastAttemptAt < 60_000) {
+      return false;
+    }
+    window.sessionStorage?.setItem(CHUNK_RECOVERY_SESSION_KEY, String(Date.now()));
+  } catch {
+    // ignore sessionStorage restrictions
+  }
+
+  console.warn("[PWA] Stale JS chunk detected after deployment; clearing cache & reloading cleanly...");
+  try {
+    if (typeof caches !== "undefined") {
+      caches
+        .keys()
+        .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+        .catch(() => null)
+        .finally(() => {
+          window.location.reload();
+        });
+      return true;
+    }
+  } catch {
+    // fallback directly to reload
+  }
+  window.location.reload();
+  return true;
+}
 
 /**
  * Purges ALL outdated Cache Storage buckets on both Web/PWA browsers and Capacitor WebViews
@@ -76,7 +137,7 @@ export function registerServiceWorker(): void {
       // Wildcard purge of ALL non-current caches on load so stale desktop/mobile bundles never persist
       purgeStaleWebViewAndBrowserCaches();
 
-      const registration = await navigator.serviceWorker.register("/sw.js?v=28", {
+      const registration = await navigator.serviceWorker.register("/sw.js?v=29", {
         scope: "/",
         updateViaCache: "none",
       });

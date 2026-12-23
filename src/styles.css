@@ -538,8 +538,8 @@ html {
   box-sizing: border-box;
   font-size: 12px;
   line-height: 1.35;
-  page-break-inside: avoid;
-  break-inside: avoid;
+  page-break-inside: auto;
+  break-inside: auto;
 }
 
 .pi-header {
@@ -1070,8 +1070,16 @@ html {
     break-inside: avoid !important;
   }
 
-  #print-invoice thead {
+  #print-invoice thead,
+  .pi-items-table thead {
     display: table-header-group !important;
+  }
+
+  #print-invoice tfoot,
+  .pi-items-table tfoot,
+  .ledger-table tfoot,
+  .clean-ledger-table tfoot {
+    display: table-footer-group !important;
   }
 
   .print-invoice-root {

@@ -88,6 +88,61 @@ function isValidUuid(str: unknown): str is string {
   );
 }
 
+/**
+ * [AUTH-07] Normalizes Unicode text, strips control / zero-width characters, collapses whitespace.
+ */
+function sanitizeText(raw: unknown, maxLen = 160): string {
+  return String(raw ?? "")
+    .normalize("NFC")
+    .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200D\uFEFF]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLen);
+}
+
+function sanitizePhone(raw: unknown): string | null {
+  const cleaned = String(raw ?? "")
+    .normalize("NFC")
+    .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200D\uFEFF]/g, "")
+    .replace(/[^0-9+\-\s()]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 40);
+  return cleaned || null;
+}
+
+/**
+ * [AUTH-03] Enforces minimum password strength (8+ chars, at least one letter and one digit).
+ */
+function validatePasswordStrength(password: string): string | null {
+  if (password.length < 8 || password.length > 256) {
+    return "Password must be at least 8 characters long.";
+  }
+  if (!/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
+    return "Password must include at least one letter and one number.";
+  }
+  return null;
+}
+
+/**
+ * [AUTH-08] Counts active Super Admin accounts other than `excludeUserId`.
+ */
+async function countOtherActiveSuperAdmins(
+  client: ReturnType<typeof createClient>,
+  excludeUserId: string,
+): Promise<number> {
+  const { data } = await client
+    .from("users")
+    .select("id, role_name, is_active")
+    .neq("id", excludeUserId);
+  if (!Array.isArray(data)) return 0;
+  return data.filter(
+    (u: any) =>
+      u?.is_active !== false &&
+      normalizeRole(u?.role_name).role === "super_admin",
+  ).length;
+}
+
 async function findAuthUserByIdOrEmail(
   adminClient: ReturnType<typeof createClient>,
   candidateIds: Array<string | null | undefined>,
@@ -194,10 +249,10 @@ Deno.serve(async (req: Request) => {
     const callerEmail = (caller.email || "").trim().toLowerCase();
 
     // 2. Authorize strictly from public.users (never user_metadata; exact email equality)
-    let callerProfile: { id: string; auth_user_id?: string | null; role_name: string | null; is_active: boolean | null } | null = null;
+    let callerProfile: { id: string; auth_user_id?: string | null; full_name?: string | null; role_name: string | null; is_active: boolean | null } | null = null;
     const { data: byIdOrAuth } = await adminClient
       .from("users")
-      .select("id, auth_user_id, role_name, is_active")
+      .select("id, auth_user_id, full_name, role_name, is_active")
       .or(`id.eq.${caller.id},auth_user_id.eq.${caller.id}`)
       .limit(1)
       .maybeSingle();
@@ -207,7 +262,7 @@ Deno.serve(async (req: Request) => {
     } else if (callerEmail) {
       const { data: byEmail } = await adminClient
         .from("users")
-        .select("id, auth_user_id, role_name, is_active")
+        .select("id, auth_user_id, full_name, role_name, is_active")
         .eq("email", callerEmail)
         .limit(1)
         .maybeSingle();
@@ -234,6 +289,20 @@ Deno.serve(async (req: Request) => {
       );
     }
 
+    // [AUTH-09] Request-scoped service client propagating the verified caller's UUID to DB audit triggers
+    const auditedAdminClient = createClient(supabaseUrl, serviceRoleKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+      },
+      global: {
+        headers: {
+          "x-audit-actor-id": callerProfile.id,
+        },
+      },
+    });
+
     // 3. Parse & route request action (`create` | `update` | `delete`, defaulting to `create`)
     const body = await req.json().catch(() => null);
     if (!body || typeof body !== "object") {
@@ -250,10 +319,9 @@ Deno.serve(async (req: Request) => {
     if (action === "update") {
       const targetUserId = String((body as any).userId || (body as any).id || "").trim();
       const hintedAuthUserId = String((body as any).authUserId || (body as any).auth_user_id || "").trim();
-      const fullName = String((body as any).fullName || (body as any).full_name || "").trim();
-      const requestedEmail = String((body as any).email || "").trim().toLowerCase();
-      const phoneRaw = String((body as any).phone || "").trim();
-      const phone = phoneRaw ? phoneRaw.slice(0, 40) : null;
+      const fullName = sanitizeText((body as any).fullName || (body as any).full_name, 160);
+      const requestedEmail = sanitizeText((body as any).email, 254).toLowerCase();
+      const phone = sanitizePhone((body as any).phone);
       const newPassword = String((body as any).newPassword || (body as any).password || "").trim();
       const requestedIsActive = (body as any).is_active !== false;
       const requestedRoleNorm = normalizeRole((body as any).role || (body as any).role_name);
@@ -279,12 +347,15 @@ Deno.serve(async (req: Request) => {
           corsHeaders,
         );
       }
-      if (newPassword && (newPassword.length < 6 || newPassword.length > 256)) {
-        return jsonResponse(
-          { error: "New password must be at least 6 characters long.", code: "INVALID_PASSWORD", actionHandled: true },
-          400,
-          corsHeaders,
-        );
+      if (newPassword) {
+        const pwErr = validatePasswordStrength(newPassword);
+        if (pwErr) {
+          return jsonResponse(
+            { error: pwErr, code: "INVALID_PASSWORD", actionHandled: true },
+            400,
+            corsHeaders,
+          );
+        }
       }
 
       const { data: targetRow, error: targetFetchErr } = await adminClient
@@ -308,13 +379,42 @@ Deno.serve(async (req: Request) => {
         (Boolean(targetRow.auth_user_id) && targetRow.auth_user_id === caller.id) ||
         (Boolean(currentEmail) && currentEmail === callerEmail);
 
-      // Guard against self-demotion or self-deactivation
+      // [AUTH-08] Explicit guard against self-demotion, self-deactivation, and removing last active Super Admin
       const prevRoleNorm = normalizeRole(targetRow.role_name);
+      if (isSelf && (requestedRoleNorm.role !== prevRoleNorm.role || !requestedIsActive)) {
+        return jsonResponse(
+          {
+            error: "Safety Guard: You cannot demote or deactivate your own active account.",
+            code: "SELF_DEMOTE_BLOCKED",
+            actionHandled: true,
+          },
+          400,
+          corsHeaders,
+        );
+      }
+
       const finalRole = isSelf ? prevRoleNorm : requestedRoleNorm;
       const finalIsActive = isSelf ? true : requestedIsActive;
+      const wasActiveSuperAdmin = targetRow.is_active !== false && prevRoleNorm.role === "super_admin";
+      const staysActiveSuperAdmin = finalIsActive && finalRole.role === "super_admin";
+      if (wasActiveSuperAdmin && !staysActiveSuperAdmin) {
+        const remainingSuperAdmins = await countOtherActiveSuperAdmins(adminClient, targetRow.id);
+        if (remainingSuperAdmins < 1) {
+          return jsonResponse(
+            {
+              error: "Safety Guard: Cannot demote or deactivate the last active Super Admin account.",
+              code: "LAST_SUPER_ADMIN_PROTECTED",
+              actionHandled: true,
+            },
+            400,
+            corsHeaders,
+          );
+        }
+      }
+
       const effectiveEmail = requestedEmail || currentEmail;
       const emailChanged = Boolean(effectiveEmail && effectiveEmail !== currentEmail);
-      const passwordChanged = Boolean(newPassword.length >= 6);
+      const passwordChanged = Boolean(newPassword.length >= 8);
       const roleChanged = prevRoleNorm.role !== finalRole.role || prevRoleNorm.role_name !== finalRole.role_name;
       const deactivatedNow = targetRow.is_active !== false && !finalIsActive;
 
@@ -409,7 +509,7 @@ Deno.serve(async (req: Request) => {
       }
 
       const nowIso = new Date().toISOString();
-      const { data: updatedUser, error: dbUpdErr } = await adminClient
+      const { data: updatedUser, error: dbUpdErr } = await auditedAdminClient
         .from("users")
         .update({
           full_name: fullName,
@@ -503,6 +603,22 @@ Deno.serve(async (req: Request) => {
         );
       }
 
+      // [AUTH-08] Prevent deleting or deactivating the last active Super Admin
+      if (targetRow && targetRow.is_active !== false && normalizeRole(targetRow.role_name).role === "super_admin") {
+        const remainingSuperAdmins = await countOtherActiveSuperAdmins(adminClient, targetRow.id);
+        if (remainingSuperAdmins < 1) {
+          return jsonResponse(
+            {
+              error: "Safety Guard: Cannot delete or deactivate the last active Super Admin account.",
+              code: "LAST_SUPER_ADMIN_PROTECTED",
+              actionHandled: true,
+            },
+            400,
+            corsHeaders,
+          );
+        }
+      }
+
       const authUser = await findAuthUserByIdOrEmail(
         adminClient,
         [targetRow?.auth_user_id, hintedAuthUserId, targetUserId],
@@ -514,9 +630,9 @@ Deno.serve(async (req: Request) => {
       let authBanned = false;
       let sessionsRevoked = false;
 
-      // 1. Attempt hard delete of `public.users` row first
+      // 1. Attempt hard delete of `public.users` row first (via auditedAdminClient for actor attribution)
       if (targetRow) {
-        const { data: deletedRows, error: delErr } = await adminClient
+        const { data: deletedRows, error: delErr } = await auditedAdminClient
           .from("users")
           .delete()
           .eq("id", targetRow.id)
@@ -524,7 +640,7 @@ Deno.serve(async (req: Request) => {
 
         if (delErr || !Array.isArray(deletedRows) || deletedRows.length === 0) {
           // Foreign-key references exist — deactivate atomically so login & RLS are blocked
-          const { data: deactRows, error: deactErr } = await adminClient
+          const { data: deactRows, error: deactErr } = await auditedAdminClient
             .from("users")
             .update({ is_active: false, updated_at: new Date().toISOString() })
             .eq("id", targetRow.id)
@@ -622,10 +738,9 @@ Deno.serve(async (req: Request) => {
     // =========================================================================
     // ACTION: CREATE USER (Default)
     // =========================================================================
-    const fullName = String((body as any).fullName || "").trim();
-    const email = String((body as any).email || "").trim().toLowerCase();
-    const phoneRaw = String((body as any).phone || "").trim();
-    const phone = phoneRaw ? phoneRaw.slice(0, 40) : null;
+    const fullName = sanitizeText((body as any).fullName, 160);
+    const email = sanitizeText((body as any).email, 254).toLowerCase();
+    const phone = sanitizePhone((body as any).phone);
     const password = String((body as any).password || "").trim();
     const isActive = (body as any).is_active !== false;
     const { role, role_name: roleLabel } = normalizeRole((body as any).role);
@@ -636,8 +751,9 @@ Deno.serve(async (req: Request) => {
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       return jsonResponse({ error: "Please provide a valid email address.", code: "INVALID_EMAIL" }, 400, corsHeaders);
     }
-    if (password.length < 6 || password.length > 256) {
-      return jsonResponse({ error: "Password must be at least 6 characters long.", code: "INVALID_PASSWORD" }, 400, corsHeaders);
+    const pwErr = validatePasswordStrength(password);
+    if (pwErr) {
+      return jsonResponse({ error: pwErr, code: "INVALID_PASSWORD" }, 400, corsHeaders);
     }
 
     // 4. Reject if email already exists in public.users (exact lowercase equality)
@@ -753,7 +869,7 @@ Deno.serve(async (req: Request) => {
 
     // 6. Insert linked row into public.users atomically (rollback newly created Auth user on DB failure)
     const nowIso = new Date().toISOString();
-    const { data: insertedUser, error: insertErr } = await adminClient
+    const { data: insertedUser, error: insertErr } = await auditedAdminClient
       .from("users")
       .insert({
         id: targetUserId,

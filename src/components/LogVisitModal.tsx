@@ -8,6 +8,14 @@ import { Textarea } from "@/components/ui/textarea";
 import { MapPin, Loader2 } from "lucide-react";
 import { useI18n } from "@/lib/i18n";
 import type { Customer } from "@/lib/supabase";
+import {
+  getDhakaDateKey,
+  getDhakaTodayDateKey,
+  getDhakaNowDateTimeLocal,
+  toDhakaDateTimeLocal,
+  parseDhakaDateTimeToIso,
+} from "@/lib/utils";
+import { sanitizeTextInput } from "@/lib/payloadSanitizer";
 import { toast } from "sonner";
 
 export interface LogVisitModalProps {
@@ -27,15 +35,16 @@ export interface LogVisitModalProps {
 }
 
 export function toDateTimeLocalString(date: Date | string = new Date()): string {
-  const d = typeof date === "string" ? new Date(date) : date;
-  if (isNaN(d.getTime())) return "";
-  const pad = (n: number) => String(n).padStart(2, "0");
-  const year = d.getFullYear();
-  const month = pad(d.getMonth() + 1);
-  const day = pad(d.getDate());
-  const hours = pad(d.getHours());
-  const minutes = pad(d.getMinutes());
-  return `${year}-${month}-${day}T${hours}:${minutes}`;
+  return toDhakaDateTimeLocal(date);
+}
+
+export function isValidVisitCoordinates(lat: number | null | undefined, lng: number | null | undefined): boolean {
+  if (lat === null || lat === undefined || lng === null || lng === undefined) return false;
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return false;
+  // Reject (0, 0) Null-Island bogus GPS fix
+  if (Math.abs(lat) < 0.0001 && Math.abs(lng) < 0.0001) return false;
+  return true;
 }
 
 export function LogVisitModal({
@@ -65,7 +74,7 @@ export function LogVisitModal({
     const justOpened = open && !prevOpenRef.current;
     if (justOpened) {
       setCustomerId("");
-      setVisitDate(toDateTimeLocalString(new Date()));
+      setVisitDate(getDhakaNowDateTimeLocal());
       setPurpose("");
       setOutcome("");
       setNotes("");
@@ -89,6 +98,11 @@ export function LogVisitModal({
         setCapturingLocation(false);
         const lat = position.coords.latitude;
         const lng = position.coords.longitude;
+        if (!isValidVisitCoordinates(lat, lng)) {
+          setCoords(null);
+          toast.warning("GPS returned invalid coordinates (0, 0). Location was not attached.");
+          return;
+        }
         setCoords({ lat, lng });
         toast.success("GPS location captured successfully");
       },
@@ -120,15 +134,19 @@ export function LogVisitModal({
     if (!visitDate || !visitDate.trim()) {
       errors.visit_date = "Visit date is required.";
     } else {
-      const parsedDate = new Date(visitDate);
-      const startOfToday = new Date();
-      startOfToday.setHours(0, 0, 0, 0);
+      // [SFA-02] Validate check-in timestamp strictly in Asia/Dhaka (+06:00) calendar day & reject future skew
+      const visitIso = parseDhakaDateTimeToIso(visitDate);
+      const parsedDate = new Date(visitIso);
+      const visitDayKey = getDhakaDateKey(visitIso);
+      const todayDhakaKey = getDhakaTodayDateKey();
+      const maxFutureMs = Date.now() + 5 * 60 * 1000;
 
-      // Anti-Fraud check: strictly block invalid (NaN) dates and past dates prior to today (CRUD-05)
-      if (isNaN(parsedDate.getTime())) {
+      if (isNaN(parsedDate.getTime()) || !visitDayKey) {
         errors.visit_date = "Please enter a valid visit date and time.";
-      } else if (parsedDate.getTime() < startOfToday.getTime()) {
+      } else if (visitDayKey < todayDhakaKey) {
         errors.visit_date = "Backdated visit logs are strictly prohibited. Visits must be recorded in real-time.";
+      } else if (parsedDate.getTime() > maxFutureMs) {
+        errors.visit_date = "Future check-in timestamps are not allowed. Please use the current Dhaka time.";
       }
     }
 
@@ -142,22 +160,20 @@ export function LogVisitModal({
       return;
     }
 
-    // Validate optional GPS coordinates are strictly within WGS-84 bounds
-    const validLat =
-      coords && Number.isFinite(coords.lat) && coords.lat >= -90 && coords.lat <= 90 ? coords.lat : null;
-    const validLng =
-      coords && Number.isFinite(coords.lng) && coords.lng >= -180 && coords.lng <= 180 ? coords.lng : null;
+    // [SFA-02] Ensure GPS coordinates are either a valid paired WGS-84 non-zero fix or both null
+    const hasValidPair = Boolean(coords && isValidVisitCoordinates(coords.lat, coords.lng));
+    const validLat = hasValidPair && coords ? coords.lat : null;
+    const validLng = hasValidPair && coords ? coords.lng : null;
 
-    // Convert validated local datetime to ISO string for backend/state storage
-    const parsedDate = new Date(visitDate);
-    const visitDateIso = parsedDate.toISOString();
+    // Convert validated Asia/Dhaka datetime-local string to unambiguous ISO timestamp
+    const visitDateIso = parseDhakaDateTimeToIso(visitDate);
 
     await onSave({
       customer_id: customerId,
       visit_date: visitDateIso,
-      purpose: purpose.trim() || undefined,
-      outcome: outcome.trim() || undefined,
-      notes: notes.trim() || undefined,
+      purpose: sanitizeTextInput(purpose, { maxLength: 200 }) || undefined,
+      outcome: sanitizeTextInput(outcome, { maxLength: 500, multiline: true }) || undefined,
+      notes: sanitizeTextInput(notes, { maxLength: 1000, multiline: true }) || undefined,
       latitude: validLat,
       longitude: validLng,
     });
@@ -219,7 +235,8 @@ export function LogVisitModal({
             name="visit_date"
             type="datetime-local"
             value={visitDate}
-            min={toDateTimeLocalString(new Date(new Date().setHours(0, 0, 0, 0)))}
+            min={`${getDhakaTodayDateKey()}T00:00`}
+            max={getDhakaNowDateTimeLocal()}
             onChange={(e) => {
               setVisitDate(e.target.value);
               if (formErrors.visit_date) {

@@ -16,6 +16,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import {
   purgeStaleWebViewAndBrowserCaches,
   registerServiceWorker,
+  attemptChunkLoadRecovery,
 } from "./services/serviceWorkerRegistration";
 
 // Non-visible technical developer metadata
@@ -39,9 +40,20 @@ if (typeof window !== "undefined") {
     // Ignore if already defined
   }
 
+  // [PWA-01] Automatic guarded recovery when Vite preload fails on stale chunks after a fresh deployment
+  window.addEventListener("vite:preloadError", (event: any) => {
+    if (attemptChunkLoadRecovery(event?.payload || new Error("ChunkLoadError: vite preload failed"))) {
+      event?.preventDefault?.();
+    }
+  });
+
   // Global safety net for unhandled async promise rejections
   window.addEventListener("unhandledrejection", (event) => {
     const reason = event.reason;
+    if (attemptChunkLoadRecovery(reason)) {
+      event.preventDefault();
+      return;
+    }
     const msg = reason instanceof Error ? reason.message : String(reason || "Unknown async error");
     console.error("[ERP] Unhandled promise rejection:", msg, reason);
   });

@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { pushBackButtonModalHandler } from "@/components/ui/dialog";
 import { useI18n } from "@/lib/i18n";
 import {
   type AppUpdateCheckResult,
@@ -96,9 +97,13 @@ export function AppUpdateModal({ open, updateInfo, onClose }: AppUpdateModalProp
         onClose();
       }
     };
+    const unregisterBack = pushBackButtonModalHandler(() => {
+      if (!isForced && !isDownloading) onClose();
+    });
     window.addEventListener("keydown", handler);
     document.body.style.overflow = "hidden";
     return () => {
+      unregisterBack();
       window.removeEventListener("keydown", handler);
       document.body.style.overflow = "";
     };

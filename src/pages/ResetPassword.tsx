@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "react";
-import { supabase } from "@/lib/supabase";
+import { supabase, capacitorAuthStorage, SUPABASE_AUTH_STORAGE_KEY } from "@/lib/supabase";
+import { validatePasswordStrength } from "@/lib/utils";
 import { useRouter } from "@/router";
 import { useTheme } from "@/lib/theme";
 import { useI18n } from "@/lib/i18n";
@@ -162,12 +163,15 @@ export function ResetPassword() {
     };
   }, [query, navigate]);
 
+  const pwStrength = validatePasswordStrength(password);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
 
-    if (!password || password.length < 6) {
-      toast.error("Password must be at least 6 characters long.");
+    const strengthCheck = validatePasswordStrength(password);
+    if (!strengthCheck.valid) {
+      toast.error(strengthCheck.error || "Password must be at least 8 characters and include a letter and a number.");
       return;
     }
 
@@ -188,13 +192,20 @@ export function ResetPassword() {
         return;
       }
 
-      // Terminate the recovery session so clean sign-in is required with new credentials
+      // [AUTH-03] Force global session revocation & clear local auth storage so clean fresh login is required
       try {
-        await supabase.auth.signOut();
-      } catch {}
+        await supabase.auth.signOut({ scope: "global" });
+      } catch {
+        await supabase.auth.signOut({ scope: "local" }).catch(() => {});
+      }
+      try {
+        await Promise.resolve(capacitorAuthStorage.removeItem(SUPABASE_AUTH_STORAGE_KEY));
+      } catch {
+        // ignore
+      }
 
       setIsSuccess(true);
-      toast.success("Password updated successfully! Please sign in with your new credentials.");
+      toast.success("Password updated successfully! All previous sessions were signed out—please sign in with your new password.");
 
       const navTimer = setTimeout(() => {
         navigate("/login");
@@ -326,8 +337,8 @@ export function ResetPassword() {
                       id="reset-new-password"
                       type={showPassword ? "text" : "password"}
                       required
-                      minLength={6}
-                      placeholder="At least 6 characters"
+                      minLength={8}
+                      placeholder="Min 8 chars, letter + number"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       className="pl-9 pr-9 h-9 text-xs"
@@ -355,7 +366,7 @@ export function ResetPassword() {
                       id="reset-confirm-password"
                       type={showConfirmPassword ? "text" : "password"}
                       required
-                      minLength={6}
+                      minLength={8}
                       placeholder="Re-enter new password"
                       value={confirmPassword}
                       onChange={(e) => setConfirmPassword(e.target.value)}
@@ -370,9 +381,20 @@ export function ResetPassword() {
                       {showConfirmPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                     </button>
                   </div>
-                  <p className="text-[11px] text-muted-foreground">
-                    Must be at least 6 characters and match exactly.
-                  </p>
+                  <div className="flex flex-wrap gap-x-3 gap-y-1 pt-1 text-[11px]">
+                    <span className={pwStrength.checks.minLength ? "text-emerald-600 font-medium" : "text-muted-foreground"}>
+                      {pwStrength.checks.minLength ? "✓" : "•"} 8+ characters
+                    </span>
+                    <span className={pwStrength.checks.hasLetter ? "text-emerald-600 font-medium" : "text-muted-foreground"}>
+                      {pwStrength.checks.hasLetter ? "✓" : "•"} 1+ letter
+                    </span>
+                    <span className={pwStrength.checks.hasNumber ? "text-emerald-600 font-medium" : "text-muted-foreground"}>
+                      {pwStrength.checks.hasNumber ? "✓" : "•"} 1+ number
+                    </span>
+                    <span className={confirmPassword && password === confirmPassword ? "text-emerald-600 font-medium" : "text-muted-foreground"}>
+                      {confirmPassword && password === confirmPassword ? "✓" : "•"} Matches
+                    </span>
+                  </div>
                 </div>
 
                 <div className="pt-2 space-y-2">

@@ -84,6 +84,31 @@ export function isRlsOrPermissionError(err: unknown): boolean {
  */
 export const DASHBOARD_QUERY_TIMEOUT_MS = 9000;
 
+// [API-06] Lightweight failed-fetch tracker supplementing navigator.onLine on mobile/captive portals
+let lastNetworkProbeFailureMs = 0;
+const NETWORK_FAILURE_WINDOW_MS = 12_000;
+
+if (typeof window !== "undefined") {
+  window.addEventListener("online", () => {
+    lastNetworkProbeFailureMs = 0;
+  });
+}
+
+export function markNetworkFailureDetected(): void {
+  lastNetworkProbeFailureMs = Date.now();
+}
+
+export function markNetworkReachable(): void {
+  lastNetworkProbeFailureMs = 0;
+}
+
+export function isEffectivelyOffline(): boolean {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return true;
+  }
+  return lastNetworkProbeFailureMs > 0 && Date.now() - lastNetworkProbeFailureMs < NETWORK_FAILURE_WINDOW_MS;
+}
+
 export type SupabaseFailureKind = "timeout" | "offline" | "cors_or_network" | "auth" | "server";
 
 export interface ClassifiedSupabaseError {
@@ -92,6 +117,213 @@ export interface ClassifiedSupabaseError {
   userMessageBn: string;
   canRetry: boolean;
   rawMessage: string;
+}
+
+/**
+ * [API-03] Standardizes Postgres, PostgREST, Edge Function, and network errors into clean,
+ * user-friendly messages (stripping raw JSON blobs, stack traces, and internal Postgres noise).
+ */
+export function formatUserFriendlyError(
+  err: unknown,
+  fallback = "Operation failed. Please try again.",
+): string {
+  if (!err) return fallback;
+  const anyErr = err as Record<string, any>;
+  const code = String(anyErr?.code || "").trim().toUpperCase();
+  const status = Number(anyErr?.status || 0);
+  let raw = String(
+    anyErr?.message || anyErr?.error_description || anyErr?.error || anyErr?.details || (typeof err === "string" ? err : ""),
+  ).trim();
+
+  // Unwrap accidental stringified JSON error bodies
+  if (raw.startsWith("{") && raw.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(raw);
+      raw = String(parsed?.error || parsed?.message || parsed?.msg || raw).trim();
+    } catch {
+      // keep raw
+    }
+  }
+  // Strip stack traces if accidentally embedded
+  const firstLine = raw.split(/\r?\n/)[0]?.trim() || "";
+  const lower = firstLine.toLowerCase();
+
+  if (code === "23505" || lower.includes("duplicate key value")) {
+    return "A record with this unique identifier already exists.";
+  }
+  if (code === "23503" || lower.includes("violates foreign key constraint")) {
+    return "This record is linked to existing transactions and cannot be modified or deleted.";
+  }
+  if (code === "22P02" || lower.includes("invalid input syntax")) {
+    return "One or more input fields contain an invalid format. Please check your entries.";
+  }
+  if (code === "23514" || lower.includes("violates check constraint")) {
+    return "One or more entered values are outside the allowed range.";
+  }
+  if (code === "42501" || status === 403 || lower.includes("row-level security") || lower.includes("permission denied")) {
+    return "Permission denied: you do not have access to perform this action.";
+  }
+  if (status === 429 || lower.includes("rate limit") || lower.includes("too many requests")) {
+    return "Too many requests. Please wait a moment and try again.";
+  }
+  if (code === "P0001" && firstLine) {
+    // Business rule exception raised intentionally by Postgres RPC/trigger
+    return firstLine.replace(/^error:\s*/i, "");
+  }
+
+  const classified = classifySupabaseError(err);
+  if (classified.kind === "offline" || classified.kind === "timeout" || classified.kind === "cors_or_network" || classified.kind === "auth") {
+    return classified.userMessage;
+  }
+
+  if (firstLine && firstLine.length <= 240 && !firstLine.includes("at Object.") && !firstLine.includes("webpack")) {
+    return firstLine.replace(/^error:\s*/i, "");
+  }
+  return fallback;
+}
+
+function isTransientRetryableError(err: unknown): boolean {
+  if (!err) return false;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
+  const anyErr = err as Record<string, any>;
+  if (anyErr?.name === "AbortError" && !String(anyErr?.message || "").toLowerCase().includes("timed out")) {
+    return false;
+  }
+  const status = Number(anyErr?.status || 0);
+  if (status >= 400 && status < 500 && status !== 408 && status !== 429) return false;
+  if (status === 502 || status === 503 || status === 504 || status === 408) return true;
+  if (isRlsOrPermissionError(err)) return false;
+  const code = String(anyErr?.code || "");
+  if (/^(22|23|42|P0)/.test(code)) return false;
+  const classified = classifySupabaseError(err);
+  return classified.kind === "timeout" || classified.kind === "cors_or_network";
+}
+
+/**
+ * [API-02] Executes an async operation with per-attempt timeout and exponential backoff retry
+ * on transient network/5xx errors. Never retries 4xx, RLS, auth, or business-rule errors.
+ */
+export async function withRetryAndTimeout<T>(
+  operationFactory: (attempt: number) => PromiseLike<T>,
+  options?: {
+    retries?: number;
+    timeoutMs?: number;
+    baseDelayMs?: number;
+    label?: string;
+    signal?: AbortSignal;
+    shouldRetryResult?: (result: T) => boolean;
+  },
+): Promise<T> {
+  const maxRetries = Math.max(0, Math.min(4, options?.retries ?? 2));
+  const timeoutMs = options?.timeoutMs ?? DASHBOARD_QUERY_TIMEOUT_MS;
+  const baseDelayMs = options?.baseDelayMs ?? 450;
+  const label = options?.label ?? "Supabase request";
+
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (options?.signal?.aborted) {
+      const abortErr = new Error(`${label} aborted`);
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+
+    try {
+      const result = await withQueryTimeout(operationFactory(attempt), timeoutMs, label);
+      if (attempt < maxRetries && options?.shouldRetryResult?.(result)) {
+        const delay = baseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 150);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        continue;
+      }
+      markNetworkReachable();
+      return result;
+    } catch (err) {
+      lastError = err;
+      const classified = classifySupabaseError(err);
+      if (classified.kind === "offline" || classified.kind === "cors_or_network") {
+        markNetworkFailureDetected();
+      }
+      if (attempt >= maxRetries || !isTransientRetryableError(err) || options?.signal?.aborted) {
+        throw err;
+      }
+      const delay = baseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 180);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+  throw lastError;
+}
+
+/**
+ * [API-02 & API-03] Safe Supabase Edge Function invoker with timeout, optional transient retry,
+ * and standardized JSON error body extraction.
+ */
+export async function invokeEdgeFunctionSafe<T = any>(
+  client: { functions: { invoke: (fn: string, opts?: any) => Promise<{ data: any; error: any }> } },
+  functionName: string,
+  body: Record<string, any>,
+  options?: {
+    timeoutMs?: number;
+    retries?: number;
+    label?: string;
+    headers?: Record<string, string>;
+  },
+): Promise<{ data: T | null; error: { message: string; code?: string; status?: number } | null }> {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    markNetworkFailureDetected();
+    return {
+      data: null,
+      error: { message: "You appear to be offline. Please check your internet connection.", code: "OFFLINE" },
+    };
+  }
+
+  try {
+    const res = await withRetryAndTimeout(
+      () =>
+        client.functions.invoke(functionName, {
+          body,
+          ...(options?.headers ? { headers: options.headers } : {}),
+        }),
+      {
+        retries: options?.retries ?? 0,
+        timeoutMs: options?.timeoutMs ?? 14_000,
+        label: options?.label || `Edge Function ${functionName}`,
+        shouldRetryResult: (r) => Boolean(r?.error && isTransientRetryableError(r.error)),
+      },
+    );
+
+    if (res.error) {
+      let msg = String((res.error as any)?.message || "Edge Function request failed.");
+      let code: string | undefined = (res.error as any)?.code;
+      let status: number | undefined = Number((res.error as any)?.context?.status || (res.error as any)?.status || 0) || undefined;
+      const ctx = (res.error as any)?.context;
+      if (ctx && typeof ctx.json === "function") {
+        try {
+          const parsed = await ctx.clone().json();
+          if (parsed?.error) msg = String(parsed.error);
+          if (parsed?.code) code = String(parsed.code);
+        } catch {
+          // ignore unparseable context
+        }
+      }
+      return {
+        data: null,
+        error: {
+          message: formatUserFriendlyError({ message: msg, code, status }, msg),
+          code,
+          status,
+        },
+      };
+    }
+
+    return { data: res.data as T, error: null };
+  } catch (err: any) {
+    return {
+      data: null,
+      error: {
+        message: formatUserFriendlyError(err, `Failed to call ${functionName}.`),
+        code: err?.code,
+      },
+    };
+  }
 }
 
 /**
@@ -229,20 +461,37 @@ export async function fetchAllPaginated<T>(
     maxRows?: number;
     timeoutMs?: number;
     label?: string;
+    signal?: AbortSignal;
+    retries?: number;
   },
 ): Promise<{ data: T[] | null; error: any }> {
   const pageSize = Math.max(100, Math.min(1000, options?.pageSize ?? 1000));
   const maxRows = Math.max(pageSize, options?.maxRows ?? 25000);
   const timeoutMs = options?.timeoutMs ?? 12000;
   const label = options?.label ?? "Paginated Supabase query";
+  const retries = options?.retries ?? 1;
 
   const accumulated: T[] = [];
   let offset = 0;
 
   while (offset < maxRows) {
+    if (options?.signal?.aborted) {
+      const abortErr = new Error(`${label} cancelled`);
+      abortErr.name = "AbortError";
+      return { data: null, error: abortErr };
+    }
     const to = Math.min(offset + pageSize - 1, maxRows - 1);
     try {
-      const res = await withQueryTimeout(queryFactory(offset, to), timeoutMs, `${label} [${offset}-${to}]`);
+      const res = await withRetryAndTimeout(
+        () => queryFactory(offset, to),
+        {
+          retries,
+          timeoutMs,
+          label: `${label} [${offset}-${to}]`,
+          signal: options?.signal,
+          shouldRetryResult: (r) => Boolean(r?.error && isTransientRetryableError(r.error)),
+        },
+      );
       if (res.error) {
         console.warn(`[fetchAllPaginated] ${label} failed at offset ${offset}:`, res.error.message || res.error);
         // Never return partial truncated pages with error: null — callers must NOT treat incomplete pages as full authoritative state

@@ -9,7 +9,7 @@ export const Table = forwardRef<HTMLTableElement, TableProps>(
   ({ className, containerClassName, ...props }, ref) => (
     <div
       className={cn(
-        "relative w-full max-w-full overflow-auto max-h-[calc(100vh-260px)] min-h-0 print:max-h-none print:overflow-visible",
+        "relative w-full max-w-full overflow-x-auto overflow-y-auto overscroll-x-contain [-webkit-overflow-scrolling:touch] max-h-[calc(100vh-260px)] min-h-0 print:max-h-none print:overflow-visible",
         containerClassName,
       )}
     >
@@ -24,7 +24,7 @@ export const TableHeader = forwardRef<HTMLTableSectionElement, HTMLAttributes<HT
     <thead
       ref={ref}
       className={cn(
-        "sticky top-0 z-20 bg-white/85 dark:bg-slate-900/90 backdrop-blur-md shadow-[inset_0_-1px_0_0_rgba(148,163,184,0.3)] dark:shadow-[inset_0_-1px_0_0_rgba(255,255,255,0.12)] [&_tr]:border-b [&_tr]:border-slate-200/60 dark:[&_tr]:border-white/10 [&_tr]:bg-transparent [&_tr]:hover:bg-transparent [&_tr]:backdrop-blur-none [&_th]:bg-white/85 dark:[&_th]:bg-slate-900/90 [&_th]:backdrop-blur-md print:static print:bg-white print:shadow-none",
+        "sticky top-0 z-20 bg-card/95 dark:bg-slate-900/95 backdrop-blur-md shadow-[inset_0_-1px_0_0_rgba(148,163,184,0.3)] dark:shadow-[inset_0_-1px_0_0_rgba(255,255,255,0.12)] [&_tr]:border-b [&_tr]:border-slate-200/60 dark:[&_tr]:border-white/10 [&_tr]:bg-transparent [&_tr]:hover:bg-transparent [&_tr]:backdrop-blur-none [&_th]:bg-card/95 dark:[&_th]:bg-slate-900/95 [&_th]:backdrop-blur-md print:static print:bg-white print:shadow-none",
         className,
       )}
       {...props}

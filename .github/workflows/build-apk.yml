@@ -200,8 +200,11 @@ jobs:
           VITE_SUPABASE_URL: 'https://aqbacbamlvwymiedubli.supabase.co'
           VITE_SUPABASE_ANON_KEY: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImFxYmFjYmFtbHZ3eW1pZWR1YmxpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTE2MjE5MzgsImV4cCI6MjEwNzE5NzkzOH0.Dcf5SeMgcZQNgDnvKyQmI9tUVgaT2Jbn_k8L-YDQkvI'
         run: |
+          # [CICD-02] Enforce strict TypeScript typecheck & production Vite bundle verification before APK packaging
           npx tsc --noEmit
           npm run build
+          test -f dist/index.html
+          ls dist/assets/index-*.js >/dev/null
           grep -q "3-Tier Chain Discount" dist/assets/*.js
 
       - name: Hard sync Capacitor Android assets
@@ -402,47 +405,60 @@ jobs:
             exit 1
           fi
 
-          # Preserve the newly generated version metadata before syncing with remote main
+          # [CICD-03] Deterministic canonical version sync & clean working tree guarantee
           cp public/version.json /tmp/hamko-new-version.json
+          rm -f release-notes.md
           git checkout -- .
           git fetch origin "${GITHUB_REF_NAME}"
           git reset --hard "origin/${GITHUB_REF_NAME}"
 
-          # Apply verified version bump atomically onto latest origin/main (preserving any concurrent package.json deps)
+          # Apply verified version bump atomically onto latest origin/main with deterministic key order
           VERIFIED_URL="$VERIFIED_URL" node -e '
             const fs = require("fs");
-            const newVer = JSON.parse(fs.readFileSync("/tmp/hamko-new-version.json", "utf8"));
-            newVer.apkUrl = process.env.VERIFIED_URL || newVer.apkUrl;
+            const rawNewVer = JSON.parse(fs.readFileSync("/tmp/hamko-new-version.json", "utf8"));
 
             const curPub = fs.existsSync("public/version.json")
               ? JSON.parse(fs.readFileSync("public/version.json", "utf8"))
               : {};
             const curCode = Number(curPub.versionCode) || 0;
-            const targetCode = Number(newVer.versionCode) || 0;
+            const targetCode = Number(rawNewVer.versionCode) || 0;
             if (curCode > targetCode) {
               console.log(`Remote main already has newer versionCode (${curCode} > ${targetCode}); skipping version write.`);
               process.exit(0);
             }
 
-            const jsonOut = JSON.stringify(newVer, null, 2) + "\n";
+            const canonicalVersion = {
+              platform: "android",
+              version: String(rawNewVer.version),
+              versionCode: targetCode,
+              minSupportedVersion: String(rawNewVer.minSupportedVersion || curPub.minSupportedVersion || "1.0.0"),
+              forceUpdate: Boolean(rawNewVer.forceUpdate),
+              apkUrl: String(process.env.VERIFIED_URL || rawNewVer.apkUrl),
+              releaseNotes: String(rawNewVer.releaseNotes || ""),
+              developer: String(rawNewVer.developer || "Rabiul Sabur"),
+              developerBn: String(rawNewVer.developerBn || "রবিউল সবুর"),
+              releasedAt: String(rawNewVer.releasedAt),
+            };
+
+            const jsonOut = JSON.stringify(canonicalVersion, null, 2) + "\n";
             fs.writeFileSync("public/version.json", jsonOut, "utf8");
             fs.writeFileSync("version.json", jsonOut, "utf8");
 
             const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            pkg.version = newVer.version;
-            pkg.versionCode = newVer.versionCode;
+            pkg.version = canonicalVersion.version;
+            pkg.versionCode = canonicalVersion.versionCode;
             fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n", "utf8");
 
             if (fs.existsSync("capacitor.config.ts")) {
               const capRaw = fs.readFileSync("capacitor.config.ts", "utf8");
               const capUpdated = capRaw.replace(
                 /(version:\s*["\x27])([^"\x27]+)(["\x27])/,
-                (_, prefix, _oldVal, suffix) => `${prefix}${newVer.version}${suffix}`
+                (_, prefix, _oldVal, suffix) => `${prefix}${canonicalVersion.version}${suffix}`
               );
               fs.writeFileSync("capacitor.config.ts", capUpdated, "utf8");
             }
           '
-          rm -f /tmp/hamko-new-version.json
+          rm -f /tmp/hamko-new-version.json release-notes.md
 
           if [ -n "$(git status --porcelain public/version.json version.json package.json capacitor.config.ts)" ]; then
             git config user.name "github-actions[bot]"
@@ -453,4 +469,12 @@ jobs:
             echo "Committed & pushed auto-bumped version v${APP_VERSION_NAME} (Build ${APP_VERSION_CODE}) with [skip ci]."
           else
             echo "Version files on origin/${GITHUB_REF_NAME} are already up to date for v${APP_VERSION_NAME}."
+          fi
+
+          # Verify zero leftover dirty/untracked files after version sync
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::warning::Cleaning unexpected working tree artifacts after release sync"
+            git status --short
+            git checkout -- .
+            rm -f release-notes.md
           fi

@@ -3,11 +3,46 @@ import { Capacitor, registerPlugin } from "@capacitor/core";
 import { Filesystem, Directory } from "@capacitor/filesystem";
 import { Share } from "@capacitor/share";
 import { toast } from "sonner";
-import { sanitizeFormulaInput } from "@/lib/utils";
+import { sanitizeFormulaInput, getDhakaTodayDateKey } from "@/lib/utils";
 
 const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+const CSV_MIME = "text/csv;charset=utf-8";
 const PDF_MIME = "application/pdf";
 const JSON_MIME = "application/json";
+
+// [FILE-07] Track temporary Blob Object URLs so none leak on downloads or navigation
+const activeObjectUrls = new Set<string>();
+
+function createTrackedObjectUrl(blob: Blob): string {
+  const url = URL.createObjectURL(blob);
+  activeObjectUrls.add(url);
+  return url;
+}
+
+function revokeTrackedObjectUrl(url: string): void {
+  if (!url) return;
+  try {
+    URL.revokeObjectURL(url);
+  } catch {
+    // ignore
+  }
+  activeObjectUrls.delete(url);
+}
+
+if (typeof window !== "undefined") {
+  const revokeAllTrackedUrls = () => {
+    activeObjectUrls.forEach((url) => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+    });
+    activeObjectUrls.clear();
+  };
+  window.addEventListener("pagehide", revokeAllTrackedUrls);
+  window.addEventListener("beforeunload", revokeAllTrackedUrls);
+}
 
 export interface SavedNativePdfResult {
   savedToDownloads: boolean;
@@ -118,13 +153,37 @@ export function isMobileEnvironment(): boolean {
   return false;
 }
 
+/**
+ * [FILE-06] Sanitizes export filenames (removes invalid filesystem characters, trailing dots/spaces)
+ * and appends a canonical Asia/Dhaka YYYY-MM-DD date stamp when no date stamp is already present.
+ */
 function sanitizeFileName(rawName: string, extension: string): string {
   const ext = extension.startsWith(".") ? extension : `.${extension}`;
-  const stripped = rawName.trim().replace(/[<>:"/\\|?*\x00-\x1F]+/g, "_");
+  const stripped = String(rawName || "")
+    .normalize("NFC")
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1F\x7F]+/g, "_");
   const base = stripped.toLowerCase().endsWith(ext.toLowerCase())
     ? stripped.slice(0, stripped.length - ext.length)
     : stripped;
-  const safeBase = base.replace(/\s+/g, "_").replace(/_+/g, "_") || `export_${Date.now()}`;
+  let safeBase = base
+    .replace(/\s+/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^[_.\-]+|[_.\-]+$/g, "")
+    .slice(0, 96);
+
+  if (!safeBase) {
+    safeBase = "Hamko_ERP_Export";
+  }
+
+  const hasDateStamp = /\d{4}[-_]?\d{2}[-_]?\d{2}/.test(safeBase);
+  if (!hasDateStamp) {
+    const dhakaDate = getDhakaTodayDateKey();
+    if (dhakaDate) {
+      safeBase = `${safeBase}_${dhakaDate}`;
+    }
+  }
+
   return `${safeBase}${ext}`;
 }
 
@@ -1147,6 +1206,33 @@ function prepareDocumentForHtml2CanvasPdf(frameDoc: Document, targetNode: HTMLEl
       line-height: 1.65 !important;
       overflow: visible !important;
     }
+    /* [FILE-04] Multi-page A4 print/PDF table headers & break-inside protection */
+    thead {
+      display: table-header-group !important;
+    }
+    tfoot {
+      display: table-footer-group !important;
+    }
+    tr,
+    .pi-header,
+    .pi-meta-grid,
+    .pi-summary,
+    .pi-signatures,
+    .signature-section,
+    .ledger-header-block,
+    .ledger-meta-card,
+    .ledger-summary-strip,
+    .ledger-signature-footer {
+      break-inside: avoid !important;
+      page-break-inside: avoid !important;
+    }
+    .print-invoice-root,
+    #print-invoice,
+    #print-ledger,
+    #print-supplier-ledger {
+      break-inside: auto !important;
+      page-break-inside: auto !important;
+    }
     .pi-sig-block p {
       padding-bottom: 4px !important;
     }
@@ -1265,7 +1351,21 @@ async function renderHtmlToPdfBytes(
           scrollY: 0,
         },
         jsPDF: { unit: "mm", format: "a4", orientation },
-        pagebreak: { mode: ["css", "legacy"] },
+        pagebreak: {
+          mode: ["avoid-all", "css", "legacy"],
+          avoid: [
+            "tr",
+            ".pi-header",
+            ".pi-meta-grid",
+            ".pi-summary",
+            ".pi-signatures",
+            ".signature-section",
+            ".ledger-header-block",
+            ".ledger-meta-card",
+            ".ledger-summary-strip",
+            ".ledger-signature-footer",
+          ],
+        },
       } as any)
       .from(targetNode)
       .outputPdf("arraybuffer")) as ArrayBuffer;
@@ -1296,12 +1396,12 @@ function triggerBrowserDownload(
   title?: string,
 ): void {
   if (typeof document === "undefined") return;
-  const url = URL.createObjectURL(blob);
+  const url = createTrackedObjectUrl(blob);
 
   if (openInNewTabFallback) {
     const opened = window.open(url, "_blank", "noopener,noreferrer");
     if (opened) {
-      setTimeout(() => URL.revokeObjectURL(url), 120_000);
+      setTimeout(() => revokeTrackedObjectUrl(url), 120_000);
       return;
     }
 
@@ -1329,14 +1429,19 @@ function triggerBrowserDownload(
   }
 
   const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  a.rel = "noopener";
-  a.style.display = "none";
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), openInNewTabFallback ? 120_000 : 15_000);
+  try {
+    a.href = url;
+    a.download = filename;
+    a.rel = "noopener";
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+  } finally {
+    if (a.parentNode) {
+      a.parentNode.removeChild(a);
+    }
+    setTimeout(() => revokeTrackedObjectUrl(url), openInNewTabFallback ? 120_000 : 10_000);
+  }
 }
 
 /**
@@ -1347,8 +1452,13 @@ export async function executeNativePrintHtml(
   title: string,
   orientation: "portrait" | "landscape" = "portrait",
 ): Promise<void> {
+  // [AND-02 & AND-05] Strictly guard native print and gracefully fall back to PDF Share if plugin is unavailable
+  if (!Capacitor.isNativePlatform()) {
+    throw new Error("Native print is only available inside the mobile app.");
+  }
   if (!isNativePrintAvailable()) {
-    throw new Error("Native Android print service is unavailable on this app build");
+    await executeNativeDownloadPdf(html, sanitizeFileName(title || "Hamko_ERP_Print", ".pdf"), orientation, title);
+    return;
   }
   const baseUrl = typeof window !== "undefined" ? `${window.location.origin}/` : "https://localhost/";
   const res = await NativePrint.printHtml({
@@ -1460,6 +1570,7 @@ export async function shareSavedNativePdf(
   saved: SavedNativePdfResult,
   title?: string,
 ): Promise<void> {
+  if (!Capacitor.isNativePlatform()) return;
   const fileUri = saved.cacheFileUri || saved.contentUri;
   if (!fileUri) {
     toast.error("PDF file path is unavailable to share");
@@ -1675,10 +1786,11 @@ export async function exportToExcel(
   const sanitizedData = (Array.isArray(data) ? data : []).map((row) => {
     const cleanRow: Record<string, unknown> = {};
     for (const [key, val] of Object.entries(row || {})) {
+      const safeKey = neutralizeFormulaCell(String(key));
       if (typeof val === "string") {
-        cleanRow[key] = sanitizeFormulaInput(val);
+        cleanRow[safeKey] = neutralizeFormulaCell(sanitizeFormulaInput(val));
       } else {
-        cleanRow[key] = val;
+        cleanRow[safeKey] = val;
       }
     }
     return cleanRow;
@@ -1688,6 +1800,60 @@ export async function exportToExcel(
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, sheetName);
   await exportWorkbookToExcel(wb, filename);
+}
+
+/**
+ * [FILE-02 & FILE-03 & AND-02] Exports rows to a UTF-8 BOM (`\uFEFF`) CSV file with strict
+ * CSV formula-injection neutralization (`=`, `+`, `-`, `@`, tab, CR) so Bengali names open
+ * cleanly in Microsoft Excel and Android WebView shares seamlessly via Capacitor Filesystem/Share.
+ */
+function escapeCsvCell(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  let str = typeof value === "string" ? neutralizeFormulaCell(value) : String(value);
+  if (typeof value === "string") {
+    // Also neutralize leading tab/CR formula tricks
+    if (/^[\t\r]/.test(str)) {
+      str = `'${str}`;
+    }
+  }
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+export async function exportToCsv(
+  filename: string,
+  data: Record<string, unknown>[],
+): Promise<void> {
+  try {
+    const rows = Array.isArray(data) ? data : [];
+    const headerSet = new Set<string>();
+    for (const row of rows) {
+      if (row && typeof row === "object") {
+        Object.keys(row).forEach((k) => headerSet.add(k));
+      }
+    }
+    const headers = Array.from(headerSet);
+    const lines: string[] = [];
+    if (headers.length > 0) {
+      lines.push(headers.map((h) => escapeCsvCell(h)).join(","));
+      for (const row of rows) {
+        lines.push(headers.map((h) => escapeCsvCell((row as Record<string, unknown>)?.[h])).join(","));
+      }
+    }
+    // Prepend UTF-8 BOM (\uFEFF) so Microsoft Excel decodes Bengali UTF-8 text accurately
+    const csvContent = `\uFEFF${lines.join("\r\n")}`;
+    const safeFilename = sanitizeFileName(filename, ".csv");
+    const bytes = new TextEncoder().encode(csvContent);
+    await saveOrShareBinaryFile(safeFilename, bytes, CSV_MIME, {
+      title: safeFilename,
+      dialogTitle: "Save or Share CSV Report",
+    });
+  } catch (err: any) {
+    console.error("[Export] CSV export error:", err);
+    toast.error(err?.message || "Failed to export CSV file");
+  }
 }
 
 /**
@@ -1946,7 +2112,7 @@ export async function printElementOrDocument(options: CrossPlatformPrintOptions 
   const {
     elementId,
     rawHtml,
-    filename = `Hamko_ERP_Print_${new Date().toISOString().slice(0, 10)}`,
+    filename = `Hamko_ERP_Print_${getDhakaTodayDateKey()}`,
     bodyPrintClass,
     orientation = "portrait",
     title,
@@ -1958,16 +2124,22 @@ export async function printElementOrDocument(options: CrossPlatformPrintOptions 
     if (printTarget) {
       await waitForImagesLoaded(printTarget, 2000);
     }
+    let cleanup: (() => void) | null = null;
     if (bodyPrintClass) {
       document.body.classList.add(bodyPrintClass);
-      const cleanup = () => {
+      cleanup = () => {
         document.body.classList.remove(bodyPrintClass);
-        window.removeEventListener("afterprint", cleanup);
+        window.removeEventListener("afterprint", cleanup!);
       };
       window.addEventListener("afterprint", cleanup, { once: true });
       setTimeout(cleanup, 3000);
     }
-    window.print();
+    try {
+      window.print();
+    } catch (printErr) {
+      cleanup?.();
+      throw printErr;
+    }
     return;
   }
 

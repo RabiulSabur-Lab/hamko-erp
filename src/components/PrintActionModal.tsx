@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { pushBackButtonModalHandler } from "@/components/ui/dialog";
 import { useI18n } from "@/lib/i18n";
 import {
   isCapacitorNative,
@@ -95,8 +96,12 @@ export function PrintActionModal() {
         closePopup();
       }
     };
+    const unregisterBack = pushBackButtonModalHandler(() => {
+      if (!busy) closePopup();
+    });
     window.addEventListener("keydown", onKeyDown);
     return () => {
+      unregisterBack();
       window.removeEventListener("keydown", onKeyDown);
       document.body.style.overflow = prevOverflow;
     };

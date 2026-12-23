@@ -1,6 +1,7 @@
 import React, { Component, type ErrorInfo, type ReactNode } from "react";
 import { AlertTriangle, RefreshCw, Home, RotateCcw, ChevronDown, ChevronUp, WifiOff } from "lucide-react";
 import { classifySupabaseError } from "@/lib/supabaseQuery";
+import { attemptChunkLoadRecovery } from "@/services/serviceWorkerRegistration";
 
 interface FallbackRenderProps {
   error: Error | null;
@@ -41,6 +42,10 @@ export class ErrorBoundary extends Component<Props, State> {
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error(`[ErrorBoundary${this.props.name ? `:${this.props.name}` : ""}] Uncaught error:`, error, errorInfo);
+    // [PWA-01] Automatically recover from stale chunk loads after a new deployment
+    if (attemptChunkLoadRecovery(error)) {
+      return;
+    }
     this.setState({ error, errorInfo });
   }
 

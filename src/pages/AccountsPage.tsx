@@ -1675,7 +1675,7 @@ export function AccountsPage() {
 
                   {/* Desktop Table (screens md+ >= 768px) */}
                   <div className="hidden md:block">
-                    <Table containerClassName="max-h-[calc(100vh-310px)]">
+                    <Table className="min-w-[740px]" containerClassName="max-h-[calc(100vh-310px)]">
                       <TableHeader>
                         <TableRow className="hover:bg-transparent">
                           <TableHead>{t("collectionNumber")}</TableHead>
@@ -1684,7 +1684,7 @@ export function AccountsPage() {
                           <TableHead>{t("date")}</TableHead>
                           <TableHead className="text-right">{t("amount")}</TableHead>
                           <TableHead>{t("paymentMethod")}</TableHead>
-                          <TableHead className="text-right sticky right-0 top-0 z-30 bg-white/85 dark:bg-slate-900/90 backdrop-blur-md shadow-[-4px_0_8px_-2px_rgba(15,23,42,0.06)]">{t("actions")}</TableHead>
+                          <TableHead className="text-right sticky right-0 top-0 z-30 bg-card/95 dark:bg-slate-900/95 backdrop-blur-md shadow-[-6px_0_10px_-3px_rgba(15,23,42,0.1)]">{t("actions")}</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -1730,7 +1730,7 @@ export function AccountsPage() {
                                   )}
                                 </div>
                               </TableCell>
-                              <TableCell className="text-right sticky right-0 z-10 bg-white/85 dark:bg-slate-900/90 backdrop-blur-md shadow-[-4px_0_8px_-2px_rgba(15,23,42,0.06)]">
+                              <TableCell className="text-right sticky right-0 z-10 bg-card/95 dark:bg-slate-900/95 backdrop-blur-md shadow-[-6px_0_10px_-3px_rgba(15,23,42,0.1)]">
                                 <div className="whitespace-nowrap flex items-center justify-end gap-1">
                                   <Button
                                     variant="ghost"
@@ -1831,7 +1831,7 @@ export function AccountsPage() {
 
                     {/* Desktop Table (screens md+ >= 768px) */}
                     <div className="hidden md:block">
-                      <Table containerClassName="max-h-[calc(100vh-310px)]">
+                      <Table className="min-w-[740px]" containerClassName="max-h-[calc(100vh-310px)]">
                         <TableHeader>
                           <TableRow className="hover:bg-transparent">
                             <TableHead>{t("expenseCategory")}</TableHead>
@@ -1839,7 +1839,7 @@ export function AccountsPage() {
                             <TableHead>Recorded By</TableHead>
                             <TableHead>{t("date")}</TableHead>
                             <TableHead className="text-right">{t("amount")}</TableHead>
-                            <TableHead className="text-right sticky right-0 top-0 z-30 bg-white/85 dark:bg-slate-900/90 backdrop-blur-md shadow-[-4px_0_8px_-2px_rgba(15,23,42,0.06)]">{t("actions")}</TableHead>
+                            <TableHead className="text-right sticky right-0 top-0 z-30 bg-card/95 dark:bg-slate-900/95 backdrop-blur-md shadow-[-6px_0_10px_-3px_rgba(15,23,42,0.1)]">{t("actions")}</TableHead>
                           </TableRow>
                         </TableHeader>
                         <TableBody>
@@ -1855,7 +1855,7 @@ export function AccountsPage() {
                               </TableCell>
                               <TableCell className="text-sm">{formatDate(e.expense_date)}</TableCell>
                               <TableCell className="text-right font-semibold text-rose-600">{formatBDT(e.amount)}</TableCell>
-                              <TableCell className="text-right sticky right-0 z-10 bg-white/85 dark:bg-slate-900/90 backdrop-blur-md shadow-[-4px_0_8px_-2px_rgba(15,23,42,0.06)]">
+                              <TableCell className="text-right sticky right-0 z-10 bg-card/95 dark:bg-slate-900/95 backdrop-blur-md shadow-[-6px_0_10px_-3px_rgba(15,23,42,0.1)]">
                                 <div className="whitespace-nowrap flex items-center justify-end gap-1">
                                   <Button variant="ghost" size="icon" onClick={() => handleDeleteExpense(e.id)} title={t("delete")}>
                                     <Trash2 className="h-3.5 w-3.5 text-destructive" />
@@ -1942,7 +1942,7 @@ export function AccountsPage() {
 
                   {/* Desktop Table (screens md+ >= 768px) */}
                   <div className="hidden md:block">
-                    <Table containerClassName="max-h-[calc(100vh-310px)]">
+                    <Table className="min-w-[740px]" containerClassName="max-h-[calc(100vh-310px)]">
                       <TableHeader>
                         <TableRow className="hover:bg-transparent">
                           <TableHead>{t("date")}</TableHead>
@@ -2063,7 +2063,7 @@ export function AccountsPage() {
 
                   {/* Desktop Table (screens md+ >= 768px) */}
                   <div className="hidden md:block">
-                    <Table containerClassName="max-h-[calc(100vh-310px)]">
+                    <Table className="min-w-[740px]" containerClassName="max-h-[calc(100vh-310px)]">
                       <TableHeader>
                         <TableRow className="hover:bg-transparent">
                           <TableHead>{t("customer")}</TableHead>
@@ -2071,7 +2071,7 @@ export function AccountsPage() {
                           <TableHead>{t("phone")}</TableHead>
                           <TableHead className="text-right">{t("currentDue" as string) || "Due"}</TableHead>
                           <TableHead>{t("dueStatus")}</TableHead>
-                          <TableHead className="text-right sticky right-0 top-0 z-30 bg-white/85 dark:bg-slate-900/90 backdrop-blur-md shadow-[-4px_0_8px_-2px_rgba(15,23,42,0.06)]">{t("actions")}</TableHead>
+                          <TableHead className="text-right sticky right-0 top-0 z-30 bg-card/95 dark:bg-slate-900/95 backdrop-blur-md shadow-[-6px_0_10px_-3px_rgba(15,23,42,0.1)]">{t("actions")}</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -2084,7 +2084,7 @@ export function AccountsPage() {
                             <TableCell className="text-sm">{c.phone ?? "—"}</TableCell>
                             <TableCell className="text-right font-semibold text-amber-600">{formatBDT(due)}</TableCell>
                             <TableCell><Badge variant={status === "Overdue" ? "destructive" : "warning"} className="text-[10px]">{t(status.toLowerCase())}</Badge></TableCell>
-                            <TableCell className="text-right sticky right-0 z-10 bg-white/85 dark:bg-slate-900/90 backdrop-blur-md shadow-[-4px_0_8px_-2px_rgba(15,23,42,0.06)]">
+                            <TableCell className="text-right sticky right-0 z-10 bg-card/95 dark:bg-slate-900/95 backdrop-blur-md shadow-[-6px_0_10px_-3px_rgba(15,23,42,0.1)]">
                               <div className="whitespace-nowrap flex items-center justify-end gap-1">
                                 <Button
                                   variant="outline"

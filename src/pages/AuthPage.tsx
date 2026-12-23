@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
-import { useAuth } from "@/lib/auth";
+import { useAuth, SESSION_EXPIRED_NOTICE_KEY } from "@/lib/auth";
+import { validatePasswordStrength } from "@/lib/utils";
 import { useI18n } from "@/lib/i18n";
 import { useTheme } from "@/lib/theme";
 import { useRouter } from "@/router";
@@ -24,8 +25,61 @@ import {
   Phone,
   KeyRound,
 } from "lucide-react";
-import { supabase } from "@/lib/supabase";
+import { supabase, capacitorAuthStorage, SUPABASE_AUTH_STORAGE_KEY } from "@/lib/supabase";
 import { toast } from "sonner";
+
+const LOGIN_RATE_LIMIT_KEY = "hamko_login_rate_state";
+
+interface LoginRateState {
+  failures: number;
+  lockedUntilMs: number;
+}
+
+function readLoginRateState(): LoginRateState {
+  if (typeof window === "undefined") return { failures: 0, lockedUntilMs: 0 };
+  try {
+    const raw = sessionStorage.getItem(LOGIN_RATE_LIMIT_KEY);
+    if (!raw) return { failures: 0, lockedUntilMs: 0 };
+    const parsed = JSON.parse(raw);
+    return {
+      failures: Number(parsed?.failures) || 0,
+      lockedUntilMs: Number(parsed?.lockedUntilMs) || 0,
+    };
+  } catch {
+    return { failures: 0, lockedUntilMs: 0 };
+  }
+}
+
+function writeLoginRateState(state: LoginRateState): void {
+  if (typeof window === "undefined") return;
+  try {
+    sessionStorage.setItem(LOGIN_RATE_LIMIT_KEY, JSON.stringify(state));
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * [AUTH-10] Masks Supabase auth error strings that could reveal whether an email/account exists.
+ */
+function sanitizeLoginErrorMessage(rawError: string, lang: string): string {
+  const lower = String(rawError || "").toLowerCase();
+  if (
+    lower.includes("offline") ||
+    lower.includes("timed out") ||
+    lower.includes("network") ||
+    lower.includes("connection") ||
+    lower.includes("rate limit") ||
+    lower.includes("too many requests") ||
+    lower.includes("inactive") ||
+    lower.includes("disabled")
+  ) {
+    return rawError;
+  }
+  return lang === "bn"
+    ? "ইমেইল অথবা পাসওয়ার্ড সঠিক নয়। অনুগ্রহ করে আবার চেষ্টা করুন।"
+    : "Invalid email or password. Please check your credentials and try again.";
+}
 
 const toBengaliNumerals = (num: number | string) =>
   num.toString().replace(/\d/g, (d) => "০১২৩৪৫৬৭৮৯"[Number(d)]);
@@ -39,6 +93,32 @@ export function AuthPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
+  const [sessionExpiredNotice, setSessionExpiredNotice] = useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    try {
+      const msg = sessionStorage.getItem(SESSION_EXPIRED_NOTICE_KEY);
+      if (msg) {
+        sessionStorage.removeItem(SESSION_EXPIRED_NOTICE_KEY);
+        return msg;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  });
+  const [loginCooldownSec, setLoginCooldownSec] = useState<number>(() => {
+    const st = readLoginRateState();
+    const rem = Math.ceil((st.lockedUntilMs - Date.now()) / 1000);
+    return rem > 0 ? rem : 0;
+  });
+
+  useEffect(() => {
+    if (loginCooldownSec <= 0) return;
+    const timer = setTimeout(() => {
+      setLoginCooldownSec((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [loginCooldownSec]);
 
   // Restrict signup route - redirect to /signin with admin notice if accessed directly
   useEffect(() => {
@@ -83,6 +163,14 @@ export function AuthPage() {
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (loading) return;
+    if (loginCooldownSec > 0) {
+      toast.warning(
+        lang === "bn"
+          ? `অতিরিক্ত ভুল প্রচেষ্টা। অনুগ্রহ করে ${loginCooldownSec} সেকেন্ড অপেক্ষা করুন।`
+          : `Too many failed attempts. Please wait ${loginCooldownSec}s before trying again.`,
+      );
+      return;
+    }
     const cleanEmail = email.trim();
     const cleanPass = password.trim();
     if (!cleanEmail || !cleanPass) {
@@ -93,8 +181,29 @@ export function AuthPage() {
     try {
       const { error } = await signIn(cleanEmail, cleanPass);
       if (error) {
-        toast.error(error);
+        // [AUTH-10] Rate-limit repeated failed logins and avoid leaking account existence
+        const prevRate = readLoginRateState();
+        const nextFailures = prevRate.failures + 1;
+        let lockSeconds = 0;
+        if (nextFailures >= 8) lockSeconds = 60;
+        else if (nextFailures >= 5) lockSeconds = 30;
+        writeLoginRateState({
+          failures: nextFailures,
+          lockedUntilMs: lockSeconds > 0 ? Date.now() + lockSeconds * 1000 : 0,
+        });
+        if (lockSeconds > 0) {
+          setLoginCooldownSec(lockSeconds);
+          toast.error(
+            lang === "bn"
+              ? `একাধিক ভুল লগইন প্রচেষ্টা। নিরাপত্তার জন্য ${lockSeconds} সেকেন্ড অপেক্ষা করুন।`
+              : `Too many failed sign-in attempts. Please wait ${lockSeconds} seconds before retrying.`,
+          );
+        } else {
+          toast.error(sanitizeLoginErrorMessage(error, lang));
+        }
       } else {
+        writeLoginRateState({ failures: 0, lockedUntilMs: 0 });
+        setSessionExpiredNotice(null);
         toast.success(lang === "bn" ? "লগইন সফল হয়েছে!" : "Signed in successfully!");
         navigate("/dashboard");
       }
@@ -106,13 +215,13 @@ export function AuthPage() {
   }
 
 
-  // Handle Tab A: Email Reset
+  // Handle Tab A: Email Reset ([AUTH-10] generic anti-enumeration response)
   const handleEmailReset = async (e: React.FormEvent) => {
     e.preventDefault();
     if (emailSending) return;
     const targetEmail = emailResetInput.trim().toLowerCase();
-    if (!targetEmail || !targetEmail.includes("@")) {
-      toast.error("Please enter a valid registered email address.");
+    if (!targetEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+      toast.error("Please enter a valid email address.");
       return;
     }
 
@@ -123,15 +232,19 @@ export function AuthPage() {
       });
 
       if (error) {
-        toast.error(error.message || "Failed to send reset email. Please try again.");
-        return;
+        const lower = String(error.message || "").toLowerCase();
+        if (lower.includes("rate limit") || lower.includes("too many") || lower.includes("after")) {
+          toast.warning("Too many reset requests. Please wait a minute before trying again.");
+          return;
+        }
+        // Anti-enumeration: do not reveal whether the email exists in the system
       }
 
       setEmailSentSuccess(true);
-      toast.success("A secure reset link has been sent to your inbox. Please check your email to update your password.");
+      toast.success("If an account exists for this email address, a secure reset link has been sent.");
     } catch (err: any) {
       console.error("Email reset dispatch error:", err);
-      toast.error(err?.message || "Failed to send reset email. Please check your connection.");
+      toast.error("Unable to process password reset right now. Please check your connection.");
     } finally {
       setEmailSending(false);
     }
@@ -167,9 +280,14 @@ export function AuthPage() {
 
       if (error) {
         console.error("Supabase phone OTP dispatch failed:", error);
+        const lower = String(error.message || "").toLowerCase();
+        if (lower.includes("rate limit") || lower.includes("too many") || lower.includes("after")) {
+          toast.warning("Too many OTP requests. Please wait before trying again.");
+          return;
+        }
+        // [AUTH-10] Avoid leaking whether a specific phone number is registered
         toast.error(
-          error.message ||
-            "SMS OTP service is not configured or rejected this phone number. Please use Email Password Reset instead.",
+          "Unable to dispatch SMS OTP right now. Please double-check your number or use Email Password Reset.",
         );
         return;
       }
@@ -197,8 +315,9 @@ export function AuthPage() {
       return;
     }
 
-    if (!newSmsPassword || newSmsPassword.length < 6) {
-      toast.error("New password must be at least 6 characters long.");
+    const smsPwCheck = validatePasswordStrength(newSmsPassword);
+    if (!smsPwCheck.valid) {
+      toast.error(smsPwCheck.error || "New password must be at least 8 characters with a letter and a number.");
       return;
     }
 
@@ -237,8 +356,13 @@ export function AuthPage() {
         return;
       }
 
-      // 3. Sign out the temporary OTP recovery session so user signs in cleanly with new password
-      await supabase.auth.signOut({ scope: "local" }).catch(() => {});
+      // 3. [AUTH-03] Force global sign-out & clean storage so user signs in fresh with new password
+      try {
+        await supabase.auth.signOut({ scope: "global" });
+      } catch {
+        await supabase.auth.signOut({ scope: "local" }).catch(() => {});
+      }
+      await Promise.resolve(capacitorAuthStorage.removeItem(SUPABASE_AUTH_STORAGE_KEY)).catch(() => {});
 
       toast.success("Password reset successful! Please sign in with your new password.");
 
@@ -351,6 +475,29 @@ export function AuthPage() {
             </p>
           </div>
 
+          {sessionExpiredNotice && (
+            <div
+              role="alert"
+              className="mb-4 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200"
+            >
+              <p className="font-semibold">
+                {lang === "bn" ? "সেশনের মেয়াদ শেষ হয়েছে" : "Session Expired"}
+              </p>
+              <p className="mt-0.5 opacity-90">{sessionExpiredNotice}</p>
+            </div>
+          )}
+
+          {loginCooldownSec > 0 && (
+            <div
+              role="alert"
+              className="mb-4 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200"
+            >
+              {lang === "bn"
+                ? `নিরাপত্তার জন্য লগইন সাময়িকভাবে বিরতিতে আছে (${loginCooldownSec} সেকেন্ড বাকি)।`
+                : `Sign-in temporarily paused for security (${loginCooldownSec}s remaining).`}
+            </div>
+          )}
+
           <form onSubmit={handleSubmit} className="space-y-4">
             <div className="space-y-1.5">
               <Label htmlFor="email">{t("email")}</Label>
@@ -398,9 +545,13 @@ export function AuthPage() {
               </div>
             </div>
 
-            <Button type="submit" className="w-full" disabled={loading}>
+            <Button type="submit" className="w-full" disabled={loading || loginCooldownSec > 0}>
               {loading && <Loader2 className="h-4 w-4 animate-spin" />}
-              {t("signIn")}
+              {loginCooldownSec > 0
+                ? lang === "bn"
+                  ? `অপেক্ষা করুন (${loginCooldownSec}s)`
+                  : `Please wait (${loginCooldownSec}s)`
+                : t("signIn")}
             </Button>
           </form>
 
@@ -465,7 +616,7 @@ export function AuthPage() {
                   <div>
                     <h4 className="text-sm font-semibold text-foreground">Reset Email Sent</h4>
                     <p className="text-xs text-muted-foreground mt-1 leading-relaxed">
-                      A secure reset link has been sent to your inbox (<strong>{emailResetInput}</strong>). Please check your email to update your password.
+                      If an account is associated with <strong>{emailResetInput}</strong>, a secure password reset link has been sent to your inbox.
                     </p>
                   </div>
 
@@ -667,8 +818,8 @@ export function AuthPage() {
                         id="sms-new-password"
                         type={showSmsPassword ? "text" : "password"}
                         required
-                        minLength={6}
-                        placeholder="At least 6 characters"
+                        minLength={8}
+                        placeholder="Min 8 chars, letter + number"
                         value={newSmsPassword}
                         onChange={(e) => setNewSmsPassword(e.target.value)}
                         className="pl-9 pr-9 h-9 text-xs"
@@ -683,7 +834,7 @@ export function AuthPage() {
                       </button>
                     </div>
                     <p className="text-[11px] text-muted-foreground">
-                      Minimum 6 characters for security.
+                      Minimum 8 characters with at least one letter and one number.
                     </p>
                   </div>
 

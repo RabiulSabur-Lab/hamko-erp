@@ -4,7 +4,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import { supabase } from "@/lib/supabase";
-import { sanitizeSupplierPayload, executeWithSchemaResilience } from "@/lib/payloadSanitizer";
+import { sanitizeSupplierPayload, executeWithSchemaResilience, validateUploadFile } from "@/lib/payloadSanitizer";
+import { getDhakaTodayDateKey } from "@/lib/utils";
 import {
   exportProcurementBackupData,
   restoreProcurementBackupData,
@@ -29,8 +30,96 @@ import {
 import { toast } from "sonner";
 import { exportJsonBackup } from "@/lib/export";
 
-const MAX_BACKUP_FILE_BYTES = 10 * 1024 * 1024; // 10 MB safety limit
+const MAX_BACKUP_FILE_BYTES = 5 * 1024 * 1024; // [API-08] 5 MB strict upload safety limit
 const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/**
+ * [FILE-05] Validates required columns, duplicate IDs, and finite numeric fields across
+ * suppliers, purchase_invoices, and supplier_payments before any restore is permitted.
+ */
+function validateProcurementBackupPayload(parsed: Record<string, any>): string | null {
+  const missingTables: string[] = [];
+  if (!Array.isArray(parsed.suppliers)) missingTables.push("suppliers");
+  if (!Array.isArray(parsed.purchase_invoices)) missingTables.push("purchase_invoices");
+  if (!Array.isArray(parsed.supplier_payments)) missingTables.push("supplier_payments");
+  if (missingTables.length > 0) {
+    return `Incomplete procurement backup snapshot. Required tables missing: ${missingTables.join(", ")}. Please upload a complete backup export.`;
+  }
+
+  const checkUniqueIds = (rows: any[], tableLabel: string): string | null => {
+    const seen = new Set<string>();
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!row || typeof row !== "object" || Array.isArray(row)) {
+        return `${tableLabel} row #${i + 1} is malformed.`;
+      }
+      const id = String(row.id || "").trim();
+      if (!id) {
+        return `${tableLabel} row #${i + 1} is missing required column "id".`;
+      }
+      if (seen.has(id)) {
+        return `Duplicate ID "${id}" detected in ${tableLabel} (row #${i + 1}).`;
+      }
+      seen.add(id);
+    }
+    return null;
+  };
+
+  const dupErr =
+    checkUniqueIds(parsed.suppliers, "suppliers") ||
+    checkUniqueIds(parsed.purchase_invoices, "purchase_invoices") ||
+    checkUniqueIds(parsed.supplier_payments, "supplier_payments");
+  if (dupErr) return dupErr;
+
+  // Validate required columns & numeric fields on suppliers
+  for (let i = 0; i < parsed.suppliers.length; i++) {
+    const s = parsed.suppliers[i];
+    if (!String(s.name || "").trim()) {
+      return `Supplier row #${i + 1} is missing required column "name".`;
+    }
+    if (s.opening_balance !== undefined && s.opening_balance !== null && !Number.isFinite(Number(s.opening_balance))) {
+      return `Supplier "${s.name}" has an invalid numeric opening_balance.`;
+    }
+  }
+
+  // Validate required columns & numeric fields on purchase_invoices
+  for (let i = 0; i < parsed.purchase_invoices.length; i++) {
+    const inv = parsed.purchase_invoices[i];
+    const invNo = String(inv.invoice_number || inv.chalan_number || "").trim();
+    if (!invNo || !String(inv.supplier_id || "").trim()) {
+      return `Purchase invoice row #${i + 1} is missing required invoice_number or supplier_id.`;
+    }
+    const total = Number(inv.total_amount);
+    const paid = Number(inv.paid_amount ?? 0);
+    if (!Number.isFinite(total) || total < 0 || !Number.isFinite(paid) || paid < 0) {
+      return `Purchase invoice "${invNo}" contains invalid numeric amounts.`;
+    }
+    if (Array.isArray(inv.items)) {
+      for (let j = 0; j < inv.items.length; j++) {
+        const it = inv.items[j];
+        const qty = Number(it?.quantity);
+        const rate = Number(it?.purchase_rate ?? it?.unit_price ?? 0);
+        if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(rate) || rate < 0) {
+          return `Purchase invoice "${invNo}" line #${j + 1} has invalid quantity or rate.`;
+        }
+      }
+    }
+  }
+
+  // Validate required columns & numeric fields on supplier_payments
+  for (let i = 0; i < parsed.supplier_payments.length; i++) {
+    const pay = parsed.supplier_payments[i];
+    if (!String(pay.supplier_id || "").trim()) {
+      return `Supplier payment row #${i + 1} is missing required column "supplier_id".`;
+    }
+    const amt = Number(pay.amount);
+    if (!Number.isFinite(amt) || amt < 0) {
+      return `Supplier payment row #${i + 1} contains an invalid numeric amount.`;
+    }
+  }
+
+  return null;
+}
 
 function sanitizeParsedJsonValue(val: unknown, depth = 0): unknown {
   if (depth > 20 || val === null || typeof val !== "object") return val;
@@ -76,7 +165,7 @@ export function ProcurementBackupModal({
     try {
       const data = exportProcurementBackupData();
       const jsonStr = JSON.stringify(data, null, 2);
-      const dateStr = new Date().toISOString().slice(0, 10);
+      const dateStr = getDhakaTodayDateKey();
       await exportJsonBackup(`procurement_backup_${dateStr}.json`, jsonStr);
 
       toast.success("Procurement dataset backup (JSON) prepared successfully.");
@@ -95,13 +184,14 @@ export function ProcurementBackupModal({
       return;
     }
 
-    if (!file.name.toLowerCase().endsWith(".json")) {
-      setFileError("Please select a valid JSON backup file (*.json).");
-      return;
-    }
-
-    if (file.size > MAX_BACKUP_FILE_BYTES) {
-      setFileError("Backup file exceeds the 10 MB safety limit.");
+    // [API-08] Validate MIME type, extension, non-empty content, and <= 5 MB file size
+    const uploadCheck = validateUploadFile(file, {
+      maxBytes: MAX_BACKUP_FILE_BYTES,
+      allowedExtensions: ["json"],
+      allowedMimeTypes: ["application/json", "text/json", "text/plain"],
+    });
+    if (!uploadCheck.valid) {
+      setFileError(uploadCheck.error || "Please select a valid JSON backup file (<= 5 MB).");
       return;
     }
 
@@ -121,24 +211,10 @@ export function ProcurementBackupModal({
           throw new Error("Invalid backup structure: expected a JSON object.");
         }
 
-        // FILE-01: Require complete procurement snapshot (all 3 core tables must be arrays)
-        // so partial snapshots can NEVER silently wipe existing chalans or supplier payments.
-        const missingTables: string[] = [];
-        if (!Array.isArray(parsed.suppliers)) missingTables.push("suppliers");
-        if (!Array.isArray(parsed.purchase_invoices)) missingTables.push("purchase_invoices");
-        if (!Array.isArray(parsed.supplier_payments)) missingTables.push("supplier_payments");
-        if (missingTables.length > 0) {
-          throw new Error(
-            `Incomplete procurement backup snapshot. Required tables missing: ${missingTables.join(", ")}. Please upload a complete backup export.`,
-          );
-        }
-
-        if (
-          !parsed.suppliers.every((x: any) => x && typeof x === "object" && (x.id || x.name)) ||
-          !parsed.purchase_invoices.every((x: any) => x && typeof x === "object" && (x.id || x.invoice_number)) ||
-          !parsed.supplier_payments.every((x: any) => x && typeof x === "object" && (x.id || x.payment_number || x.amount !== undefined))
-        ) {
-          throw new Error("Backup file contains malformed records that failed schema validation.");
+        // [FILE-01 & FILE-05] Require complete snapshot, required columns, unique IDs, and valid numeric types
+        const validationError = validateProcurementBackupPayload(parsed);
+        if (validationError) {
+          throw new Error(validationError);
         }
         setParsedBackup(parsed);
       } catch (err: any) {

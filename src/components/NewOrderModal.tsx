@@ -1913,7 +1913,7 @@ export function NewOrderModal({
         </div>
       </div>
 
-      <div className="flex justify-end gap-2 mt-6">
+      <div className="sticky bottom-0 z-20 -mx-4 sm:-mx-6 -mb-4 sm:-mb-6 mt-6 px-4 sm:px-6 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] bg-card/95 backdrop-blur-md border-t flex justify-end gap-2">
         <Button variant="outline" onClick={onClose} disabled={isBusy}>
           {t("cancel")}
         </Button>

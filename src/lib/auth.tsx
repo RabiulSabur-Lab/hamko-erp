@@ -428,6 +428,17 @@ export async function ensureValidSession(forceRefresh = false): Promise<EnsureSe
   return sharedSessionCheckInFlight;
 }
 
+export const SESSION_EXPIRED_NOTICE_KEY = "hamko_session_expired_notice";
+
+const PRESERVE_UNSYNCED_STORAGE_KEYS = new Set<string>([
+  STORAGE_KEYS.ORDERS,
+  STORAGE_KEYS.COLLECTIONS,
+  STORAGE_KEYS.VISITS,
+  STORAGE_KEYS.EXPENSES,
+  STORAGE_KEYS.TRANSACTIONS,
+  STORAGE_KEYS.ROUTE_PLAN,
+]);
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
@@ -441,6 +452,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   profileRef.current = profile;
   const activeProfileUidRef = useRef<string | null>(null);
   const profileLoadedFromDbUidRef = useRef<string | null>(null);
+  const lastProfileRefreshAtRef = useRef<number>(0);
   const profileFetchSeqRef = useRef<number>(0);
   const profileFetchInFlightRef = useRef<{ uid: string; promise: Promise<boolean> } | null>(null);
   const lastRevokeReasonRef = useRef<string | null>(null);
@@ -477,6 +489,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         prev.email === next.email &&
         prev.full_name === next.full_name &&
         prev.role_name === next.role_name &&
+        prev.territory_id === next.territory_id &&
         prev.phone === next.phone &&
         prev.employee_code === next.employee_code &&
         prev.is_active === next.is_active
@@ -529,7 +542,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       updateProfileStable(null);
       updateSessionStable(null);
+      setSessionVerified(true);
+      setLoading(false);
       setAuthError(reason);
+      // [AUTH-06] Persist session-expired notice so AuthPage displays a clear banner after redirect
+      if (typeof window !== "undefined") {
+        try {
+          sessionStorage.setItem(SESSION_EXPIRED_NOTICE_KEY, reason);
+        } catch {
+          // ignore sessionStorage errors
+        }
+      }
       if (showToast) {
         toast.error(reason);
       }
@@ -1145,23 +1168,50 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (typeof navigator !== "undefined" && navigator.onLine === false) return;
       const currentSess = sessionRef.current;
       if (!currentSess) return;
+      const now = Date.now();
       // Re-verify & auto-refresh expired mobile tokens when returning from background or reconnecting
       if (!hasActiveSessionToken(currentSess)) {
         void verifySession(true);
-      } else if (profileLoadedFromDbUidRef.current !== currentSess.user?.id && currentSess.user?.id) {
-        // Re-fetch authoritative DB profile if startup ran while offline / used temporary fallback
-        void loadProfile(currentSess.user.id, currentSess.user, true);
+      } else if (currentSess.user?.id) {
+        // [AUTH-05] Refresh authoritative profile on focus/reconnect (throttled to 30s) so role/territory
+        // updates made by Super Admin take effect immediately without clearing browser cache.
+        const needsInitialDbLoad = profileLoadedFromDbUidRef.current !== currentSess.user.id;
+        if (needsInitialDbLoad || now - lastProfileRefreshAtRef.current >= 30_000) {
+          lastProfileRefreshAtRef.current = now;
+          void loadProfile(currentSess.user.id, currentSess.user, true);
+        }
       }
     };
 
+    // [AUTH-05] Immediately re-fetch authoritative profile when Realtime CDC / sync detects a `users` table mutation
+    const handleUsersTableSync = (e: Event) => {
+      if (!mounted) return;
+      const detail = (e as CustomEvent)?.detail;
+      const changedTables: string[] = [];
+      if (typeof detail?.table === "string") changedTables.push(detail.table);
+      if (Array.isArray(detail?.tables)) changedTables.push(...detail.tables);
+      if (Array.isArray(detail?.updatedTables)) changedTables.push(...detail.updatedTables);
+      if (!changedTables.includes("users")) return;
+      const currentSess = sessionRef.current;
+      if (!currentSess?.user?.id || !hasActiveSessionToken(currentSess)) return;
+      const now = Date.now();
+      if (now - lastProfileRefreshAtRef.current < 3000) return;
+      lastProfileRefreshAtRef.current = now;
+      void loadProfile(currentSess.user.id, currentSess.user, true);
+    };
+
     document.addEventListener("visibilitychange", handleAppResumeOrOnline);
+    window.addEventListener("focus", handleAppResumeOrOnline);
     window.addEventListener("online", handleAppResumeOrOnline);
+    window.addEventListener("sales_erp_storage_update", handleUsersTableSync);
 
     return () => {
       mounted = false;
       clearTimeout(safetyTimeout);
       document.removeEventListener("visibilitychange", handleAppResumeOrOnline);
+      window.removeEventListener("focus", handleAppResumeOrOnline);
       window.removeEventListener("online", handleAppResumeOrOnline);
+      window.removeEventListener("sales_erp_storage_update", handleUsersTableSync);
       sub.subscription.unsubscribe();
     };
   }, [verifySession, loadProfile, updateSessionStable, updateProfileStable]);
@@ -1269,16 +1319,42 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     syncCachedAccessToken(null);
     purgeLegacyLocalCredentials();
 
+    let preservedUnsyncedCount = 0;
     try {
       if (typeof window !== "undefined") {
         sessionStorage.removeItem("sales_erp_demo_session");
+        sessionStorage.removeItem(SESSION_EXPIRED_NOTICE_KEY);
         localStorage.removeItem("sales_erp_demo_session");
-        // Purge cached business/financial ERP stores on sign-out to prevent cross-user leakage on shared devices
+        // [AUTH-11] Purge sensitive user/session/PII caches cleanly on sign-out while preserving
+        // any genuinely unsynced offline field transactions so field work is never lost.
         Object.values(STORAGE_KEYS).forEach((storageKey) => {
           try {
+            if (PRESERVE_UNSYNCED_STORAGE_KEYS.has(storageKey)) {
+              const raw = localStorage.getItem(storageKey);
+              if (raw) {
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed)) {
+                  const unsyncedOnly = parsed.filter(
+                    (row: any) =>
+                      row &&
+                      typeof row === "object" &&
+                      (row._unsynced === true || row.is_offline === true || row._localOnly === true),
+                  );
+                  if (unsyncedOnly.length > 0) {
+                    preservedUnsyncedCount += unsyncedOnly.length;
+                    localStorage.setItem(storageKey, JSON.stringify(unsyncedOnly));
+                    return;
+                  }
+                }
+              }
+            }
             localStorage.removeItem(storageKey);
           } catch {
-            // ignore storage errors
+            try {
+              localStorage.removeItem(storageKey);
+            } catch {
+              // ignore storage errors
+            }
           }
         });
       }
@@ -1297,6 +1373,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       updateSessionStable(null);
       setAuthError(null);
       setSessionVerified(true);
+      if (preservedUnsyncedCount > 0) {
+        toast.info(
+          `${preservedUnsyncedCount} unsynced offline transaction${preservedUnsyncedCount === 1 ? "" : "s"} safely preserved for your next sync.`,
+        );
+      }
     }
   }, [updateProfileStable, updateSessionStable]);
 

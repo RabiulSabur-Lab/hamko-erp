@@ -175,30 +175,53 @@ export function sanitizeApkUrl(url?: string | null): string {
 }
 
 /**
- * Compares two semantic version strings (e.g., "1.2.0" vs "1.0.1").
+ * [AND-06] Compares two semantic version strings cleanly (supports v-prefix, build metadata `+...`,
+ * and pre-release suffixes where stable `1.2.0` > pre-release `1.2.0-beta.1`).
  * Returns 1 if v1 > v2, -1 if v1 < v2, and 0 if equal.
  */
 export function compareSemver(v1: string, v2: string): number {
-  const clean = (v: string) =>
-    (v || "")
+  const parse = (raw: string) => {
+    const trimmed = String(raw || "")
       .replace(/^v/i, "")
       .trim()
-      .split("-")[0]
-      .split(".")
-      .map((p) => {
-        const num = parseInt(p, 10);
-        return isNaN(num) ? 0 : num;
-      });
+      .split("+")[0]; // ignore +build metadata per SemVer 2.0.0
+    const dashIdx = trimmed.indexOf("-");
+    const coreStr = dashIdx >= 0 ? trimmed.slice(0, dashIdx) : trimmed;
+    const preStr = dashIdx >= 0 ? trimmed.slice(dashIdx + 1) : "";
+    const core = coreStr.split(".").map((p) => {
+      const num = parseInt(p.replace(/\D/g, ""), 10);
+      return Number.isFinite(num) ? num : 0;
+    });
+    return { core, pre: preStr ? preStr.split(".") : [] };
+  };
 
-  const p1 = clean(v1);
-  const p2 = clean(v2);
-  const len = Math.max(p1.length, p2.length, 3);
+  const a = parse(v1);
+  const b = parse(v2);
+  const len = Math.max(a.core.length, b.core.length, 3);
 
   for (let i = 0; i < len; i++) {
-    const a = p1[i] ?? 0;
-    const b = p2[i] ?? 0;
-    if (a > b) return 1;
-    if (a < b) return -1;
+    const av = a.core[i] ?? 0;
+    const bv = b.core[i] ?? 0;
+    if (av > bv) return 1;
+    if (av < bv) return -1;
+  }
+
+  // Stable release > pre-release with same core version
+  if (a.pre.length === 0 && b.pre.length > 0) return 1;
+  if (a.pre.length > 0 && b.pre.length === 0) return -1;
+  const preLen = Math.max(a.pre.length, b.pre.length);
+  for (let i = 0; i < preLen; i++) {
+    const ap = a.pre[i];
+    const bp = b.pre[i];
+    if (ap === undefined) return -1;
+    if (bp === undefined) return 1;
+    const an = /^\d+$/.test(ap) ? Number(ap) : null;
+    const bn = /^\d+$/.test(bp) ? Number(bp) : null;
+    if (an !== null && bn !== null) {
+      if (an !== bn) return an > bn ? 1 : -1;
+    } else if (ap !== bp) {
+      return ap > bp ? 1 : -1;
+    }
   }
   return 0;
 }
@@ -800,26 +823,32 @@ export async function retryInstallNativeApk(
  */
 export function triggerApkDownload(apkUrl: string): void {
   const cleanUrl = sanitizeApkUrl(apkUrl);
-  if (!cleanUrl) return;
+  if (!cleanUrl || !cleanUrl.startsWith("https://")) return;
 
   try {
-    if (Capacitor.isNativePlatform() || (typeof window !== "undefined" && (window as any).Capacitor?.isNativePlatform?.())) {
-      // In Capacitor native Android, delegate once to the system browser / Download Manager
+    if (Capacitor.isNativePlatform()) {
+      // [AND-06] In Capacitor native Android, delegate once to the system browser / Download Manager
       const opened = window.open(cleanUrl, "_system", "noopener,noreferrer");
-      if (!opened) {
-        const link = document.createElement("a");
-        link.href = cleanUrl;
-        link.target = "_system";
-        link.rel = "noopener noreferrer";
-        link.setAttribute("download", "Hamko Erp.apk");
-        document.body.appendChild(link);
-        link.click();
-        setTimeout(() => {
-          if (document.body.contains(link)) {
-            document.body.removeChild(link);
-          }
-        }, 300);
+      if (opened) {
+        try {
+          opened.opener = null;
+        } catch {
+          // ignore
+        }
+        return;
       }
+      const link = document.createElement("a");
+      link.href = cleanUrl;
+      link.target = "_system";
+      link.rel = "noopener noreferrer";
+      link.setAttribute("download", "Hamko Erp.apk");
+      document.body.appendChild(link);
+      link.click();
+      setTimeout(() => {
+        if (document.body.contains(link)) {
+          document.body.removeChild(link);
+        }
+      }, 300);
       return;
     }
 
@@ -837,7 +866,7 @@ export function triggerApkDownload(apkUrl: string): void {
       }
     }, 200);
   } catch {
-    window.location.href = cleanUrl;
+    window.open(cleanUrl, "_blank", "noopener,noreferrer");
   }
 }
 

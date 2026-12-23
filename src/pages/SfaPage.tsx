@@ -15,7 +15,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { EmptyState } from "@/components/ui/empty";
-import { formatBDT, formatDateTime, timeAgo, toBnDigit, isBengaliMode, cn, getDhakaDateKey, getDhakaTodayDateKey } from "@/lib/utils";
+import { formatBDT, formatDateTime, timeAgo, toBnDigit, isBengaliMode, cn, getDhakaDateKey, getDhakaTodayDateKey, getDhakaDayOfWeek } from "@/lib/utils";
 import {
   Plus,
   MapPin,
@@ -38,7 +38,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { SalesTargetModal } from "@/components/SalesTargetModal";
-import { LogVisitModal } from "@/components/LogVisitModal";
+import { LogVisitModal, isValidVisitCoordinates } from "@/components/LogVisitModal";
 import { EveningHandoverModal } from "@/components/EveningHandoverModal";
 import { useUsers } from "@/context/UsersContext";
 import {
@@ -134,7 +134,8 @@ export function SfaPage() {
       }));
   });
   const [routeSearch, setRouteSearch] = useState("");
-  const [routeDayFilter, setRouteDayFilter] = useState("");
+  const todayDhakaDay = getDhakaDayOfWeek();
+  const [routeDayFilter, setRouteDayFilter] = useState<string>("");
   const [routeAreaFilter, setRouteAreaFilter] = useState("");
   const [areas, setAreas] = useState<Area[]>(() => getAreas());
   const [areaModalOpen, setAreaModalOpen] = useState(false);
@@ -142,13 +143,14 @@ export function SfaPage() {
   const [routeModalOpen, setRouteModalOpen] = useState(false);
   const [editingRoute, setEditingRoute] = useState<RouteItem | null>(null);
   const [routeForm, setRouteForm] = useState<{ day_of_week: string; notes: string; customer_id?: string }>({
-    day_of_week: "Monday",
+    day_of_week: todayDhakaDay,
     notes: "",
   });
   const [addRouteOpen, setAddRouteOpen] = useState(false);
   const [routeSaving, setRouteSaving] = useState(false);
   const mountedRef = useRef(true);
   const loadVersionRef = useRef(0);
+  const savingVisitRef = useRef(false);
 
   // Target Editing State
   const [editingTarget, setEditingTarget] = useState<SalesTarget | null>(null);
@@ -585,18 +587,51 @@ export function SfaPage() {
     latitude?: number | null;
     longitude?: number | null;
   }) {
-    if (saving) return;
+    // [SFA-02] Synchronous double-submit guard
+    if (savingVisitRef.current || saving) return;
+    savingVisitRef.current = true;
     setSaving(true);
     try {
       const parsedDate = new Date(payload.visit_date);
-      const startOfToday = new Date();
-      startOfToday.setHours(0, 0, 0, 0);
-      if (isNaN(parsedDate.getTime())) {
+      const visitDayKey = getDhakaDateKey(payload.visit_date);
+      const todayDhakaKey = getDhakaTodayDateKey();
+      const maxFutureMs = Date.now() + 5 * 60 * 1000;
+
+      if (isNaN(parsedDate.getTime()) || !visitDayKey) {
         toast.error("Please enter a valid visit date and time.");
         return;
       }
-      if (parsedDate.getTime() < startOfToday.getTime()) {
+      if (visitDayKey < todayDhakaKey) {
         toast.error("Backdated visit logs are strictly prohibited. Visits must be recorded in real-time.");
+        return;
+      }
+      if (parsedDate.getTime() > maxFutureMs) {
+        toast.error("Future check-in timestamps are not allowed. Please check your device clock.");
+        return;
+      }
+
+      // [SFA-02] Validate optional GPS coordinates (must be paired valid WGS-84 non-zero or both null)
+      const hasAnyGps = payload.latitude != null || payload.longitude != null;
+      if (hasAnyGps && !isValidVisitCoordinates(payload.latitude, payload.longitude)) {
+        toast.error("Invalid GPS coordinates detected. Please recapture location or submit without GPS.");
+        return;
+      }
+      const cleanLat = hasAnyGps ? payload.latitude ?? null : null;
+      const cleanLng = hasAnyGps ? payload.longitude ?? null : null;
+
+      // [SFA-02] Duplicate check-in guard: prevent logging the same customer twice within 15 minutes
+      const DUPLICATE_WINDOW_MS = 15 * 60 * 1000;
+      const visitPool = [...visits, ...getVisits()];
+      const duplicateCheckIn = visitPool.find((v) => {
+        if (!v || String(v.customer_id) !== String(payload.customer_id)) return false;
+        const vActor = String(v.visited_by || "").trim();
+        if (currentUserId && vActor && vActor !== currentUserId) return false;
+        const existingMs = new Date(v.check_in || v.visit_date || v.created_at || "").getTime();
+        if (!Number.isFinite(existingMs)) return false;
+        return Math.abs(parsedDate.getTime() - existingMs) <= DUPLICATE_WINDOW_MS;
+      });
+      if (duplicateCheckIn) {
+        toast.warning("Duplicate check-in blocked: you already logged a visit for this customer within the last 15 minutes.");
         return;
       }
 
@@ -606,8 +641,8 @@ export function SfaPage() {
         visited_by: profile?.id,
         visit_date: payload.visit_date,
         check_in: payload.visit_date,
-        latitude: payload.latitude ?? null,
-        longitude: payload.longitude ?? null,
+        latitude: cleanLat,
+        longitude: cleanLng,
         purpose: payload.purpose,
         outcome: payload.outcome,
         notes: payload.notes,
@@ -641,6 +676,7 @@ export function SfaPage() {
     } catch (e: any) {
       toast.error(e.message || "Failed to log visit");
     } finally {
+      savingVisitRef.current = false;
       setSaving(false);
     }
   }
@@ -1410,7 +1446,7 @@ export function SfaPage() {
                       size="sm"
                       onClick={() => {
                         setRouteForm({
-                          day_of_week: "Monday",
+                          day_of_week: todayDhakaDay,
                           notes: "",
                           customer_id: customers[0]?.id || "",
                         });
@@ -1436,6 +1472,18 @@ export function SfaPage() {
                     className="pl-8 h-8 text-xs"
                   />
                 </div>
+                <Button
+                  type="button"
+                  variant={routeDayFilter === todayDhakaDay ? "default" : "outline"}
+                  size="sm"
+                  onClick={() =>
+                    setRouteDayFilter((prev) => (prev === todayDhakaDay ? "" : todayDhakaDay))
+                  }
+                  className="h-8 text-xs px-2.5 shrink-0"
+                  title={`Filter route plan for today (${todayDhakaDay}, Asia/Dhaka)`}
+                >
+                  Today ({todayDhakaDay})
+                </Button>
                 <Select
                   value={routeDayFilter}
                   onChange={(e) => setRouteDayFilter(e.target.value)}
@@ -1443,7 +1491,9 @@ export function SfaPage() {
                 >
                   <option value="">All Days</option>
                   {daysOfWeek.map((d) => (
-                    <option key={d} value={d}>{d}</option>
+                    <option key={d} value={d}>
+                      {d}{d === todayDhakaDay ? " (Today)" : ""}
+                    </option>
                   ))}
                 </Select>
                 <Select

@@ -94,6 +94,8 @@ export function SmartOrderAIModal({
     }
   };
 
+  const parseSeqRef = useRef(0);
+
   const handleParse = async () => {
     const textToParse = inputText.trim();
     if (!textToParse) {
@@ -108,25 +110,29 @@ export function SmartOrderAIModal({
       } catch {}
     }
 
+    const mySeq = ++parseSeqRef.current;
     setLoading(true);
     setParsedPreview(null);
 
     try {
       const activeProducts = filterActiveProducts(products || [], getDeletedIds(STORAGE_KEYS.DELETED_PRODUCTS));
       const items = await parseVoiceOrder(textToParse, activeProducts);
+      if (mySeq !== parseSeqRef.current) return;
       if (items.length === 0) {
         toast.error("Could not match any products in the catalog. Please check your wording.");
-        setLoading(false);
         return;
       }
 
       setParsedPreview(items);
       toast.success(`Gemini AI matched ${items.length} item(s)!`);
     } catch (err: any) {
+      if (mySeq !== parseSeqRef.current) return;
       console.warn("Parse voice order catch:", err);
       toast.error(err?.message || "Failed to parse order with Gemini AI.");
     } finally {
-      setLoading(false);
+      if (mySeq === parseSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 

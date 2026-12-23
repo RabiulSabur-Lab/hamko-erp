@@ -34,6 +34,8 @@ import { toast } from "sonner";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth";
 import { useI18n } from "@/lib/i18n";
+import { validatePasswordStrength } from "@/lib/utils";
+import { sanitizeTextInput, sanitizePhoneInput } from "@/lib/payloadSanitizer";
 import { useAutoSync } from "@/hooks/useAutoSync";
 import { exportAllLocalData } from "@/utils/cloudSync";
 import {
@@ -165,6 +167,8 @@ export function UserManagement() {
     table_name: string;
     record_id: string;
     action: string;
+    actor_id?: string | null;
+    actor_name?: string | null;
     actor_email: string | null;
     actor_role: string | null;
     changed_fields: string[] | null;
@@ -179,7 +183,7 @@ export function UserManagement() {
     try {
       let query = supabase
         .from("audit_logs")
-        .select("id, table_name, record_id, action, actor_email, actor_role, changed_fields, created_at")
+        .select("id, table_name, record_id, action, actor_id, actor_name, actor_email, actor_role, changed_fields, created_at")
         .order("created_at", { ascending: false })
         .limit(100);
       if (tableFilter && tableFilter !== "all") {
@@ -425,9 +429,9 @@ export function UserManagement() {
       return;
     }
 
-    const name = formData.fullName.trim();
-    const email = formData.email.trim().toLowerCase();
-    const phone = formData.phone.trim();
+    const name = sanitizeTextInput(formData.fullName, { maxLength: 160 });
+    const email = sanitizeTextInput(formData.email, { maxLength: 254 }).toLowerCase();
+    const phone = sanitizePhoneInput(formData.phone);
     const password = formData.password.trim();
     const { role } = normalizeSystemRole(formData.role);
 
@@ -435,12 +439,13 @@ export function UserManagement() {
       toast.error("Please enter the user's Full Name.");
       return;
     }
-    if (!email || !email.includes("@") || !email.includes(".")) {
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       toast.error("Please enter a valid email address.");
       return;
     }
-    if (password.length < 6) {
-      toast.error("Password must be at least 6 characters long.");
+    const pwCheck = validatePasswordStrength(password);
+    if (!pwCheck.valid) {
+      toast.error(pwCheck.error || "Password must be at least 8 characters and include a letter and a number.");
       return;
     }
 
@@ -510,16 +515,18 @@ export function UserManagement() {
     if (!editingUser || savingEditRef.current || savingEdit) return;
     savingEditRef.current = true;
 
-    const name = editForm.fullName.trim();
-    const email = editForm.email.trim().toLowerCase();
-    const phone = editForm.phone.trim();
+    const name = sanitizeTextInput(editForm.fullName, { maxLength: 160 });
+    const email = sanitizeTextInput(editForm.email, { maxLength: 254 }).toLowerCase();
+    const phone = sanitizePhoneInput(editForm.phone);
     const newPassword = (editForm.newPassword || "").trim();
 
     if (!name) {
+      savingEditRef.current = false;
       toast.error("Please enter a valid full name.");
       return;
     }
-    if (!email || !email.includes("@") || !email.includes(".")) {
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      savingEditRef.current = false;
       toast.error("Please enter a valid email address.");
       return;
     }
@@ -529,23 +536,50 @@ export function UserManagement() {
       email !== (editingUser.email || "").toLowerCase() &&
       users.some((u) => u.id !== editingUser.id && (u.email || "").toLowerCase() === email)
     ) {
+      savingEditRef.current = false;
       toast.error("A user with this email address already exists.");
       return;
     }
 
-    if (newPassword && newPassword.length < 6) {
-      toast.error("New password must be at least 6 characters long.");
-      return;
+    if (newPassword) {
+      const pwCheck = validatePasswordStrength(newPassword);
+      if (!pwCheck.valid) {
+        savingEditRef.current = false;
+        toast.error(pwCheck.error || "New password must be at least 8 characters and include a letter and a number.");
+        return;
+      }
     }
 
     const isEditingSelf =
       currentAuthUser?.email?.toLowerCase() === (editingUser.email || "").toLowerCase() ||
       currentAuthUser?.id === editingUser.id;
 
-    // Safety guard: cannot demote or deactivate oneself; otherwise preserve selected role cleanly
-    const finalRole: SystemRole = isEditingSelf
-      ? normalizeSystemRole(editingUser.role_name || editingUser.role).role
-      : normalizeSystemRole(editForm.role).role;
+    // [AUTH-08] Block self-demotion/deactivation and removing the last active Super Admin
+    const prevRole = normalizeSystemRole(editingUser.role_name || editingUser.role).role;
+    const requestedRole: SystemRole = normalizeSystemRole(editForm.role).role;
+    if (isEditingSelf && (requestedRole !== prevRole || !editForm.is_active)) {
+      savingEditRef.current = false;
+      toast.error("Safety Guard: You cannot demote or deactivate your own active account.");
+      return;
+    }
+
+    const wasActiveSuperAdmin = editingUser.is_active !== false && prevRole === "super_admin";
+    const staysActiveSuperAdmin = editForm.is_active && requestedRole === "super_admin";
+    if (wasActiveSuperAdmin && !staysActiveSuperAdmin) {
+      const otherActiveSuperAdmins = users.filter(
+        (u) =>
+          u.id !== editingUser.id &&
+          u.is_active !== false &&
+          normalizeSystemRole(u.role_name || u.role).role === "super_admin",
+      ).length;
+      if (otherActiveSuperAdmins < 1) {
+        savingEditRef.current = false;
+        toast.error("Safety Guard: Cannot demote or deactivate the last active Super Admin account.");
+        return;
+      }
+    }
+
+    const finalRole: SystemRole = isEditingSelf ? prevRole : requestedRole;
     const finalIsActive = isEditingSelf ? true : editForm.is_active;
 
     setSavingEdit(true);
@@ -616,6 +650,21 @@ export function UserManagement() {
     if (isSelf) {
       toast.error("Safety Guard: You cannot delete your own Super Admin account.");
       return;
+    }
+
+    // [AUTH-08] Prevent deleting the last active Super Admin account
+    const targetRole = normalizeSystemRole(user.role_name || user.role).role;
+    if (user.is_active !== false && targetRole === "super_admin") {
+      const remainingActiveSuperAdmins = users.filter(
+        (u) =>
+          u.id !== user.id &&
+          u.is_active !== false &&
+          normalizeSystemRole(u.role_name || u.role).role === "super_admin",
+      ).length;
+      if (remainingActiveSuperAdmins < 1) {
+        toast.error("Safety Guard: Cannot delete the last active Super Admin account.");
+        return;
+      }
     }
 
     const displayName = user.full_name || user.email || "this user";
@@ -710,10 +759,27 @@ export function UserManagement() {
     }
   };
 
+  const activeSuperAdminCount = useMemo(
+    () =>
+      users.filter(
+        (u) =>
+          u.is_active !== false &&
+          normalizeSystemRole(u.role_name || u.role).role === "super_admin",
+      ).length,
+    [users],
+  );
+
   const isEditingSelf = Boolean(
     editingUser &&
       ((editingUser.email && currentAuthUser?.email?.toLowerCase() === editingUser.email.toLowerCase()) ||
         currentAuthUser?.id === editingUser.id)
+  );
+
+  const isEditingLastSuperAdmin = Boolean(
+    editingUser &&
+      editingUser.is_active !== false &&
+      normalizeSystemRole(editingUser.role_name || editingUser.role).role === "super_admin" &&
+      activeSuperAdminCount <= 1,
   );
 
   return (
@@ -1186,7 +1252,12 @@ export function UserManagement() {
                         {new Date(log.created_at).toLocaleString()}
                       </TableCell>
                       <TableCell className="text-xs whitespace-nowrap">
-                        <div className="font-medium text-foreground">{log.actor_email || "System / Trigger"}</div>
+                        <div className="font-medium text-foreground">
+                          {log.actor_name || log.actor_email || "System / Trigger"}
+                        </div>
+                        {log.actor_email && log.actor_name && log.actor_name !== log.actor_email && (
+                          <div className="text-[10px] text-muted-foreground font-mono">{log.actor_email}</div>
+                        )}
                         {log.actor_role && (
                           <div className="text-[10px] text-muted-foreground">{log.actor_role}</div>
                         )}
@@ -1324,8 +1395,8 @@ export function UserManagement() {
                 id="user-password"
                 type={showPassword ? "text" : "password"}
                 required
-                minLength={6}
-                placeholder="At least 6 characters"
+                minLength={8}
+                placeholder="Min 8 chars, letter + number"
                 value={formData.password}
                 onChange={(e) => setFormData({ ...formData, password: e.target.value })}
                 className="pl-9 pr-9 h-9 text-xs"
@@ -1532,8 +1603,8 @@ export function UserManagement() {
                 id="edit-user-role"
                 value={editForm.role}
                 onChange={(e) => setEditForm({ ...editForm, role: e.target.value as SystemRole })}
-                disabled={isEditingSelf}
-                className={`h-9 text-xs ${isEditingSelf ? "bg-muted/50 cursor-not-allowed opacity-80" : ""}`}
+                disabled={isEditingSelf || isEditingLastSuperAdmin}
+                className={`h-9 text-xs ${isEditingSelf || isEditingLastSuperAdmin ? "bg-muted/50 cursor-not-allowed opacity-80" : ""}`}
               >
                 <option value="super_admin">Super Admin (Full System & User Management Access)</option>
                 <option value="admin">Admin (Administrative Access)</option>
@@ -1545,6 +1616,10 @@ export function UserManagement() {
               {isEditingSelf ? (
                 <p className="text-[11px] text-amber-600 dark:text-amber-400 font-medium">
                   Safety Guard: You cannot demote or change your own role to prevent lockout.
+                </p>
+              ) : isEditingLastSuperAdmin ? (
+                <p className="text-[11px] text-amber-600 dark:text-amber-400 font-medium">
+                  Safety Guard: At least one active Super Admin must remain in the system.
                 </p>
               ) : (
                 <p className="text-[11px] text-muted-foreground">
@@ -1562,17 +1637,21 @@ export function UserManagement() {
                 id="edit-user-status"
                 value={editForm.is_active ? "active" : "inactive"}
                 onChange={(e) => setEditForm({ ...editForm, is_active: e.target.value === "active" })}
-                disabled={isEditingSelf}
-                className={`h-9 text-xs ${isEditingSelf ? "bg-muted/50 cursor-not-allowed opacity-80" : ""}`}
+                disabled={isEditingSelf || isEditingLastSuperAdmin}
+                className={`h-9 text-xs ${isEditingSelf || isEditingLastSuperAdmin ? "bg-muted/50 cursor-not-allowed opacity-80" : ""}`}
               >
                 <option value="active">Active (Access Allowed)</option>
                 <option value="inactive">Inactive (Access Suspended)</option>
               </Select>
-              {isEditingSelf && (
+              {isEditingSelf ? (
                 <p className="text-[11px] text-muted-foreground">
                   You cannot deactivate your own account while logged in.
                 </p>
-              )}
+              ) : isEditingLastSuperAdmin ? (
+                <p className="text-[11px] text-amber-600 dark:text-amber-400 font-medium">
+                  Cannot deactivate the last active Super Admin account.
+                </p>
+              ) : null}
             </div>
 
             {/* New Password (Optional) */}
@@ -1585,8 +1664,8 @@ export function UserManagement() {
                 <Input
                   id="edit-user-password"
                   type={showEditPassword ? "text" : "password"}
-                  minLength={6}
-                  placeholder="Enter new password (optional)"
+                  minLength={8}
+                  placeholder="Min 8 chars, letter + number (optional)"
                   value={editForm.newPassword || ""}
                   onChange={(e) => setEditForm({ ...editForm, newPassword: e.target.value })}
                   className="pl-9 pr-9 h-9 text-xs"

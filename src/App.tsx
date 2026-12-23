@@ -7,7 +7,9 @@ import { Loader2 } from "lucide-react";
 import { App as CapacitorApp } from "@capacitor/app";
 import { Capacitor } from "@capacitor/core";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { tryHandleTopBackButtonModal } from "./components/ui/dialog";
 import { initRealtimeSync, cleanupRealtimeSync, reconnectRealtimeSync } from "./services/realtimeSync";
+import { pullFreshCloudStateToLocalStore } from "./utils/cloudSync";
 import { AppUpdateModal, AppUpdateBanner } from "./components/AppUpdateModal";
 import {
   checkForAppUpdate,
@@ -47,7 +49,7 @@ function RouteLoadingFallback() {
 function ProtectedRoute({
   allowed,
   requireAdmin,
-  redirectTo = "/",
+  redirectTo = "/dashboard",
   message = "Access Denied: Restricted Page",
   children,
 }: {
@@ -57,22 +59,26 @@ function ProtectedRoute({
   message?: string;
   children: ReactNode;
 }) {
-  const { user, profile, loading: authLoading } = useAuth();
+  const { user, profile, loading: authLoading, sessionVerified } = useAuth();
   const { navigate } = useRouter();
 
   const { isSuperAdmin: isAdmin } = resolveVerifiedRole(profile, user);
+  const stillResolving = authLoading || !sessionVerified || (Boolean(user) && !profile);
 
-  const isAllowed = requireAdmin !== undefined ? (requireAdmin ? isAdmin : true) : (allowed ?? true);
+  const isAllowed =
+    !stillResolving &&
+    Boolean(user && profile && profile.is_active !== false) &&
+    (requireAdmin !== undefined ? (requireAdmin ? isAdmin : Boolean(allowed ?? true)) : (allowed ?? true));
 
   useEffect(() => {
-    // Never redirect while auth is still loading during initial session resolution
-    if (!authLoading && !isAllowed) {
+    // [AUTH-02] Never grant access before session & authoritative DB profile are verified; redirect unauthorized direct URLs immediately
+    if (!stillResolving && !isAllowed) {
       toast.error(message);
       navigate(redirectTo);
     }
-  }, [authLoading, isAllowed, navigate, redirectTo, message]);
+  }, [stillResolving, isAllowed, navigate, redirectTo, message]);
 
-  if (authLoading || !isAllowed) {
+  if (stillResolving || !isAllowed) {
     return (
       <div className="flex h-64 items-center justify-center">
         <Loader2 className="h-8 w-8 animate-spin text-primary" />
@@ -84,17 +90,80 @@ function ProtectedRoute({
 }
 
 export function App() {
-  const { session, user, profile, loading: authLoading, sessionVerified } = useAuth();
+  const { session, user, profile, loading: authLoading, sessionVerified, verifySession } = useAuth();
   const { path, navigate } = useRouter();
   const [initTimeout, setInitTimeout] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const navigateRef = useRef(navigate);
+  const pathRef = useRef(path);
+  const sessionRef = useRef(session);
+  const lastBackPressTsRef = useRef<number>(0);
   const lastDeepLinkRef = useRef<{ url: string; ts: number }>({ url: "", ts: 0 });
   const lastUpdateCheckTsRef = useRef<number>(0);
   const notifiedVersionKeyRef = useRef<string>("");
   navigateRef.current = navigate;
+  pathRef.current = path;
+  sessionRef.current = session;
+
+  // [AND-01] Android Hardware Back Button handler: close open modals first, then pop nested routes,
+  // and require a double-tap within 2s on top-level screens before exiting the app.
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let isMounted = true;
+    let backHandle: { remove: () => Promise<void> } | null = null;
+
+    CapacitorApp.addListener("backButton", (event) => {
+      if (!isMounted) return;
+      // 1. Close topmost open modal/dialog first
+      if (tryHandleTopBackButtonModal()) {
+        return;
+      }
+
+      const activeCleanPath = (pathRef.current || "/").split("?")[0].split("#")[0];
+      const isTopLevelRoute =
+        activeCleanPath === "/" ||
+        activeCleanPath === "" ||
+        activeCleanPath === "/dashboard" ||
+        activeCleanPath === "/login" ||
+        activeCleanPath === "/landing";
+
+      // 2. Navigate back cleanly on nested/secondary routes
+      if (!isTopLevelRoute) {
+        if (event?.canGoBack && typeof window !== "undefined" && window.history.length > 1) {
+          window.history.back();
+        } else {
+          navigateRef.current(sessionRef.current ? "/dashboard" : "/login");
+        }
+        return;
+      }
+
+      // 3. Double-tap back to exit on top-level route
+      const now = Date.now();
+      if (now - lastBackPressTsRef.current < 2000) {
+        void CapacitorApp.exitApp().catch(() => null);
+      } else {
+        lastBackPressTsRef.current = now;
+        toast.info("Press back again to exit Hamko ERP", { duration: 1800 });
+      }
+    })
+      .then((handle) => {
+        if (!isMounted) {
+          void handle.remove();
+          return;
+        }
+        backHandle = handle;
+      })
+      .catch(() => null);
+
+    return () => {
+      isMounted = false;
+      if (backHandle) {
+        void backHandle.remove();
+      }
+    };
+  }, []);
 
   // Android App Links & Deep Linking handler (warm-start appUrlOpen + cold-start getLaunchUrl)
   useEffect(() => {
@@ -226,16 +295,27 @@ export function App() {
       void performUpdateCheck(false);
     }, 1500);
 
-    // 2. Mobile app resume listener via Capacitor App plugin (CRUD-12: guard async unmount race)
+    // 2. Mobile app resume listener via Capacitor App plugin ([AND-04] offline-safe resume sync & session refresh)
     let listenerHandle: any = null;
     if (Capacitor.isNativePlatform()) {
       CapacitorApp.addListener("appStateChange", (state) => {
-        if (state.isActive) {
-          // Immediately check for native APK update against hosted version.json
-          void performUpdateCheck(false);
-          // Force WebSocket channel reconnection to fix broken real-time connections
-          void reconnectRealtimeSync("capacitor_native_foreground_resume");
-        }
+        if (!state.isActive) return;
+        // Skip network resume operations gracefully when offline so the app never crashes
+        if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+        // Immediately check for native APK update against hosted version.json
+        void performUpdateCheck(false);
+        // Refresh auth session & pull safe incremental cloud sync if signed in
+        void (async () => {
+          try {
+            const activeSess = await verifySession(false);
+            if (activeSess && hasActiveSessionToken(activeSess)) {
+              await pullFreshCloudStateToLocalStore({ silent: true });
+              await reconnectRealtimeSync("capacitor_native_foreground_resume");
+            }
+          } catch (resumeErr) {
+            console.warn("[App] Safe foreground resume notice:", resumeErr);
+          }
+        })();
       }).then((handle) => {
         if (!isMounted) {
           handle?.remove?.();
@@ -336,7 +416,10 @@ export function App() {
   }, [session, loading, route, isRoot, navigate]);
 
   // Strict Role-based access control (RBAC) bound to verified Supabase auth UID & email
-  const { normalizedRole: userRole, isSalesOfficer, isSuperAdmin, isFinancialAuditor } = resolveVerifiedRole(profile, user);
+  const { normalizedRole: userRole, isSalesOfficer, isSuperAdmin, isFinancialAuditor, isManagerOrAdmin } = resolveVerifiedRole(profile, user);
+  const isAccountant = userRole.includes("accountant");
+  const canAccessAccounts = isSuperAdmin || isManagerOrAdmin || isAccountant || isSalesOfficer;
+  const canAccessSfa = isSuperAdmin || isManagerOrAdmin || isSalesOfficer;
 
   const page = (() => {
     if (
@@ -351,7 +434,7 @@ export function App() {
     }
     if (cleanPath === "/procurement/new" || cleanPath === "/procurement/entry" || cleanPath === "/procurement-entry" || cleanPath === "/purchases/new" || cleanPath === "/purchase-invoice") {
       return (
-        <ProtectedRoute allowed={isFinancialAuditor} redirectTo="/">
+        <ProtectedRoute allowed={isFinancialAuditor} redirectTo="/dashboard" message="Access Denied: Procurement is restricted to authorized finance/admin roles">
           <PurchaseInvoice />
         </ProtectedRoute>
       );
@@ -368,7 +451,7 @@ export function App() {
       case "supplier-ledger":
       case "suppliers":
         return (
-          <ProtectedRoute allowed={isFinancialAuditor} redirectTo="/">
+          <ProtectedRoute allowed={isFinancialAuditor} redirectTo="/dashboard" message="Access Denied: Procurement is restricted to authorized finance/admin roles">
             <SupplierLedger />
           </ProtectedRoute>
         );
@@ -380,20 +463,29 @@ export function App() {
       case "cashbook":
         return (
           <ProtectedRoute
-            allowed={isSuperAdmin || isSalesOfficer || userRole.includes("accountant") || userRole.includes("manager")}
-            redirectTo="/"
-            message="Access Denied: Restricted Page"
+            allowed={canAccessAccounts}
+            redirectTo="/dashboard"
+            message="Access Denied: Accounts & Collections is restricted"
           >
             <AccountsPage />
           </ProtectedRoute>
         );
-      case "sfa": return <SfaPage />;
+      case "sfa":
+        return (
+          <ProtectedRoute
+            allowed={canAccessSfa}
+            redirectTo="/dashboard"
+            message="Access Denied: SFA & Field Operations is restricted to sales staff and managers"
+          >
+            <SfaPage />
+          </ProtectedRoute>
+        );
       case "reports":
         return (
           <ProtectedRoute
             requireAdmin
             allowed={isSuperAdmin}
-            redirectTo="/"
+            redirectTo="/dashboard"
             message="Access Denied: Financial reports are restricted to administrators"
           >
             <ReportsPage />
@@ -402,7 +494,7 @@ export function App() {
       case "users":
       case "user-management":
         return (
-          <ProtectedRoute allowed={isSuperAdmin} requireAdmin redirectTo="/" message="Access Denied: Restricted Page">
+          <ProtectedRoute allowed={isSuperAdmin} requireAdmin redirectTo="/dashboard" message="Access Denied: User Management is restricted to Super Admins">
             <UserManagement />
           </ProtectedRoute>
         );

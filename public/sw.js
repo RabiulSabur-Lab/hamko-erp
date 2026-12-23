@@ -3,7 +3,7 @@
  * Strict Network-First for HTML & Hashed Assets so new deployments take effect immediately
  */
 
-const CACHE_NAME = "hamko-erp-cache-v28-20261206";
+const CACHE_NAME = "hamko-erp-cache-v29-20261223";
 
 const STATIC_ASSETS = [
   "/",
@@ -14,6 +14,31 @@ const STATIC_ASSETS = [
   "/manifest.json",
   "/version.json",
 ];
+
+// [PWA-02] Self-contained bilingual offline fallback shell if cached index.html is unavailable
+const OFFLINE_FALLBACK_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0ea5e9" />
+  <title>Hamko ERP — Offline</title>
+  <style>
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #f3f7fc; color: #0f172a; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
+    .card { max-width: 420px; width: 100%; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 28px 24px; text-align: center; box-shadow: 0 10px 30px rgba(15,23,42,0.08); }
+    h1 { font-size: 20px; margin: 0 0 8px; }
+    p { font-size: 14px; color: #475569; line-height: 1.5; margin: 0 0 16px; }
+    button { background: #0ea5e9; color: #ffffff; border: 0; border-radius: 10px; padding: 10px 20px; font-size: 14px; font-weight: 600; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Hamko ERP — Offline</h1>
+    <p>You appear to be offline and the app shell is not yet cached.<br/>ইন্টারনেট সংযোগ চালু করে পুনরায় চেষ্টা করুন।</p>
+    <button type="button" onclick="window.location.reload()">Retry Connection</button>
+  </div>
+</body>
+</html>`;
 
 // 1. Installation - Pre-cache core shell cleanly; wait for explicit SKIP_WAITING message so active forms are never interrupted
 self.addEventListener("install", (event) => {
@@ -101,7 +126,16 @@ self.addEventListener("fetch", (event) => {
           return networkRes;
         })
         .catch(() => {
-          return caches.match(req).then((cached) => cached || caches.match("/index.html") || caches.match("/"));
+          return caches.match(req).then(
+            (cached) =>
+              cached ||
+              caches.match("/index.html") ||
+              caches.match("/") ||
+              new Response(OFFLINE_FALLBACK_HTML, {
+                status: 200,
+                headers: { "Content-Type": "text/html; charset=utf-8" },
+              }),
+          );
         }),
     );
     return;

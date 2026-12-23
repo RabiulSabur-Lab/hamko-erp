@@ -5,6 +5,7 @@ export {
   saveOrShareBinaryFile,
   exportWorkbookToExcel,
   exportToExcel,
+  exportToCsv,
   exportJsonBackup,
   exportToPdf,
   exportHtmlToPdf,

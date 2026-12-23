@@ -3,6 +3,7 @@
  * Provides AI Executive Insights, Natural Language Voice Order Parsing, and Automated Payment Reminders.
  */
 import { supabase } from "@/lib/supabase";
+import { invokeEdgeFunctionSafe, isEffectivelyOffline, formatUserFriendlyError } from "@/lib/supabaseQuery";
 import {
   getOrders,
   getProducts,
@@ -22,7 +23,7 @@ import { getEffectiveReorderLevel, getEffectiveStockQuantity, needsStockReplenis
  * and is never embedded in client bundles or `VITE_*` environment variables.
  */
 export function hasGeminiApiKey(): boolean {
-  return Boolean(supabase?.functions?.invoke) && (typeof navigator === "undefined" || navigator.onLine !== false);
+  return Boolean(supabase?.functions?.invoke) && !isEffectivelyOffline();
 }
 
 const GEMINI_PROXY_TIMEOUT_MS = 12_000;
@@ -182,57 +183,46 @@ export async function callGemini15Flash(
   prompt: string,
   systemInstruction?: string
 ): Promise<string> {
-  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+  if (isEffectivelyOffline()) {
     throw new Error("Device is offline. Skipping Gemini online request.");
   }
   if (!supabase?.functions?.invoke) {
     throw new Error("AI proxy service is unavailable in this environment.");
   }
 
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const invokePromise = supabase.functions.invoke("gemini-proxy", {
-      body: {
-        prompt,
-        systemInstruction: systemInstruction || undefined,
-        temperature: 0.2,
-        maxOutputTokens: 1500,
-      },
-    });
+  const { data, error } = await invokeEdgeFunctionSafe<{ text?: unknown }>(
+    supabase,
+    "gemini-proxy",
+    {
+      prompt,
+      systemInstruction: systemInstruction || undefined,
+      temperature: 0.2,
+      maxOutputTokens: 1500,
+    },
+    {
+      timeoutMs: GEMINI_PROXY_TIMEOUT_MS,
+      retries: 1,
+      label: "Gemini AI proxy",
+    },
+  );
 
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("AI proxy request timed out.")), GEMINI_PROXY_TIMEOUT_MS);
-    });
-
-    const { data, error } = await Promise.race([invokePromise, timeoutPromise]);
-
-    if (error) {
-      let msg = String((error as any)?.message || "Gemini proxy request failed.");
-      const ctx = (error as any)?.context;
-      if (ctx && typeof ctx.json === "function") {
-        try {
-          const parsed = await ctx.clone().json();
-          if (parsed?.error) msg = String(parsed.error);
-        } catch {
-          // Keep original message
-        }
-      }
-      throw new Error(msg);
-    }
-
-    const outputText = typeof data?.text === "string" ? data.text.trim() : "";
-    if (!outputText) {
-      throw new Error("No text response returned from AI proxy service.");
-    }
-
-    return outputText;
-  } catch (err: any) {
-    const wrapped = err instanceof Error ? err : new Error(String(err));
-    console.warn("Gemini server-side proxy notice:", wrapped.message);
-    throw wrapped;
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
+  if (error) {
+    const cleanMsg = formatUserFriendlyError(error, "Gemini AI request failed.");
+    console.warn("Gemini server-side proxy notice:", cleanMsg);
+    throw new Error(cleanMsg);
   }
+
+  // [API-04] Strictly validate response payload shape before consuming
+  if (!data || typeof data !== "object" || typeof data.text !== "string") {
+    throw new Error("Malformed response returned from AI proxy service.");
+  }
+
+  const outputText = data.text.trim();
+  if (!outputText) {
+    throw new Error("No text response returned from AI proxy service.");
+  }
+
+  return outputText;
 }
 
 
@@ -791,28 +781,62 @@ JSON Output:`;
     }
     const rawResult = await callGemini15Flash(prompt, systemInstruction);
 
-    // Sanitize JSON output: strip markdown code fences if present
-    const cleaned = rawResult
-      .replace(/^```json/i, "")
-      .replace(/^```/i, "")
-      .replace(/```$/i, "")
+    // [API-04] Extract & strictly validate JSON array against the real product catalog
+    const stripped = rawResult
+      .replace(/```json\s*/gi, "")
+      .replace(/```\s*/g, "")
       .trim();
+    const arrayStart = stripped.indexOf("[");
+    const arrayEnd = stripped.lastIndexOf("]");
+    const jsonSlice =
+      arrayStart >= 0 && arrayEnd > arrayStart
+        ? stripped.slice(arrayStart, arrayEnd + 1)
+        : stripped;
 
-    const parsed = JSON.parse(cleaned);
-    if (Array.isArray(parsed)) {
-      return parsed
-        .filter((item) => item && item.productId && Number(item.qty) > 0)
-        .map((item) => {
-          const matchedProd = catalogSnippet.find((p) => String(p.id) === String(item.productId));
-          return {
-            productId: String(item.productId),
-            productName: matchedProd?.name,
-            qty: Math.max(1, Math.round(Number(item.qty))),
-            tier: item.tier ? String(item.tier).toUpperCase() : "DP",
-          };
-        });
+    const parsed: unknown = JSON.parse(jsonSlice);
+    if (!Array.isArray(parsed)) {
+      throw new Error("AI voice parser did not return a JSON array.");
     }
-    return [];
+
+    const ALLOWED_TIERS = new Set(["DP", "D6", "B8", "D8", "B10", "D10", "B12", "D12", "B14", "FREE", "CUSTOM"]);
+    const catalogById = new Map(catalogSnippet.map((p) => [String(p.id), p]));
+    const mergedByKey = new Map<string, ParsedVoiceItem>();
+
+    for (const rawItem of parsed) {
+      if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
+      const item = rawItem as Record<string, unknown>;
+      const rawId = typeof item.productId === "string" ? item.productId.trim() : "";
+      if (!rawId) continue;
+      const matchedProd = catalogById.get(rawId);
+      // Reject hallucinated productIds that do not exist in our catalog
+      if (!matchedProd) continue;
+
+      const rawQty = Number(item.qty);
+      if (!Number.isFinite(rawQty) || rawQty <= 0) continue;
+      const safeQty = Math.min(100_000, Math.max(1, Math.round(rawQty)));
+
+      const rawTier = typeof item.tier === "string" ? item.tier.trim().toUpperCase() : "DP";
+      const safeTier = ALLOWED_TIERS.has(rawTier) ? rawTier : "DP";
+
+      const dedupKey = `${matchedProd.id}::${safeTier}`;
+      const existing = mergedByKey.get(dedupKey);
+      if (existing) {
+        existing.qty = Math.min(100_000, existing.qty + safeQty);
+      } else {
+        mergedByKey.set(dedupKey, {
+          productId: matchedProd.id,
+          productName: matchedProd.name,
+          qty: safeQty,
+          tier: safeTier,
+        });
+      }
+    }
+
+    const validatedItems = Array.from(mergedByKey.values());
+    if (validatedItems.length > 0) {
+      return validatedItems;
+    }
+    throw new Error("No valid catalog products matched in AI output.");
   } catch (err) {
     console.warn("Gemini voice parser fallback active:", err);
 

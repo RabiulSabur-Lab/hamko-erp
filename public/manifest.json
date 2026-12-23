@@ -1,24 +1,41 @@
 {
+  "id": "/",
+  "scope": "/",
   "short_name": "Hamko ERP",
   "name": "Hamko ERP - Sales & Distribution",
+  "description": "Enterprise Sales, Distribution, Inventory, Procurement & SFA ERP for Hamko Cookware",
   "author": "Rabiul Sabur (রবিউল সবুর)",
+  "categories": ["business", "finance", "productivity"],
   "icons": [
     {
       "src": "/favicon.png",
       "sizes": "64x64 32x32 24x24 16x16",
-      "type": "image/png"
+      "type": "image/png",
+      "purpose": "any"
     },
     {
       "src": "/logo.png",
-      "sizes": "192x192 512x512",
+      "sizes": "192x192",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
+    },
+    {
+      "src": "/logo.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/logo.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
     }
   ],
   "start_url": "/",
   "background_color": "#f3f7fc",
-  "theme_color": "#f3f7fc",
+  "theme_color": "#0ea5e9",
   "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
   "orientation": "portrait"
 }
-

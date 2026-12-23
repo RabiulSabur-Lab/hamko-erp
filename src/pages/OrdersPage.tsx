@@ -2410,9 +2410,9 @@ export function OrdersPage() {
                 ))}
               </div>
 
-              {/* Desktop Table (screens md+ >= 768px) */}
-              <div className="hidden md:block">
-                <Table containerClassName="max-h-[calc(100vh-300px)]">
+              {/* Desktop & Tablet Table (screens md+ >= 768px) */}
+              <div className="hidden md:block max-w-full overflow-hidden">
+                <Table className="min-w-[820px]" containerClassName="max-h-[calc(100vh-300px)]">
                   <TableHeader>
                     <TableRow className="hover:bg-transparent">
                       <TableHead>{t("orderNumber")}</TableHead>
@@ -2422,7 +2422,7 @@ export function OrdersPage() {
                       <TableHead>{t("status")}</TableHead>
                       <TableHead className="text-right">{t("total")}</TableHead>
                       <TableHead className="text-right">{t("dueAmount")}</TableHead>
-                      <TableHead className="text-right sticky right-0 top-0 z-30 bg-white/85 dark:bg-slate-900/90 backdrop-blur-md shadow-[-4px_0_8px_-2px_rgba(15,23,42,0.06)]">{t("actions")}</TableHead>
+                      <TableHead className="text-right sticky right-0 top-0 z-30 bg-card/95 dark:bg-slate-900/95 backdrop-blur-md shadow-[-6px_0_10px_-3px_rgba(15,23,42,0.1)]">{t("actions")}</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -2517,7 +2517,7 @@ export function OrdersPage() {
                         </TableCell>
                         <TableCell className="text-right font-medium">{formatBDT(o.total_amount)}</TableCell>
                         <TableCell className="text-right">{o.due_amount > 0 ? <span className="text-amber-600">{formatBDT(o.due_amount)}</span> : "—"}</TableCell>
-                        <TableCell className="text-right sticky right-0 z-10 bg-white/85 dark:bg-slate-900/90 backdrop-blur-md shadow-[-4px_0_8px_-2px_rgba(15,23,42,0.06)]">
+                        <TableCell className="text-right sticky right-0 z-10 bg-card/95 dark:bg-slate-900/95 backdrop-blur-md shadow-[-6px_0_10px_-3px_rgba(15,23,42,0.1)]">
                           <div className="whitespace-nowrap flex items-center justify-end gap-1">
                             <Button variant="ghost" size="icon" onClick={() => view(o)} title={t("viewAll")}><Eye className="h-3.5 w-3.5" /></Button>
                             {canModifyOrder(o) ? (

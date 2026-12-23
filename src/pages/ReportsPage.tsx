@@ -1460,16 +1460,16 @@ export function ReportsPage() {
           </Card>
         )}
 
-        {/* Dynamic Table Display */}
-        <Card>
-          <CardContent className="p-0">
+        {/* Dynamic Table Display ([WEB-01] horizontal scroll & non-clipping sticky headers on mobile/tablet) */}
+        <Card className="max-w-full overflow-hidden">
+          <CardContent className="p-0 max-w-full overflow-hidden">
             {data.length === 0 ? (
               <EmptyState icon={<FileText className="h-10 w-10" />} title={t("noData")} description={t("noResults")} />
             ) : (
-              <Table containerClassName="max-h-[calc(100vh-300px)]">
+              <Table className="min-w-[640px]" containerClassName="max-h-[calc(100vh-300px)]">
                 <TableHeader>
                   <TableRow className="hover:bg-transparent">
-                    {Object.keys(data[0]).map((k) => {
+                    {Object.keys(data[0]).map((k, colIdx) => {
                       const prettyLabels: Record<string, string> = {
                         age0_30: "0–30 Days",
                         age31_60: "31–60 Days",
@@ -1479,7 +1479,14 @@ export function ReportsPage() {
                         currentDue: "Current Due",
                       };
                       return (
-                        <TableHead key={k} className="capitalize whitespace-nowrap">
+                        <TableHead
+                          key={k}
+                          className={`capitalize whitespace-nowrap ${
+                            colIdx === 0
+                              ? "sticky left-0 top-0 z-30 bg-card/95 dark:bg-slate-900/95 shadow-[4px_0_8px_-3px_rgba(15,23,42,0.08)]"
+                              : ""
+                          }`}
+                        >
                           {prettyLabels[k] || k.replace(/([A-Z])/g, " $1")}
                         </TableHead>
                       );
@@ -1489,8 +1496,15 @@ export function ReportsPage() {
                 <TableBody>
                   {data.map((row, i) => (
                     <TableRow key={i}>
-                      {Object.entries(row).map(([k, v]: any) => (
-                        <TableCell key={k} className="text-sm">
+                      {Object.entries(row).map(([k, v]: any, colIdx) => (
+                        <TableCell
+                          key={k}
+                          className={`text-sm whitespace-nowrap ${
+                            colIdx === 0
+                              ? "sticky left-0 z-10 bg-card/95 dark:bg-slate-900/95 font-medium shadow-[4px_0_8px_-3px_rgba(15,23,42,0.06)]"
+                              : ""
+                          }`}
+                        >
                           {typeof v === "number" &&
                           (k === "sales" ||
                             k === "revenue" ||

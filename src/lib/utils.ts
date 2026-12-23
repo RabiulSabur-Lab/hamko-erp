@@ -180,6 +180,73 @@ export function parseDhakaDateTimeToIso(input?: string | Date | null): string {
 }
 
 /**
+ * Returns the canonical English weekday name ("Monday".."Sunday") in Asia/Dhaka (+06:00).
+ * Uses pure UTC calendar arithmetic on the +06:00 shifted timestamp so route plans
+ * match Bangladesh's calendar day cleanly across all device timezones and early-morning hours.
+ */
+const DHAKA_WEEKDAYS = [
+  "Sunday",
+  "Monday",
+  "Tuesday",
+  "Wednesday",
+  "Thursday",
+  "Friday",
+  "Saturday",
+] as const;
+
+export type DhakaWeekday = (typeof DHAKA_WEEKDAYS)[number];
+
+export function getDhakaDayOfWeek(input: string | Date | number | null = new Date()): DhakaWeekday {
+  const dateKey = getDhakaDateKey(input ?? new Date()) || getDhakaTodayDateKey();
+  const match = dateKey.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) {
+    const shifted = new Date(Date.now() + DHAKA_OFFSET_MS);
+    return DHAKA_WEEKDAYS[shifted.getUTCDay()];
+  }
+  const dt = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])));
+  return DHAKA_WEEKDAYS[dt.getUTCDay()];
+}
+
+export interface PasswordStrengthResult {
+  valid: boolean;
+  error: string | null;
+  checks: {
+    minLength: boolean;
+    hasLetter: boolean;
+    hasNumber: boolean;
+  };
+}
+
+/**
+ * [AUTH-03] Validates minimum password strength: 8+ chars, at least 1 letter and 1 number.
+ */
+export function validatePasswordStrength(password: string): PasswordStrengthResult {
+  const pw = String(password || "");
+  const minLength = pw.length >= 8 && pw.length <= 256;
+  const hasLetter = /[A-Za-z]/.test(pw);
+  const hasNumber = /[0-9]/.test(pw);
+  if (!minLength) {
+    return {
+      valid: false,
+      error: "Password must be at least 8 characters long.",
+      checks: { minLength, hasLetter, hasNumber },
+    };
+  }
+  if (!hasLetter || !hasNumber) {
+    return {
+      valid: false,
+      error: "Password must include at least one letter and one number.",
+      checks: { minLength, hasLetter, hasNumber },
+    };
+  }
+  return {
+    valid: true,
+    error: null,
+    checks: { minLength, hasLetter, hasNumber },
+  };
+}
+
+/**
  * Shifts a YYYY-MM-DD date key by `deltaDays` (pure calendar arithmetic, timezone-independent).
  */
 export function shiftDateKey(dateKey: string, deltaDays: number): string {

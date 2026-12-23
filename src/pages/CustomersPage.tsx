@@ -53,19 +53,36 @@ export function CustomersPage() {
   const { profile, user } = useAuth();
   const { query, navigate } = useRouter();
 
-  const { isManagerOrAdmin } = resolveVerifiedRole(profile, user);
+  const { isManagerOrAdmin, isFinancialAuditor } = resolveVerifiedRole(profile, user);
 
   const currentUserId = profile?.id || user?.id;
+  const currentTerritoryId = profile?.territory_id || null;
 
-  // Strict Edit-Own Permission Rule:
-  // - All authenticated Sales Officers can VIEW all customer lists across the system (Read Access).
-  // - Sales Officers can ONLY edit, update, or delete customers created by or assigned to themselves.
-  // - Admins and Managers retain full modification permissions.
+  // [AUTH-04] Strict Territory & Assigned-Officer Isolation Rule:
+  // - Managers, Admins, and Financial Auditors can view all customers.
+  // - Sales Officers cannot view or modify another officer's explicitly assigned customers or territories.
+  // - Unassigned pool customers remain accessible when territory matches or is unassigned.
+  const canViewCustomer = (c?: Customer | null): boolean => {
+    if (isManagerOrAdmin || isFinancialAuditor) return true;
+    if (!c) return false;
+    const ownerId = c.assigned_to || (c as any).sales_rep_id || null;
+    if (ownerId && currentUserId && String(ownerId) !== String(currentUserId)) {
+      return false;
+    }
+    if (currentTerritoryId && c.territory_id && String(c.territory_id) !== String(currentTerritoryId)) {
+      return false;
+    }
+    return true;
+  };
+
   const canModifyCustomer = (c?: Customer | null): boolean => {
     if (isManagerOrAdmin) return true;
     if (!c) return false;
+    if (currentTerritoryId && c.territory_id && String(c.territory_id) !== String(currentTerritoryId)) {
+      return false;
+    }
     const ownerId = c.assigned_to || (c as any).created_by || (c as any).sales_rep_id;
-    return Boolean(currentUserId && ownerId && ownerId === currentUserId);
+    return Boolean(currentUserId && ownerId && String(ownerId) === String(currentUserId));
   };
   const [loading, setLoading] = useState(true);
   const [customers, setCustomers] = useState<Customer[]>(() => getCustomers());
@@ -252,6 +269,7 @@ export function CustomersPage() {
   const filtered = useMemo(() => {
     return [...customers]
       .filter((c) => {
+        if (!canViewCustomer(c)) return false;
         const s = search.trim().toLowerCase();
         const sNorm = s.replace(/[-_\s]/g, "");
         const dueInfo = customerDueMap.get(c.id);
@@ -301,7 +319,7 @@ export function CustomersPage() {
         return matchSearch && matchType && matchDue && matchArea && matchStatus && matchOfficer;
       })
       .sort((a, b) => (a.outlet_name || a.name || "").localeCompare(b.outlet_name || b.name || ""));
-  }, [customers, search, typeFilter, dueFilter, areaFilter, statusFilter, officerFilter, customerDueMap]);
+  }, [customers, search, typeFilter, dueFilter, areaFilter, statusFilter, officerFilter, customerDueMap, isManagerOrAdmin, isFinancialAuditor, currentUserId, currentTerritoryId]);
 
   useEffect(() => {
     if (query.search && query.search !== search) {

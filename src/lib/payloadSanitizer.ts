@@ -290,6 +290,138 @@ export type SupabaseTableName = keyof typeof ALLOWED_TABLE_COLUMNS;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NIL_UUID = "00000000-0000-0000-0000-000000000000";
 
+/**
+ * [API-07] Internal client-side transient keys that must NEVER be persisted to Supabase.
+ */
+export const INTERNAL_TRANSIENT_KEYS = new Set([
+  "_unsynced",
+  "_modifiedAt",
+  "_localOnly",
+  "is_offline",
+  "_rowId",
+  "_offlineCreated",
+  "_syncError",
+  "_syncRev",
+]);
+
+/**
+ * [AUTH-07] Sanitizes single-line or multi-line user text inputs (NFC normalization, strips
+ * control/zero-width characters, collapses accidental spacing corruption).
+ */
+export function sanitizeTextInput(
+  raw: unknown,
+  options?: { maxLength?: number; multiline?: boolean },
+): string {
+  const maxLength = options?.maxLength ?? 500;
+  const multiline = Boolean(options?.multiline);
+  let str = String(raw ?? "");
+  try {
+    str = str.normalize("NFC");
+  } catch {
+    // ignore environments without normalize
+  }
+  // Remove zero-width / BOM / directional override / non-printable control chars (preserve \n if multiline)
+  str = multiline
+    ? str.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\uFEFF]/g, "")
+    : str.replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\uFEFF]/g, "");
+  str = multiline
+    ? str.replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim()
+    : str.replace(/\s+/g, " ").trim();
+  return str.slice(0, maxLength);
+}
+
+/**
+ * [AUTH-07] Sanitizes phone numbers to valid dialing characters (+, digits, spaces, hyphens, parentheses).
+ */
+export function sanitizePhoneInput(raw: unknown, maxLength = 40): string {
+  return sanitizeTextInput(raw, { maxLength: maxLength * 2 })
+    .replace(/[^0-9+\-\s()]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLength);
+}
+
+export const DEFAULT_MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB
+
+export const ALLOWED_MEDIA_MIME_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+  "application/pdf",
+]);
+
+export interface UploadValidationResult {
+  valid: boolean;
+  error: string | null;
+}
+
+/**
+ * [API-08] Validates storage/media uploads (product images, receipts, backups)
+ * for allowed MIME types, extension consistency, non-empty content, and <= 5 MB size.
+ */
+export function validateUploadFile(
+  file: File | null | undefined,
+  options?: {
+    maxBytes?: number;
+    allowedMimeTypes?: Iterable<string>;
+    allowedExtensions?: Iterable<string>;
+  },
+): UploadValidationResult {
+  if (!file) {
+    return { valid: false, error: "Please select a file to upload." };
+  }
+  const maxBytes = options?.maxBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    return { valid: false, error: "The selected file is empty." };
+  }
+  if (file.size > maxBytes) {
+    const mb = (maxBytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "");
+    return { valid: false, error: `File size exceeds the maximum allowed limit of ${mb} MB.` };
+  }
+
+  const allowedMimes = new Set(
+    Array.from(options?.allowedMimeTypes ?? ALLOWED_MEDIA_MIME_TYPES).map((m) => m.toLowerCase()),
+  );
+  const fileMime = String(file.type || "").toLowerCase().trim();
+  const ext = String(file.name || "")
+    .toLowerCase()
+    .split(".")
+    .pop() || "";
+
+  if (options?.allowedExtensions) {
+    const allowedExts = new Set(Array.from(options.allowedExtensions).map((e) => e.toLowerCase().replace(/^\./, "")));
+    if (!ext || !allowedExts.has(ext)) {
+      return {
+        valid: false,
+        error: `Unsupported file type ".${ext || "unknown"}". Allowed formats: ${Array.from(allowedExts).join(", ")}.`,
+      };
+    }
+  }
+
+  if (fileMime && allowedMimes.size > 0 && !allowedMimes.has(fileMime)) {
+    return {
+      valid: false,
+      error: `Unsupported file MIME type "${fileMime}".`,
+    };
+  }
+
+  return { valid: true, error: null };
+}
+
+/**
+ * [API-07] Strips internal/transient client keys from any arbitrary payload object.
+ */
+export function stripTransientFields<T extends Record<string, any>>(payload: T): T {
+  if (!payload || typeof payload !== "object") return payload;
+  const cleaned: Record<string, any> = {};
+  for (const [key, value] of Object.entries(payload)) {
+    if (INTERNAL_TRANSIENT_KEYS.has(key) || key.startsWith("_")) continue;
+    cleaned[key] = value;
+  }
+  return cleaned as T;
+}
+
 export function isValidUuid(str: unknown): boolean {
   if (typeof str !== "string") return false;
   const trimmed = str.trim().toLowerCase();
@@ -482,17 +614,18 @@ export function sanitizePayload<T extends Record<string, any> = Record<string, a
 
   const allowedColumns = ALLOWED_TABLE_COLUMNS[tableName];
   if (!allowedColumns) {
-    console.warn(`[PayloadSanitizer] No schema definition found for table "${tableName}". Returning raw payload.`);
-    return { ...rawPayload } as T;
+    console.warn(`[PayloadSanitizer] No schema definition found for table "${tableName}". Stripping transient fields.`);
+    return stripTransientFields(rawPayload) as T;
   }
 
   const aliases = TABLE_KEY_ALIASES[tableName] || {};
   const sanitized: Record<string, any> = {};
 
-  // First pass: map aliases and identify candidate entries
+  // First pass: map aliases and identify candidate entries (always strip internal transient keys)
   const candidateEntries: Array<[string, any]> = [];
   for (const [key, val] of Object.entries(rawPayload)) {
     if (val === undefined) continue;
+    if (INTERNAL_TRANSIENT_KEYS.has(key) || key.startsWith("_")) continue;
 
     // Direct match with schema column
     if (allowedColumns.has(key as any)) {
@@ -535,9 +668,14 @@ export function sanitizePayload<T extends Record<string, any> = Record<string, a
       continue;
     }
 
-    // 3. String trimming / empty string handling
+    // 3. String trimming / normalization / empty string handling ([AUTH-07])
     if (typeof val === "string") {
-      const trimmed = val.trim();
+      const isMultilineField = colName === "notes" || colName === "address" || colName === "description";
+      const trimmed = isMultilineField
+        ? sanitizeTextInput(val, { maxLength: 4000, multiline: true })
+        : colName === "phone"
+        ? sanitizePhoneInput(val)
+        : sanitizeTextInput(val, { maxLength: 1000, multiline: false });
       sanitized[colName] = trimmed === "" && !options?.keepNulls ? (colName === "name" || colName === "order_number" || colName === "sku_code" ? trimmed : null) : trimmed;
       continue;
     }

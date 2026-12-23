@@ -63,7 +63,17 @@ export function EveningHandoverModal({
   const [verificationInputPin, setVerificationInputPin] = useState("");
   const [selectedHandoverId, setSelectedHandoverId] = useState<string>("");
   const [verifying, setVerifying] = useState(false);
+  const [pinFailCount, setPinFailCount] = useState(0);
+  const [pinCooldownSec, setPinCooldownSec] = useState(0);
   const [submittingSlip, setSubmittingSlip] = useState(false);
+
+  useEffect(() => {
+    if (pinCooldownSec <= 0) return;
+    const timer = setTimeout(() => {
+      setPinCooldownSec((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [pinCooldownSec]);
   const [generatedSlip, setGeneratedSlip] = useState<HandoverRecord | null>(null);
   // Ephemeral one-time PIN returned ONCE by `create_handover_with_pin` RPC — NEVER stored in localStorage or DB
   const [oneTimePin, setOneTimePin] = useState<string | null>(null);
@@ -341,6 +351,11 @@ export function EveningHandoverModal({
       return;
     }
 
+    if (pinCooldownSec > 0) {
+      toast.warning(`Verification temporarily paused for security. Please wait ${pinCooldownSec}s.`);
+      return;
+    }
+
     const pinToVerify = verificationInputPin.trim();
     if (!pinToVerify || !/^\d{4,6}$/.test(pinToVerify)) {
       toast.error("Please enter the valid 6-digit verification PIN from the officer's slip.");
@@ -370,16 +385,22 @@ export function EveningHandoverModal({
 
       if (!verifyRes || (verifyRes as any).verified !== true) {
         const errCode = String((verifyRes as any)?.code || "");
-        const errMsg = String(
-          (verifyRes as any)?.error ||
-            "Invalid or expired verification PIN. Please confirm the officer's slip and try again.",
-        );
+        const nextFails = pinFailCount + 1;
+        setPinFailCount(nextFails);
         if (errCode === "PIN_LOCKED") {
           setVerificationInputPin("");
+          setPinCooldownSec(60);
+          toast.error("Too many failed PIN attempts. Verification is locked for 60 seconds.");
+        } else if (nextFails >= 3) {
+          setPinCooldownSec(15);
+          toast.error("Invalid verification PIN. Please wait 15 seconds before trying again.");
+        } else {
+          toast.error("Invalid or expired verification PIN. Please confirm the officer's slip and try again.");
         }
-        toast.error(errMsg);
         return;
       }
+      setPinFailCount(0);
+      setPinCooldownSec(0);
 
       const verifiedRow = (verifyRes as any).handover || {};
       const verifiedId = String(verifiedRow.id || targetHandoverId);

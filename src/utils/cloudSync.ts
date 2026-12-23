@@ -1556,7 +1556,7 @@ export async function pushAllLocalDataToSupabase(
     }
 
     // Pull authoritative cloud state back so local IDs/flags converge 100% with Supabase
-    await pullFreshCloudStateToLocalStore({ force: true, silent: true });
+    const pullOutcome = await pullFreshCloudStateToLocalStore({ force: true, silent: true });
 
     // Final Storage update dispatch (single CustomEvent + BroadcastChannel)
     if (typeof window !== "undefined") {
@@ -1565,13 +1565,19 @@ export async function pushAllLocalDataToSupabase(
       broadcastCrossTabSync({ detail });
     }
 
-    if (summary.errors.length > 0) {
+    // [API-06] Never emit a false-positive "Synced" toast if connection dropped mid-sync or errors occurred
+    const offlineNow = (typeof navigator !== "undefined" && navigator.onLine === false) || Boolean(pullOutcome.offline);
+    if (offlineNow) {
+      toast.warning("Connection lost during sync. Pending offline changes remain safely queued for next reconnect.");
+    } else if (summary.errors.length > 0) {
       toast.warning(
         `Cloud sync completed with ${summary.errors.length} issue(s): ${summary.errors[0]}`,
       );
+    } else if (!pullOutcome.synced && pullOutcome.error) {
+      toast.warning(`Cloud sync notice: ${pullOutcome.error}`);
     } else {
       toast.success(
-        `Cloud Migration Complete: ${summary.products} products, ${summary.customers} customers, ${summary.orders} orders synchronized to Supabase!`
+        `Cloud Sync Complete: ${summary.products} products, ${summary.customers} customers, ${summary.orders} orders synchronized to Supabase!`
       );
     }
   } catch (err: any) {
