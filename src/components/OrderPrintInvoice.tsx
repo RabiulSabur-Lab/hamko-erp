@@ -90,8 +90,9 @@ export function OrderPrintInvoice({ order }: { order: Order }) {
   const items: any[] = deduplicateOrderItems(rawItems);
   const totalQty = items.reduce((s: number, it: any) => s + (Number(it.quantity) || 0), 0);
 
-  // Look up latest customer record from local cache or order.customer
+  // Look up latest customer & product caches once outside items.map() (PERF-04)
   const customers = getLocalData<any>(STORAGE_KEYS.CUSTOMERS, []);
+  const cachedProducts = getLocalData<any[]>(STORAGE_KEYS.PRODUCTS, []);
   const custRecord = (order.customer_id ? customers.find((c: any) => c.id === order.customer_id) : null) || order.customer;
 
   // Synchronize financial breakdown directly from the chronological master customer ledger.
@@ -291,7 +292,7 @@ export function OrderPrintInvoice({ order }: { order: Order }) {
         </thead>
         <tbody>
           {items.map((it: any, idx: number) => {
-            const prodInfo = resolveOrderProduct(it.product, it.product_id, undefined, {
+            const prodInfo = resolveOrderProduct(it.product, it.product_id, cachedProducts, {
               product_name: it.product_name,
               sku_code: it.sku_code,
             });

@@ -374,10 +374,9 @@ export async function pushAllLocalDataToSupabase(
     // ---------------------------------------------------------
     report("Synchronizing Categories", 0, 1);
     const localCategories = getLocalData<any[]>(STORAGE_KEYS.CATEGORIES, []);
-    const { data: remoteCategories } = await safeTimedQuery(
-      () => supabase.from("categories").select("id, name"),
-      12000,
-      "Categories fetch",
+    const { data: remoteCategories } = await fetchAllPaginated<any>(
+      (from, to) => supabase.from("categories").select("id, name").range(from, to),
+      { label: "Categories fetch", timeoutMs: 12000 },
     );
     const categoryMap = new Map<string, string>(); // name.toLowerCase() -> id
 
@@ -520,6 +519,7 @@ export async function pushAllLocalDataToSupabase(
           syncSuccess = true;
           p._unsynced = false;
           p.is_offline = false;
+          markRecordSyncState(STORAGE_KEYS.PRODUCTS, String(p.id), false, Number(p._modifiedAt || 0));
           lastError = null;
           break;
         }
@@ -573,10 +573,9 @@ export async function pushAllLocalDataToSupabase(
     );
     report("Synchronizing Customers", 0, localCustomers.length);
 
-    const { data: remoteTerritories } = await safeTimedQuery(
-      () => supabase.from("territories").select("id, name"),
-      12000,
-      "Territories fetch",
+    const { data: remoteTerritories } = await fetchAllPaginated<any>(
+      (from, to) => supabase.from("territories").select("id, name").range(from, to),
+      { label: "Territories fetch", timeoutMs: 12000 },
     );
     const territoryMap = new Map<string, string>();
     (remoteTerritories || []).forEach((t: any) => {
@@ -648,6 +647,7 @@ export async function pushAllLocalDataToSupabase(
         summary.customers++;
         c._unsynced = false;
         c.is_offline = false;
+        markRecordSyncState(STORAGE_KEYS.CUSTOMERS, String(c.id), false, Number(c._modifiedAt || 0));
       }
       if (i % 5 === 0) await yieldToUI();
       report("Synchronizing Customers", i + 1, localCustomers.length);
@@ -662,11 +662,10 @@ export async function pushAllLocalDataToSupabase(
     );
     report("Synchronizing Orders", 0, localOrders.length);
 
-    // Fetch existing customer IDs to avoid foreign-key violations
-    const { data: dbCustomers } = await safeTimedQuery(
-      () => supabase.from("customers").select("id, name"),
-      12000,
-      "Customers fetch",
+    // Fetch existing customer IDs to avoid foreign-key violations (PERF-03: paginated beyond 1,000 rows)
+    const { data: dbCustomers } = await fetchAllPaginated<any>(
+      (from, to) => supabase.from("customers").select("id, name").range(from, to),
+      { label: "Customers fetch", timeoutMs: 12000 },
     );
     const validCustIds = new Set<string>((dbCustomers || []).map((dc: any) => dc.id));
     const custNameToId = new Map<string, string>();
@@ -674,11 +673,10 @@ export async function pushAllLocalDataToSupabase(
       if (dc?.name && dc?.id) custNameToId.set(dc.name.trim().toLowerCase(), dc.id);
     });
 
-    // Fetch products to map order product IDs
-    const { data: dbProducts } = await safeTimedQuery(
-      () => supabase.from("products").select("id, name, sku_code"),
-      12000,
-      "Products fetch",
+    // Fetch products to map order product IDs (PERF-03: paginated beyond 1,000 rows)
+    const { data: dbProducts } = await fetchAllPaginated<any>(
+      (from, to) => supabase.from("products").select("id, name, sku_code").range(from, to),
+      { label: "Products fetch", timeoutMs: 12000 },
     );
     const validProdIds = new Set<string>((dbProducts || []).map((dp: any) => dp.id));
     const prodNameToId = new Map<string, string>();
@@ -772,6 +770,7 @@ export async function pushAllLocalDataToSupabase(
         summary.orders++;
         o._unsynced = false;
         o.is_offline = false;
+        markRecordSyncState(STORAGE_KEYS.ORDERS, String(o.id), false, Number(o._modifiedAt || 0));
 
         // Sync order items
         const rawItems = (o as any).items || (o as any).order_items || [];
@@ -857,12 +856,10 @@ export async function pushAllLocalDataToSupabase(
     );
     report("Synchronizing Collections", 0, localCollections.length);
 
-    // Pre-fetch remote collection IDs by collection_number so upserts can resolve existing primary keys
-    // even if a custom Supabase environment lacks a UNIQUE constraint on collection_number (42P10).
-    const { data: dbCollections } = await safeTimedQuery(
-      () => supabase.from("collections").select("id, collection_number"),
-      12000,
-      "Collections lookup fetch",
+    // Pre-fetch remote collection IDs by collection_number (PERF-03: paginated beyond 1,000 rows)
+    const { data: dbCollections } = await fetchAllPaginated<any>(
+      (from, to) => supabase.from("collections").select("id, collection_number").range(from, to),
+      { label: "Collections lookup fetch", timeoutMs: 12000 },
     );
     const colNumToRemoteId = new Map<string, string>();
     (dbCollections || []).forEach((rc: any) => {
@@ -981,10 +978,15 @@ export async function pushAllLocalDataToSupabase(
       if (colError) {
         summary.errors.push(`Collection ${cleanColNumber}: ${colError.message}`);
       } else {
+        const originalLocalColId = String(col.id);
         summary.collections++;
         col.id = colPayload.id;
         col._unsynced = false;
         col.is_offline = false;
+        markRecordSyncState(STORAGE_KEYS.COLLECTIONS, originalLocalColId, false, Number(col._modifiedAt || 0));
+        if (colPayload.id !== originalLocalColId) {
+          markRecordSyncState(STORAGE_KEYS.COLLECTIONS, String(colPayload.id), false, Number(col._modifiedAt || 0));
+        }
         colNumToRemoteId.set(cleanColNumber.toLowerCase(), colPayload.id);
       }
       if (i % 5 === 0) await yieldToUI();
@@ -1030,6 +1032,7 @@ export async function pushAllLocalDataToSupabase(
         summary.expenses++;
         exp._unsynced = false;
         exp.is_offline = false;
+        markRecordSyncState(STORAGE_KEYS.EXPENSES, String(exp.id), false, Number(exp._modifiedAt || 0));
       }
       if (i % 5 === 0) await yieldToUI();
       report("Synchronizing Expenses", i + 1, localExpenses.length);
@@ -1095,6 +1098,7 @@ export async function pushAllLocalDataToSupabase(
 
         if (!invError) {
           summary.inventory++;
+          if (inv.id) markRecordSyncState(STORAGE_KEYS.INVENTORY, String(inv.id), false, Number(inv._modifiedAt || 0));
         } else {
           summary.errors.push(`Inventory (${inv.product_id}): ${invError.message}`);
         }
@@ -1132,11 +1136,12 @@ export async function pushAllLocalDataToSupabase(
           );
           if (!supErr || isMissingTableNotice(supErr)) {
             summary.suppliers++;
+            if (!supErr && sup.id) markRecordSyncState(STORAGE_KEYS.SUPPLIERS, String(sup.id), false, Number(sup._modifiedAt || 0));
           } else {
             summary.errors.push(`Supplier (${sup.name}): ${supErr.message}`);
           }
-        } catch {
-          // Non-critical if table not yet migrated
+        } catch (supEx: any) {
+          summary.errors.push(`Supplier (${sup.name}): ${supEx?.message || String(supEx)}`);
         }
         report("Synchronizing Suppliers", i + 1, localSuppliers.length);
       }
@@ -1198,11 +1203,12 @@ export async function pushAllLocalDataToSupabase(
           );
           if (!invErr || isMissingTableNotice(invErr)) {
             summary.purchaseInvoices++;
+            if (!invErr && inv.id) markRecordSyncState(STORAGE_KEYS.PURCHASE_INVOICES, String(inv.id), false, Number(inv._modifiedAt || 0));
           } else {
             summary.errors.push(`Purchase Invoice (${inv.invoice_number || inv.id}): ${invErr.message}`);
           }
-        } catch {
-          // Non-critical if table not yet migrated
+        } catch (invEx: any) {
+          summary.errors.push(`Purchase Invoice (${inv.invoice_number || inv.id}): ${invEx?.message || String(invEx)}`);
         }
         report("Synchronizing Purchase Invoices", i + 1, localInvoices.length);
       }
@@ -1243,11 +1249,12 @@ export async function pushAllLocalDataToSupabase(
           );
           if (!payErr || isMissingTableNotice(payErr)) {
             summary.supplierPayments++;
+            if (!payErr && pay.id) markRecordSyncState(STORAGE_KEYS.SUPPLIER_PAYMENTS, String(pay.id), false, Number(pay._modifiedAt || 0));
           } else {
             summary.errors.push(`Supplier Payment (${pay.payment_number || pay.id}): ${payErr.message}`);
           }
-        } catch {
-          // Non-critical if table not yet migrated
+        } catch (payEx: any) {
+          summary.errors.push(`Supplier Payment (${pay.payment_number || pay.id}): ${payEx?.message || String(payEx)}`);
         }
         report("Synchronizing Supplier Payments", i + 1, localPayments.length);
       }
@@ -1277,11 +1284,14 @@ export async function pushAllLocalDataToSupabase(
             cleanArea,
             (p) => supabase.from("territories").upsert(p)
           );
-          if (!areaErr) {
+          if (!areaErr || isMissingTableNotice(areaErr)) {
             summary.territories++;
+            if (!areaErr && area.id) markRecordSyncState(STORAGE_KEYS.AREAS, String(area.id), false, Number(area._modifiedAt || 0));
+          } else {
+            summary.errors.push(`Territory (${area.name}): ${areaErr.message}`);
           }
-        } catch {
-          // Non-critical
+        } catch (areaEx: any) {
+          summary.errors.push(`Territory (${area.name}): ${areaEx?.message || String(areaEx)}`);
         }
         report("Synchronizing Territories", i + 1, localAreas.length);
       }
@@ -1308,11 +1318,14 @@ export async function pushAllLocalDataToSupabase(
             cleanVisit,
             (p) => supabase.from("visits").upsert(p)
           );
-          if (!vErr) {
+          if (!vErr || isMissingTableNotice(vErr)) {
             summary.visits++;
+            if (!vErr && v.id) markRecordSyncState(STORAGE_KEYS.VISITS, String(v.id), false, Number(v._modifiedAt || 0));
+          } else {
+            summary.errors.push(`Visit (${v.id}): ${vErr.message}`);
           }
-        } catch {
-          // Non-critical
+        } catch (vEx: any) {
+          summary.errors.push(`Visit (${v.id}): ${vEx?.message || String(vEx)}`);
         }
         report("Synchronizing SFA Visits", i + 1, localVisits.length);
       }
@@ -1338,11 +1351,14 @@ export async function pushAllLocalDataToSupabase(
             cleanTarget,
             (p) => supabase.from("sales_targets").upsert(p)
           );
-          if (!tErr) {
+          if (!tErr || isMissingTableNotice(tErr)) {
             summary.salesTargets++;
+            if (!tErr && t.id) markRecordSyncState(STORAGE_KEYS.TARGETS, String(t.id), false, Number(t._modifiedAt || 0));
+          } else {
+            summary.errors.push(`Sales Target (${t.id}): ${tErr.message}`);
           }
-        } catch {
-          // Non-critical
+        } catch (tEx: any) {
+          summary.errors.push(`Sales Target (${t.id}): ${tEx?.message || String(tEx)}`);
         }
         report("Synchronizing Sales Targets", i + 1, localTargets.length);
       }
@@ -1390,11 +1406,14 @@ export async function pushAllLocalDataToSupabase(
               return res;
             }
           );
-          if (!rErr) {
+          if (!rErr || isMissingTableNotice(rErr)) {
             summary.routePlan++;
+            if (!rErr && r.id) markRecordSyncState(STORAGE_KEYS.ROUTE_PLAN, String(r.id), false, Number(r._modifiedAt || 0));
+          } else {
+            summary.errors.push(`Route Plan (${r.customer_id}): ${rErr.message}`);
           }
-        } catch {
-          // Non-critical
+        } catch (rEx: any) {
+          summary.errors.push(`Route Plan (${r.customer_id}): ${rEx?.message || String(rEx)}`);
         }
         report("Synchronizing Route Plan", i + 1, localRoutes.length);
       }
@@ -1420,11 +1439,14 @@ export async function pushAllLocalDataToSupabase(
           const { error: hErr } = await supabase.rpc("create_handover_with_pin", {
             p_payload: cleanHandover,
           });
-          if (!hErr) {
+          if (!hErr || isMissingTableNotice(hErr)) {
             summary.handovers++;
+            if (!hErr && h.id) markRecordSyncState(STORAGE_KEYS.HANDOVERS, String(h.id), false, Number(h._modifiedAt || 0));
+          } else {
+            summary.errors.push(`Handover (${h.handover_number || h.id}): ${hErr.message}`);
           }
-        } catch {
-          // Non-critical
+        } catch (hEx: any) {
+          summary.errors.push(`Handover (${h.handover_number || h.id}): ${hEx?.message || String(hEx)}`);
         }
         report("Synchronizing Handovers", i + 1, localHandovers.length);
       }
@@ -1453,11 +1475,14 @@ export async function pushAllLocalDataToSupabase(
             cleanStx,
             (p) => supabase.from("stock_transactions").upsert(p)
           );
-          if (!stxErr) {
+          if (!stxErr || isMissingTableNotice(stxErr)) {
             summary.stockTransactions++;
+            if (!stxErr && stx.id) markRecordSyncState(STORAGE_KEYS.TRANSACTIONS, String(stx.id), false, Number(stx._modifiedAt || 0));
+          } else {
+            summary.errors.push(`Stock Transaction (${stx.reference || stx.id}): ${stxErr.message}`);
           }
-        } catch {
-          // Non-critical
+        } catch (stxEx: any) {
+          summary.errors.push(`Stock Transaction (${stx.reference || stx.id}): ${stxEx?.message || String(stxEx)}`);
         }
         report("Synchronizing Stock Transactions", i + 1, localStockTx.length);
       }
@@ -1491,11 +1516,13 @@ export async function pushAllLocalDataToSupabase(
             usr._unsynced = false;
             usr.is_offline = false;
             if (usr.id) {
-              markRecordSyncState(STORAGE_KEYS.USERS, String(usr.id), false);
+              markRecordSyncState(STORAGE_KEYS.USERS, String(usr.id), false, Number(usr._modifiedAt || 0));
             }
+          } else {
+            summary.errors.push(`User (${usr.email}): ${usrErr.message}`);
           }
-        } catch {
-          // Non-critical if RLS restricts non-admin write
+        } catch (usrEx: any) {
+          summary.errors.push(`User (${usr.email}): ${usrEx?.message || String(usrEx)}`);
         }
         report("Synchronizing Users Directory", i + 1, localUsers.length);
       }
@@ -1712,228 +1739,196 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         );
         if (!full.error) return full;
         if (isSchemaOrRelationError(full.error)) {
-          return safeTimedQuery(
-            () =>
+          return fetchAllPaginated<any>(
+            (from, to) =>
               supabase
                 .from("customers")
                 .select(SUPABASE_TABLE_SELECTS.customersCoreFallback)
                 .order("name", { ascending: true })
-                .limit(2000),
-            10000,
-            "Cloud pull customers fallback",
-            1,
+                .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+            { label: "Cloud pull customers fallback", timeoutMs: 12000 },
           );
         }
         return full;
       };
 
       const fetchCategoriesSafe = async () => {
-        const full = await safeTimedQuery(
-          () =>
+        const full = await fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("categories")
               .select("id, name, description, created_at")
               .order("name", { ascending: true })
-              .limit(500),
-          10000,
-          "Cloud pull categories",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull categories", timeoutMs: 10000 },
         );
         if (!full.error) return full;
         if (isSchemaOrRelationError(full.error)) {
-          return safeTimedQuery(
-            () =>
+          return fetchAllPaginated<any>(
+            (from, to) =>
               supabase
                 .from("categories")
                 .select("id, name")
                 .order("name", { ascending: true })
-                .limit(500),
-            10000,
-            "Cloud pull categories fallback",
-            1,
+                .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+            { label: "Cloud pull categories fallback", timeoutMs: 10000 },
           );
         }
         return full;
       };
 
       const fetchExpensesSafe = async () => {
-        const full = await safeTimedQuery(
-          () =>
+        const full = await fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("expenses")
               .select("id, category, description, amount, expense_date, recorded_by, notes, created_at")
               .order("expense_date", { ascending: false })
-              .limit(2000),
-          10000,
-          "Cloud pull expenses",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull expenses", timeoutMs: 12000 },
         );
         if (!full.error) return full;
         if (isSchemaOrRelationError(full.error)) {
-          return safeTimedQuery(
-            () =>
+          return fetchAllPaginated<any>(
+            (from, to) =>
               supabase
                 .from("expenses")
                 .select("id, category, amount, expense_date, created_at")
                 .order("expense_date", { ascending: false })
-                .limit(2000),
-            10000,
-            "Cloud pull expenses fallback",
-            1,
+                .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+            { label: "Cloud pull expenses fallback", timeoutMs: 12000 },
           );
         }
         return full;
       };
 
       const fetchVisitsSafe = async () => {
-        return safeTimedQuery(
-          () =>
+        return fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("visits")
               .select(SUPABASE_TABLE_SELECTS.visits)
               .order("visit_date", { ascending: false })
-              .limit(2000),
-          10000,
-          "Cloud pull visits",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull visits", timeoutMs: 12000 },
         );
       };
 
       const fetchTerritoriesSafe = async () => {
-        return safeTimedQuery(
-          () =>
+        return fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("territories")
               .select(SUPABASE_TABLE_SELECTS.territories)
               .order("name", { ascending: true })
-              .limit(1000),
-          10000,
-          "Cloud pull territories",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull territories", timeoutMs: 10000 },
         );
       };
 
       const fetchInventorySafe = async () => {
-        return safeTimedQuery(
-          () =>
+        return fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("inventory")
               .select(SUPABASE_TABLE_SELECTS.inventory)
-              .limit(2000),
-          10000,
-          "Cloud pull inventory",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull inventory", timeoutMs: 12000 },
         );
       };
 
       const fetchSuppliersSafe = async () => {
-        return safeTimedQuery(
-          () =>
+        return fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("suppliers")
               .select("*")
               .order("name", { ascending: true })
-              .limit(1000),
-          10000,
-          "Cloud pull suppliers",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull suppliers", timeoutMs: 10000 },
         );
       };
 
       const fetchPurchaseInvoicesSafe = async () => {
-        return safeTimedQuery(
-          () =>
+        return fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("purchase_invoices")
               .select("*")
               .order("invoice_date", { ascending: false })
-              .limit(2000),
-          10000,
-          "Cloud pull purchase invoices",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull purchase invoices", timeoutMs: 12000 },
         );
       };
 
       const fetchSupplierPaymentsSafe = async () => {
-        return safeTimedQuery(
-          () =>
+        return fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("supplier_payments")
               .select("*")
               .order("payment_date", { ascending: false })
-              .limit(2000),
-          10000,
-          "Cloud pull supplier payments",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull supplier payments", timeoutMs: 12000 },
         );
       };
 
       const fetchSalesTargetsSafe = async () => {
-        return safeTimedQuery(
-          () =>
+        return fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("sales_targets")
               .select("*")
               .order("created_at", { ascending: false })
-              .limit(1000),
-          10000,
-          "Cloud pull targets",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull targets", timeoutMs: 10000 },
         );
       };
 
       const fetchUsersSafe = async () => {
-        return safeTimedQuery(
-          () =>
+        return fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("users")
               .select("id, email, full_name, role_name, phone, is_active, created_at, updated_at")
               .order("full_name", { ascending: true })
-              .limit(1000),
-          10000,
-          "Cloud pull users",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull users", timeoutMs: 10000 },
         );
       };
 
       const fetchNotificationsSafe = async () => {
-        return safeTimedQuery(
-          () =>
+        return fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("notifications")
               .select("*")
               .order("created_at", { ascending: false })
-              .limit(500),
-          10000,
-          "Cloud pull notifications",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull notifications", timeoutMs: 10000, maxRows: 2000 },
         );
       };
 
       const fetchStockTransactionsSafe = async () => {
-        return safeTimedQuery(
-          () =>
+        return fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("stock_transactions")
               .select("*")
               .order("transaction_date", { ascending: false })
-              .limit(2500),
-          10000,
-          "Cloud pull stock transactions",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull stock transactions", timeoutMs: 12000 },
         );
       };
 
       const fetchRoutePlanSafe = async () => {
-        return safeTimedQuery(
-          () =>
+        return fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("route_plan")
               .select("*")
-              .limit(1000),
-          10000,
-          "Cloud pull route plan",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull route plan", timeoutMs: 10000 },
         );
       };
 
@@ -1941,16 +1936,14 @@ export async function pullFreshCloudStateToLocalStore(options?: {
         "id, handover_date, sales_rep_id, total_collected, cash_handed_over, notes, status, created_at, handover_number, officer_id, officer_name, session_date, total_amount, cash_amount, mfs_amount, cheque_amount, collection_ids, verified_at, verified_by, updated_at";
 
       const fetchHandoversSafe = async () => {
-        return safeTimedQuery(
-          () =>
+        return fetchAllPaginated<any>(
+          (from, to) =>
             supabase
               .from("handovers")
               .select(HANDOVER_SAFE_COLUMNS)
               .order("created_at", { ascending: false })
-              .limit(1000),
-          10000,
-          "Cloud pull handovers",
-          1,
+              .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+          { label: "Cloud pull handovers", timeoutMs: 10000 },
         );
       };
 
@@ -2341,6 +2334,201 @@ export async function pullFreshCloudStateToLocalStore(options?: {
 
   inFlightCloudPull = task;
   return task;
+}
+
+/**
+ * PERF-02: Scoped table puller used by RealtimeSyncManager so CDC events refresh ONLY the
+ * affected relational table(s) instead of firing a full 18-table pull storm on every row mutation.
+ */
+export async function pullTablesToLocalStore(
+  tables: string[],
+  options?: { silent?: boolean },
+): Promise<CloudPullResult> {
+  if (typeof window === "undefined") {
+    return { synced: false, updatedTables: [], error: null };
+  }
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return { synced: false, updatedTables: [], offline: true, error: null };
+  }
+  const uniqueTables = Array.from(new Set((Array.isArray(tables) ? tables : []).map((t) => String(t).trim()).filter(Boolean)));
+  if (uniqueTables.length === 0) {
+    return { synced: false, updatedTables: [], error: null };
+  }
+
+  // Wait if a full pull is currently active so we never overwrite fresher full-pull data
+  if (inFlightCloudPull) {
+    await inFlightCloudPull.catch(() => null);
+  }
+
+  try {
+    const sessionCheck = await ensureValidSession(false);
+    if (sessionCheck.offline) {
+      return { synced: false, updatedTables: [], offline: true, error: null };
+    }
+    if (!sessionCheck.session || !hasActiveSessionToken(sessionCheck.session)) {
+      return { synced: false, updatedTables: [], error: null };
+    }
+
+    const updatedTables: string[] = [];
+    const tasks = uniqueTables.map(async (table) => {
+      switch (table) {
+        case "orders":
+        case "order_items": {
+          const res = await fetchAllPaginated<any>(
+            (from, to) =>
+              supabase
+                .from("orders")
+                .select(SUPABASE_TABLE_SELECTS.ordersWithItemsAndCustomer)
+                .order("order_date", { ascending: false })
+                .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+            { label: "Scoped pull orders", timeoutMs: 12000 },
+          );
+          if (!res.error && Array.isArray(res.data)) {
+            reconcileOrdersWithRemote(res.data as any, { persist: true, silent: true });
+            updatedTables.push("orders");
+          }
+          break;
+        }
+        case "collections": {
+          const res = await fetchAllPaginated<any>(
+            (from, to) =>
+              supabase
+                .from("collections")
+                .select(SUPABASE_TABLE_SELECTS.collections)
+                .order("collection_date", { ascending: false })
+                .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+            { label: "Scoped pull collections", timeoutMs: 12000 },
+          );
+          if (!res.error && Array.isArray(res.data)) {
+            reconcileCollectionsWithRemote(res.data as any, { persist: true, silent: true });
+            updatedTables.push("collections");
+          }
+          break;
+        }
+        case "customers": {
+          const res = await fetchAllPaginated<any>(
+            (from, to) =>
+              supabase
+                .from("customers")
+                .select(SUPABASE_TABLE_SELECTS.customers)
+                .order("name", { ascending: true })
+                .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+            { label: "Scoped pull customers", timeoutMs: 12000 },
+          );
+          if (!res.error && Array.isArray(res.data)) {
+            mergeAndEnrichCustomers(res.data as any, { persist: true, silent: true });
+            updatedTables.push("customers");
+          }
+          break;
+        }
+        case "products": {
+          const res = await fetchAllPaginated<any>(
+            (from, to) =>
+              supabase
+                .from("products")
+                .select(SUPABASE_TABLE_SELECTS.productsFull)
+                .order("name", { ascending: true })
+                .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+            { label: "Scoped pull products", timeoutMs: 12000 },
+          );
+          if (!res.error && Array.isArray(res.data)) {
+            reconcileProductsWithRemote(res.data as any, { persist: true, silent: true });
+            updatedTables.push("products");
+          }
+          break;
+        }
+        case "inventory": {
+          const res = await fetchAllPaginated<any>(
+            (from, to) =>
+              supabase
+                .from("inventory")
+                .select(SUPABASE_TABLE_SELECTS.inventory)
+                .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+            { label: "Scoped pull inventory", timeoutMs: 12000 },
+          );
+          if (!res.error && Array.isArray(res.data)) {
+            reconcileInventoryWithRemote(res.data as any, { persist: true, silent: true });
+            updatedTables.push("inventory");
+          }
+          break;
+        }
+        case "suppliers": {
+          const res = await fetchAllPaginated<any>(
+            (from, to) =>
+              supabase
+                .from("suppliers")
+                .select("*")
+                .order("name", { ascending: true })
+                .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+            { label: "Scoped pull suppliers", timeoutMs: 10000 },
+          );
+          if (!res.error && Array.isArray(res.data)) {
+            reconcileSuppliersWithRemote(res.data as any, { persist: true, silent: true });
+            updatedTables.push("suppliers");
+          }
+          break;
+        }
+        case "purchase_invoices": {
+          const res = await fetchAllPaginated<any>(
+            (from, to) =>
+              supabase
+                .from("purchase_invoices")
+                .select("*")
+                .order("invoice_date", { ascending: false })
+                .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+            { label: "Scoped pull purchase_invoices", timeoutMs: 12000 },
+          );
+          if (!res.error && Array.isArray(res.data)) {
+            reconcilePurchaseInvoicesWithRemote(res.data as any, { persist: true, silent: true });
+            updatedTables.push("purchase_invoices");
+          }
+          break;
+        }
+        case "supplier_payments": {
+          const res = await fetchAllPaginated<any>(
+            (from, to) =>
+              supabase
+                .from("supplier_payments")
+                .select("*")
+                .order("payment_date", { ascending: false })
+                .range(from, to) as unknown as PromiseLike<{ data: any[] | null; error: any }>,
+            { label: "Scoped pull supplier_payments", timeoutMs: 12000 },
+          );
+          if (!res.error && Array.isArray(res.data)) {
+            reconcileSupplierPaymentsWithRemote(res.data as any, { persist: true, silent: true });
+            updatedTables.push("supplier_payments");
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    });
+
+    await Promise.allSettled(tasks);
+
+    if (
+      updatedTables.includes("suppliers") ||
+      updatedTables.includes("purchase_invoices") ||
+      updatedTables.includes("supplier_payments")
+    ) {
+      recalculateSupplierBalances({ silent: true, skipCloudWrite: true });
+    }
+
+    if (updatedTables.length > 0 && !options?.silent) {
+      const detail = { type: "scoped_pull_completed", updatedTables, tables: updatedTables, fromPull: true };
+      window.dispatchEvent(new CustomEvent("sales_erp_storage_update", { detail }));
+      broadcastCrossTabSync({ detail });
+    } else if (updatedTables.length > 0) {
+      const detail = { type: "scoped_pull_completed", updatedTables, tables: updatedTables, fromPull: true };
+      window.dispatchEvent(new CustomEvent("sales_erp_storage_update", { detail }));
+    }
+
+    return { synced: updatedTables.length > 0, updatedTables, error: null };
+  } catch (err: any) {
+    console.warn("[CloudSync] Scoped table pull notice:", err?.message || err);
+    return { synced: false, updatedTables: [], error: err?.message || null };
+  }
 }
 
 /**

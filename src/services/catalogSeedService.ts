@@ -1,4 +1,5 @@
 import { supabase, SUPABASE_URL } from "@/lib/supabase";
+import { fetchAllPaginated } from "@/lib/supabaseQuery";
 
 const SEED_MARKER_SKUS = ["HG-02-07", "HA15-30", "HS13-05"] as const;
 const BATCH_SIZE = 50;
@@ -69,10 +70,16 @@ export async function ensureOfficialCatalogSeeded(
   inFlightSeedPromise = (async (): Promise<CatalogSeedResult> => {
     seedingActive = true;
     try {
-      // Re-verify directly against Supabase to avoid seeding if another client just completed it
+      // Re-verify directly against Supabase using paginated fetch beyond 1,000 rows (PERF-03)
       const [freshProdsRes, freshCatsRes] = await Promise.all([
-        supabase.from("products").select("id, sku_code").limit(2000),
-        supabase.from("categories").select("id, name").limit(500),
+        fetchAllPaginated<any>(
+          (from, to) => supabase.from("products").select("id, sku_code").range(from, to),
+          { label: "CatalogSeed products" },
+        ),
+        fetchAllPaginated<any>(
+          (from, to) => supabase.from("categories").select("id, name").range(from, to),
+          { label: "CatalogSeed categories" },
+        ),
       ]);
 
       if (freshProdsRes.error) {
@@ -129,11 +136,11 @@ export async function ensureOfficialCatalogSeeded(
         insertedCategories = missingCategories.length;
       }
 
-      // Reload authoritative category UUIDs
-      const { data: syncedCats, error: catReloadErr } = await supabase
-        .from("categories")
-        .select("id, name")
-        .limit(500);
+      // Reload authoritative category UUIDs (paginated)
+      const { data: syncedCats, error: catReloadErr } = await fetchAllPaginated<any>(
+        (from, to) => supabase.from("categories").select("id, name").range(from, to),
+        { label: "CatalogSeed reload categories" },
+      );
       if (catReloadErr || !Array.isArray(syncedCats)) {
         return {
           seeded: false,

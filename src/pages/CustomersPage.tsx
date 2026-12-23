@@ -117,12 +117,21 @@ export function CustomersPage() {
       }, 450);
     };
 
-    const custChannel = supabase
-      .channel(`customers-page-realtime-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, scheduleReload)
-      .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, scheduleReload)
-      .on("postgres_changes", { event: "*", schema: "public", table: "collections" }, scheduleReload)
-      .subscribe();
+    // PERF-02: Reuse the single global RealtimeSyncManager stream instead of a duplicate page channel
+    const CUSTOMERS_TABLES = new Set(["customers", "orders", "collections"]);
+    const handleScopedRealtime = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      const eventType = String(detail?.type || "");
+      if (eventType !== "realtime_cdc" && eventType !== "scoped_pull_completed") return;
+      const changed: string[] = [];
+      if (typeof detail?.table === "string") changed.push(detail.table);
+      if (Array.isArray(detail?.tables)) changed.push(...detail.tables);
+      if (Array.isArray(detail?.updatedTables)) changed.push(...detail.updatedTables);
+      if (changed.some((t) => CUSTOMERS_TABLES.has(t))) {
+        scheduleReload();
+      }
+    };
+    window.addEventListener("sales_erp_storage_update", handleScopedRealtime);
 
     return () => {
       mountedRef.current = false;
@@ -130,18 +139,20 @@ export function CustomersPage() {
       if (realtimeTimer) clearTimeout(realtimeTimer);
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
-      try {
-        if (custChannel && supabase?.removeChannel) {
-          supabase.removeChannel(custChannel);
-        }
-      } catch (e) {}
+      window.removeEventListener("sales_erp_storage_update", handleScopedRealtime);
     };
   }, []);
 
   // Anti-stale data: auto re-fetch on window focus, visibility change, and mobile app resume
-  useAutoSync(() => {
-    void loadData(false);
-  });
+  useAutoSync(
+    () => {
+      void loadData(false);
+    },
+    true,
+    5000,
+    0,
+    ["customers", "orders", "collections"],
+  );
 
   async function loadData(isManual = false) {
     const myVersion = ++loadVersionRef.current;
@@ -160,7 +171,10 @@ export function CustomersPage() {
               supabase.from("customers").select("*, territory:territories(*)").order("name", { ascending: true }).range(from, to),
             { label: "Customers list" },
           ),
-          supabase.from("territories").select("*").order("name"),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("territories").select("*").order("name").range(from, to),
+            { label: "Customers territories" },
+          ),
           fetchAllPaginated<any>(
             (from, to) =>
               supabase.from("orders").select(SUPABASE_TABLE_SELECTS.ordersWithItemsAndCustomer).order("order_date", { ascending: false }).range(from, to),
@@ -179,7 +193,10 @@ export function CustomersPage() {
       let custData: Customer[] | null = !cRes.error && Array.isArray(cRes.data) ? (cRes.data as Customer[]) : null;
       if (cRes.error) {
         console.warn("Customers joined select notice, attempting fallback query:", cRes?.error?.message);
-        const fbRes = await supabase.from("customers").select("*").order("name", { ascending: true });
+        const fbRes = await fetchAllPaginated<any>(
+          (from, to) => supabase.from("customers").select("*").order("name", { ascending: true }).range(from, to),
+          { label: "Customers flat fallback" },
+        );
         if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
         if (!fbRes.error && Array.isArray(fbRes.data)) {
           custData = fbRes.data as Customer[];

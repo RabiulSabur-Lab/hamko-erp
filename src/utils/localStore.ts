@@ -12,7 +12,7 @@ import type {
   SupplierLedgerEntry,
   ProcurementAuditLog,
 } from '../types';
-import { supabase, SUPABASE_URL } from "@/lib/supabase";
+import { supabase, SUPABASE_URL, getFreshCachedAccessToken } from "@/lib/supabase";
 import { formatCurrency, getDhakaDateKey, getDhakaTodayDateKey, parseDhakaDateTimeToIso } from "@/lib/utils";
 import {
   generateUuid,
@@ -636,8 +636,8 @@ export function setLocalData<T = any>(
   ttlMs?: number | null,
   silent = false,
   broadcastToCloudDevices = true,
-): void {
-  if (typeof window === "undefined" || !window.localStorage) return;
+): boolean {
+  if (typeof window === "undefined" || !window.localStorage) return false;
   try {
     let sanitizedValue = value;
     // CRIT-001: Strip sensitive password properties from users array before storage
@@ -662,7 +662,11 @@ export function setLocalData<T = any>(
     }
     // Operational business records default to permanent storage (never auto-purge after 7 days)
     const effectiveTtl = ttlMs !== undefined ? ttlMs : null;
-    setItemWithTTL(key, sanitizedValue, effectiveTtl);
+    const saved = setItemWithTTL(key, sanitizedValue, effectiveTtl);
+    if (!saved) {
+      console.warn(`[LocalStore] QuotaExceededError: failed to persist localStorage key "${key}" even after emergency prune.`);
+      return false;
+    }
     if (!silent && !isDispatchingStorageEvent) {
       isDispatchingStorageEvent = true;
       try {
@@ -677,8 +681,10 @@ export function setLocalData<T = any>(
         isDispatchingStorageEvent = false;
       }
     }
+    return true;
   } catch (e) {
     console.warn(`Error saving to localStorage key ${key}:`, e);
+    return false;
   }
 }
 
@@ -2765,6 +2771,17 @@ export function reconcileProductsWithRemote(
     localProds.forEach((p) => {
       if (p && p.id) map.set(String(p.id), p);
     });
+    // SYNC-05: Explicitly evict incoming soft-deleted (`is_active === false`) or `[Deleted Product]` records
+    // from local storage during incremental CDC patches so archived products disappear immediately.
+    (Array.isArray(remoteProducts) ? remoteProducts : []).forEach((rp) => {
+      if (
+        rp &&
+        rp.id &&
+        (rp.is_active === false || String(rp.name || "").trim() === "[Deleted Product]")
+      ) {
+        map.delete(String(rp.id));
+      }
+    });
     validRemote.forEach((p) => {
       if (p && p.id) {
         const existing = map.get(String(p.id));
@@ -4194,13 +4211,20 @@ export function saveCustomer(
         index < 0
       );
       if (cleanCust.name) {
+        const writeModifiedAt = Number(customerToSave._modifiedAt || 0);
         void executeWithSchemaResilience("customers", cleanCust, (p) =>
           supabase.from("customers").upsert(p)
         ).then((res) => {
           if (!res?.error && customerToSave.id) {
-            markRecordSyncState(STORAGE_KEYS.CUSTOMERS, String(customerToSave.id), false);
+            markRecordSyncState(STORAGE_KEYS.CUSTOMERS, String(customerToSave.id), false, writeModifiedAt);
+          } else if (res?.error && customerToSave.id) {
+            recordBackgroundSyncFailure(STORAGE_KEYS.CUSTOMERS, String(customerToSave.id), res.error, writeModifiedAt);
           }
-        }).catch(() => {});
+        }).catch((err) => {
+          if (customerToSave.id) {
+            recordBackgroundSyncFailure(STORAGE_KEYS.CUSTOMERS, String(customerToSave.id), err, writeModifiedAt);
+          }
+        });
       }
     } catch {
       // Non-critical background sync
@@ -4307,17 +4331,81 @@ export function saveOrder(order: Order | (Partial<Order> & { id: string })): Ord
 }
 
 /**
- * Marks a record's sync state in a specific storage key.
+ * Marks a record's sync state in a specific storage key with a monotonic `_modifiedAt`
+ * revision guard (SYNC-03) so an older completed background write can NEVER clear `_unsynced`
+ * for a newer local edit.
  */
-export function markRecordSyncState(storageKey: string, id: string, unsynced: boolean = false): void {
+export function markRecordSyncState(
+  storageKey: string,
+  id: string,
+  unsynced: boolean = false,
+  expectedModifiedAt?: number,
+): boolean {
+  const list = getLocalData<any[]>(storageKey, []);
+  if (!Array.isArray(list)) return false;
+  let updatedAny = false;
+  const next = list.map((item) => {
+    if (!item || String(item.id) !== String(id)) return item;
+    const currentMod = Number(item._modifiedAt || 0);
+    // SYNC-03: Never let an older in-flight write clear `_unsynced` if a newer local edit superseded it
+    if (
+      unsynced === false &&
+      typeof expectedModifiedAt === "number" &&
+      expectedModifiedAt > 0 &&
+      currentMod > expectedModifiedAt
+    ) {
+      return item;
+    }
+    updatedAny = true;
+    if (unsynced) {
+      return { ...item, _unsynced: true, is_offline: true, _modifiedAt: Math.max(currentMod, Date.now()) };
+    }
+    const { _lastSyncError: _e, _syncAttempts: _a, ...rest } = item;
+    return {
+      ...rest,
+      _unsynced: false,
+      is_offline: false,
+      _modifiedAt: currentMod || expectedModifiedAt || Date.now(),
+    };
+  });
+  if (!updatedAny) return false;
+  return setLocalData(storageKey, next, null, true, false);
+}
+
+/**
+ * Records a background Supabase write failure on a pending record without wiping newer edits (SYNC-03).
+ */
+export function recordBackgroundSyncFailure(
+  storageKey: string,
+  id: string,
+  error: unknown,
+  expectedModifiedAt?: number,
+): void {
+  const errMsg = String((error as any)?.message || error || "Background cloud write failed");
+  console.warn(`[LocalStore] Background sync failed for ${storageKey}:${id}:`, errMsg);
   const list = getLocalData<any[]>(storageKey, []);
   if (!Array.isArray(list)) return;
-  const next = list.map((item) =>
-    String(item.id) === String(id)
-      ? { ...item, _unsynced: unsynced, is_offline: unsynced, _modifiedAt: Date.now() }
-      : item
-  );
-  setLocalData(storageKey, next, null, true);
+  const nowIso = new Date().toISOString();
+  let changed = false;
+  const next = list.map((item) => {
+    if (!item || String(item.id) !== String(id)) return item;
+    const currentMod = Number(item._modifiedAt || 0);
+    if (typeof expectedModifiedAt === "number" && expectedModifiedAt > 0 && currentMod > expectedModifiedAt) {
+      return item;
+    }
+    changed = true;
+    return {
+      ...item,
+      _unsynced: true,
+      is_offline: true,
+      _syncAttempts: (Number(item._syncAttempts) || 0) + 1,
+      _lastSyncError: errMsg,
+      _lastSyncAttemptAt: nowIso,
+    };
+  });
+  if (changed) {
+    setLocalData(storageKey, next, null, true, false);
+  }
 }
 
 export const getNotifications = (): Notification[] => {
@@ -4405,13 +4493,20 @@ export function saveVisit(visit: Visit | (Partial<Visit> & { id: string })): Vis
   try {
     const cleanVisit = sanitizeVisitPayload(visitToSave, index < 0);
     if (cleanVisit.customer_id) {
+      const writeModifiedAt = Number(visitToSave._modifiedAt || 0);
       void executeWithSchemaResilience("visits", cleanVisit, (p) =>
         supabase.from("visits").upsert(p)
       ).then((res) => {
         if (!res?.error && visitToSave.id) {
-          markRecordSyncState(STORAGE_KEYS.VISITS, String(visitToSave.id), false);
+          markRecordSyncState(STORAGE_KEYS.VISITS, String(visitToSave.id), false, writeModifiedAt);
+        } else if (res?.error && visitToSave.id) {
+          recordBackgroundSyncFailure(STORAGE_KEYS.VISITS, String(visitToSave.id), res.error, writeModifiedAt);
         }
-      }).catch(() => {});
+      }).catch((err) => {
+        if (visitToSave.id) {
+          recordBackgroundSyncFailure(STORAGE_KEYS.VISITS, String(visitToSave.id), err, writeModifiedAt);
+        }
+      });
     }
   } catch {
     // Non-critical
@@ -4528,6 +4623,7 @@ export const saveCollection = (
   try {
     const cleanCol = sanitizeCollectionPayload(record, !isExisting);
     if (cleanCol.customer_id && Number(cleanCol.amount) > 0) {
+      const writeModifiedAt = Number(record._modifiedAt || 0);
       executeWithSchemaResilience("collections", cleanCol, async (p) => {
         const res = await supabase.from("collections").upsert(p, { onConflict: "id" });
         if (
@@ -4550,9 +4646,15 @@ export const saveCollection = (
         return res;
       }).then((res) => {
         if (!res?.error && record.id) {
-          markRecordSyncState(STORAGE_KEYS.COLLECTIONS, String(record.id), false);
+          markRecordSyncState(STORAGE_KEYS.COLLECTIONS, String(record.id), false, writeModifiedAt);
+        } else if (res?.error && record.id) {
+          recordBackgroundSyncFailure(STORAGE_KEYS.COLLECTIONS, String(record.id), res.error, writeModifiedAt);
         }
-      }).catch(() => {});
+      }).catch((err) => {
+        if (record.id) {
+          recordBackgroundSyncFailure(STORAGE_KEYS.COLLECTIONS, String(record.id), err, writeModifiedAt);
+        }
+      });
     }
   } catch {
     // Non-critical
@@ -4892,13 +4994,20 @@ export function saveExpense(expense: Expense | (Partial<Expense> & { id: string 
   try {
     const cleanExp = sanitizeExpensePayload(expenseToSave, index < 0);
     if (cleanExp.category && Number(cleanExp.amount) > 0) {
+      const writeModifiedAt = Number(expenseToSave._modifiedAt || 0);
       void executeWithSchemaResilience("expenses", cleanExp, (p) =>
         supabase.from("expenses").upsert(p, { onConflict: "id" })
       ).then((res) => {
         if (!res?.error && expenseToSave.id) {
-          markRecordSyncState(STORAGE_KEYS.EXPENSES, String(expenseToSave.id), false);
+          markRecordSyncState(STORAGE_KEYS.EXPENSES, String(expenseToSave.id), false, writeModifiedAt);
+        } else if (res?.error && expenseToSave.id) {
+          recordBackgroundSyncFailure(STORAGE_KEYS.EXPENSES, String(expenseToSave.id), res.error, writeModifiedAt);
         }
-      }).catch(() => {});
+      }).catch((err) => {
+        if (expenseToSave.id) {
+          recordBackgroundSyncFailure(STORAGE_KEYS.EXPENSES, String(expenseToSave.id), err, writeModifiedAt);
+        }
+      });
     }
   } catch {
     // Non-critical
@@ -5486,10 +5595,10 @@ export interface TransactionLedgerDetail {
 
 export type GlobalStateUpdateDetail = TransactionLedgerDetail;
 
-let crossDeviceRealtimeChannel: any = null;
-let fallbackBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
-let pendingFallbackBroadcastDetail: TransactionLedgerDetail | undefined;
-
+/**
+ * SYNC-01 & PERF-02: Delegates cross-device mutation broadcast strictly to the authenticated
+ * singleton RealtimeSyncManager (never opens an unauthenticated duplicate channel in localStore).
+ */
 function broadcastCrossDeviceRealtimeMutation(detail?: TransactionLedgerDetail) {
   try {
     if (
@@ -5500,35 +5609,12 @@ function broadcastCrossDeviceRealtimeMutation(detail?: TransactionLedgerDetail) 
     ) {
       return;
     }
-    if (typeof window !== "undefined" && typeof (window as any).__hamkoRealtimeBroadcast === "function") {
-      void (window as any).__hamkoRealtimeBroadcast(detail);
+    if (!getFreshCachedAccessToken()) {
       return;
     }
-    if (!supabase?.channel) return;
-    pendingFallbackBroadcastDetail = detail;
-    if (fallbackBroadcastTimer) {
-      clearTimeout(fallbackBroadcastTimer);
+    if (typeof window !== "undefined" && typeof (window as any).__hamkoRealtimeBroadcast === "function") {
+      void (window as any).__hamkoRealtimeBroadcast(detail);
     }
-    fallbackBroadcastTimer = setTimeout(() => {
-      fallbackBroadcastTimer = null;
-      const toSend = pendingFallbackBroadcastDetail;
-      pendingFallbackBroadcastDetail = undefined;
-      try {
-        if (!crossDeviceRealtimeChannel) {
-          crossDeviceRealtimeChannel = supabase.channel("hamko-cross-device-sync", {
-            config: { broadcast: { self: false } },
-          });
-          crossDeviceRealtimeChannel.subscribe();
-        }
-        void crossDeviceRealtimeChannel.send({
-          type: "broadcast",
-          event: "erp_mutation",
-          payload: { detail: toSend || { type: "mutation" }, ts: Date.now() },
-        });
-      } catch {
-        // Ignore transient websocket broadcast errors when offline
-      }
-    }, 600);
   } catch {
     // Ignore transient websocket broadcast errors when offline
   }
@@ -7333,47 +7419,90 @@ export function calculateInvoicesWithPayments(
   const suppliers = getSuppliers();
   const primarySupplier = suppliers[0] || DEFAULT_SUPPLIERS[0];
 
-  // Group invoices by canonical supplier ID
-  const supplierGroups = new Map<string, PurchaseInvoice[]>();
-  invoices.forEach((inv) => {
-    const matchedSup =
-      suppliers.find((s) => matchesSupplierRecord(inv, s, suppliers.length)) || primarySupplier;
-    const sId = matchedSup?.id || inv.supplier_id || "default";
-    if (!supplierGroups.has(sId)) supplierGroups.set(sId, []);
-    supplierGroups.get(sId)!.push(inv);
-  });
+  // PERF-04: Pre-index suppliers by ID & normalized name for O(1) lookup
+  const supplierById = new Map<string, Supplier>();
+  const supplierByNormName = new Map<string, Supplier>();
+  for (let i = 0; i < suppliers.length; i++) {
+    const s = suppliers[i];
+    if (s?.id) supplierById.set(String(s.id), s);
+    const norm = String(s?.name || "").trim().toLowerCase();
+    if (norm && !supplierByNormName.has(norm)) supplierByNormName.set(norm, s);
+  }
 
+  const resolveSupplierId = (rec: { supplier_id?: string | null; supplier_name?: string | null }): string => {
+    if (rec.supplier_id && supplierById.has(String(rec.supplier_id))) {
+      return String(rec.supplier_id);
+    }
+    const normName = String(rec.supplier_name || "").trim().toLowerCase();
+    if (normName && supplierByNormName.has(normName)) {
+      return String(supplierByNormName.get(normName)!.id);
+    }
+    if (suppliers.length <= 1 && primarySupplier?.id) {
+      return String(primarySupplier.id);
+    }
+    const matched = suppliers.find((s) => matchesSupplierRecord(rec, s, suppliers.length)) || primarySupplier;
+    return String(matched?.id || rec.supplier_id || "default");
+  };
+
+  // Group invoices AND payments by canonical supplier ID in single O(I + P) passes
+  const supplierGroups = new Map<string, PurchaseInvoice[]>();
+  for (let i = 0; i < invoices.length; i++) {
+    const inv = invoices[i];
+    const sId = resolveSupplierId(inv);
+    let bucket = supplierGroups.get(sId);
+    if (!bucket) {
+      bucket = [];
+      supplierGroups.set(sId, bucket);
+    }
+    bucket.push(inv);
+  }
+
+  const paymentsBySupplierId = new Map<string, SupplierPayment[]>();
+  for (let i = 0; i < safePayments.length; i++) {
+    const p = safePayments[i];
+    if (!p || Number(p.amount) <= 0) continue;
+    const sId = resolveSupplierId(p);
+    let bucket = paymentsBySupplierId.get(sId);
+    if (!bucket) {
+      bucket = [];
+      paymentsBySupplierId.set(sId, bucket);
+    }
+    bucket.push(p);
+  }
+
+  const deletedPaymentKeys = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS);
   const updatedInvoiceMap = new Map<string, PurchaseInvoice>();
 
   supplierGroups.forEach((supInvoices, supplierId) => {
-    const targetSupplier = suppliers.find((s) => s.id === supplierId) || primarySupplier;
-    const supPayments = safePayments.filter(
-      (p) =>
-        p &&
-        Number(p.amount) > 0 &&
-        (p.supplier_id === supplierId || matchesSupplierRecord(p, targetSupplier, suppliers.length))
-    );
+    const supPayments = paymentsBySupplierId.get(supplierId) || [];
 
-    // Track allocated paid amounts per invoice ID
+    // PERF-04: Index invoices by ID and trimmed invoice_number for O(1) linked-payment matching
     const allocatedPaidMap = new Map<string, number>();
-    supInvoices.forEach((inv) => allocatedPaidMap.set(inv.id, 0));
+    const invById = new Map<string, PurchaseInvoice>();
+    const invByNumber = new Map<string, PurchaseInvoice>();
+    for (let i = 0; i < supInvoices.length; i++) {
+      const inv = supInvoices[i];
+      allocatedPaidMap.set(inv.id, 0);
+      invById.set(inv.id, inv);
+      const numKey = String(inv.invoice_number || "").trim();
+      if (numKey && !invByNumber.has(numKey)) {
+        invByNumber.set(numKey, inv);
+      }
+    }
 
     const generalPayments: SupplierPayment[] = [];
 
-    // Step 1: Specifically linked payments (by invoice_id, chalan_id, or reference_no)
-    supPayments.forEach((pay) => {
-      const targetInvoice = supInvoices.find((inv) => {
-        if (pay.invoice_id && (pay.invoice_id === inv.id || pay.invoice_id === inv.invoice_number)) return true;
-        if (pay.chalan_id && (pay.chalan_id === inv.id || pay.chalan_id === inv.invoice_number)) return true;
-        if (
-          pay.reference_no &&
-          pay.reference_no.trim() !== "" &&
-          (pay.reference_no.trim() === inv.invoice_number.trim() || pay.reference_no.trim() === inv.id)
-        ) {
-          return true;
-        }
-        return false;
-      });
+    // Step 1: Specifically linked payments (O(1) lookup by invoice_id, chalan_id, or reference_no)
+    for (let i = 0; i < supPayments.length; i++) {
+      const pay = supPayments[i];
+      const payInvId = pay.invoice_id ? String(pay.invoice_id).trim() : "";
+      const payChalanId = pay.chalan_id ? String(pay.chalan_id).trim() : "";
+      const payRef = pay.reference_no ? String(pay.reference_no).trim() : "";
+
+      const targetInvoice =
+        (payInvId ? (invById.get(payInvId) || invByNumber.get(payInvId)) : undefined) ||
+        (payChalanId ? (invById.get(payChalanId) || invByNumber.get(payChalanId)) : undefined) ||
+        (payRef ? (invByNumber.get(payRef) || invById.get(payRef)) : undefined);
 
       if (targetInvoice) {
         const prev = allocatedPaidMap.get(targetInvoice.id) || 0;
@@ -7381,11 +7510,11 @@ export function calculateInvoicesWithPayments(
       } else {
         generalPayments.push(pay);
       }
-    });
+    }
 
     // Baseline fallback (CALC-10): only honor legacy inv.paid_amount if NO linked supplier payment was deleted
-    const deletedPaymentKeys = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIER_PAYMENTS);
-    supInvoices.forEach((inv) => {
+    for (let i = 0; i < supInvoices.length; i++) {
+      const inv = supInvoices[i];
       const currentAllocated = allocatedPaidMap.get(inv.id) || 0;
       const hadDeletedPayment =
         deletedPaymentKeys.has(`inv:${inv.id}`) ||
@@ -7393,7 +7522,7 @@ export function calculateInvoicesWithPayments(
       if (currentAllocated === 0 && !hadDeletedPayment && Number(inv.paid_amount) > 0) {
         allocatedPaidMap.set(inv.id, r2(Math.min(Number(inv.total_amount || 0), Number(inv.paid_amount || 0))));
       }
-    });
+    }
 
     // Step 2: Sort general payments chronologically (FIFO by payment_date, then created_at)
     generalPayments.sort((a, b) => {
@@ -7411,11 +7540,12 @@ export function calculateInvoicesWithPayments(
       return (a.created_at || "").localeCompare(b.created_at || "");
     });
 
-    // Step 4: Auto-allocate general payments sequentially (FIFO) to oldest unpaid purchase invoices
-    generalPayments.forEach((pay) => {
-      let unallocated = Number(pay.amount) || 0;
-      for (const inv of fifoInvoices) {
-        if (unallocated <= 0) break;
+    // Step 4: Auto-allocate general payments sequentially (FIFO) with two-pointer scan O(P + I)
+    let fifoIdx = 0;
+    for (let i = 0; i < generalPayments.length; i++) {
+      let unallocated = Number(generalPayments[i].amount) || 0;
+      while (unallocated > 0 && fifoIdx < fifoInvoices.length) {
+        const inv = fifoInvoices[fifoIdx];
         const total = r2(Number(inv.total_amount) || 0);
         const currentPaid = allocatedPaidMap.get(inv.id) || 0;
         const due = r2(Math.max(0, total - currentPaid));
@@ -7424,12 +7554,18 @@ export function calculateInvoicesWithPayments(
           const applied = r2(Math.min(unallocated, due));
           allocatedPaidMap.set(inv.id, r2(currentPaid + applied));
           unallocated = r2(unallocated - applied);
+          if (r2(due - applied) <= 0) {
+            fifoIdx++;
+          }
+        } else {
+          fifoIdx++;
         }
       }
-    });
+    }
 
     // Step 5: Construct updated invoice structures
-    supInvoices.forEach((inv) => {
+    for (let i = 0; i < supInvoices.length; i++) {
+      const inv = supInvoices[i];
       const total = r2(Number(inv.total_amount) || 0);
       const paid = r2(allocatedPaidMap.get(inv.id) || 0);
       const due = r2(Math.max(0, total - paid));
@@ -7449,7 +7585,7 @@ export function calculateInvoicesWithPayments(
         due_amount: due,
         status,
       });
-    });
+    }
   });
 
   return invoices.map((inv) => updatedInvoiceMap.get(inv.id) || inv);
@@ -8015,9 +8151,17 @@ export function syncSupplierPaymentsToExpenses(
 
   let hasChanges = false;
   const expMap = new Map<string, Expense>();
+  // PERF-04: Pre-index supplier payment expenses by voucher reference so lookup is O(1) instead of O(P * E)
+  const expByVoucherUpper = new Map<string, Expense>();
   exps.forEach((e) => {
     if (!deletedExpIds.has(e.id)) {
       expMap.set(String(e.id), e);
+      if (e.category === "Supplier Payment" && e.description) {
+        const match = String(e.description).match(/\(([^()]+)\)\s*$/);
+        if (match && match[1]) {
+          expByVoucherUpper.set(match[1].trim().toUpperCase(), e);
+        }
+      }
     }
   });
 
@@ -8054,15 +8198,11 @@ export function syncSupplierPaymentsToExpenses(
     const supplierName = sp.supplier_name || "Supplier";
     const expectedDesc = `Supplier Payment - ${supplierName} (${voucherRef})`;
 
-    // Check if already in expMap by deterministic UUID, legacy ID, or exact voucher reference
-    const existingEntry = Array.from(expMap.values()).find(
-      (e) =>
-        e.id === deterministicExpId ||
-        e.id === legacyExpId ||
-        (e.category === "Supplier Payment" &&
-          e.description &&
-          e.description.toUpperCase().includes(`(${voucherUpper})`))
-    );
+    // O(1) lookup by deterministic UUID, legacy ID, or indexed voucher reference
+    const existingEntry =
+      expMap.get(deterministicExpId) ||
+      expMap.get(legacyExpId) ||
+      expByVoucherUpper.get(voucherUpper);
 
     if (existingEntry) {
       if (deletedExpIds.has(existingEntry.id)) return;
@@ -8073,6 +8213,7 @@ export function syncSupplierPaymentsToExpenses(
         };
         expMap.delete(existingEntry.id);
         expMap.set(deterministicExpId, upgradedExp);
+        expByVoucherUpper.set(voucherUpper, upgradedExp);
         hasChanges = true;
         if (!skipCloudWrite) {
           try {
@@ -8101,6 +8242,7 @@ export function syncSupplierPaymentsToExpenses(
       created_at: sp.created_at || now,
     };
     expMap.set(deterministicExpId, newExp);
+    expByVoucherUpper.set(voucherUpper, newExp);
     hasChanges = true;
 
     // Sync to Supabase using deterministic UUID so multi-device syncs upsert the exact same row (zero duplicates)
@@ -8390,10 +8532,16 @@ export function recalculateSupplierBalances(options?: {
   const updatedInvoices = calculateInvoicesWithPayments(rawInvoices, payments);
   setLocalData(STORAGE_KEYS.PURCHASE_INVOICES, updatedInvoices, null, isSilent, !isSilent);
 
+  // PERF-04: Pre-index raw invoices & suppliers by ID/name so updates and totals run in O(S + I + P)
+  const rawInvoiceById = new Map<string, PurchaseInvoice>();
+  for (let i = 0; i < rawInvoices.length; i++) {
+    if (rawInvoices[i]?.id) rawInvoiceById.set(rawInvoices[i].id, rawInvoices[i]);
+  }
+
   // Sync any recalculated purchase invoice paid/due/status changes to Supabase
   if (!skipCloudWrite) {
     updatedInvoices.forEach((inv) => {
-      const prev = rawInvoices.find((r) => r.id === inv.id);
+      const prev = rawInvoiceById.get(inv.id);
       if (
         isValidUuid(inv.id) &&
         (!prev || prev.paid_amount !== inv.paid_amount || prev.due_amount !== inv.due_amount || prev.status !== inv.status)
@@ -8408,12 +8556,47 @@ export function recalculateSupplierBalances(options?: {
     });
   }
 
+  const supplierById = new Map<string, Supplier>();
+  const supplierByNormName = new Map<string, Supplier>();
+  for (let i = 0; i < suppliers.length; i++) {
+    const s = suppliers[i];
+    if (s?.id) supplierById.set(String(s.id), s);
+    const norm = String(s?.name || "").trim().toLowerCase();
+    if (norm && !supplierByNormName.has(norm)) supplierByNormName.set(norm, s);
+  }
+  const primarySupplier = suppliers[0];
+
+  const resolveSupId = (rec: { supplier_id?: string | null; supplier_name?: string | null }): string => {
+    if (rec.supplier_id && supplierById.has(String(rec.supplier_id))) return String(rec.supplier_id);
+    const norm = String(rec.supplier_name || "").trim().toLowerCase();
+    if (norm && supplierByNormName.has(norm)) return String(supplierByNormName.get(norm)!.id);
+    if (suppliers.length <= 1 && primarySupplier?.id) return String(primarySupplier.id);
+    const matched = suppliers.find((s) => matchesSupplierRecord(rec, s, suppliers.length));
+    return matched ? String(matched.id) : "";
+  };
+
+  const purchaseTotalBySup = new Map<string, number>();
+  for (let i = 0; i < updatedInvoices.length; i++) {
+    const inv = updatedInvoices[i];
+    const sid = resolveSupId(inv);
+    if (sid) {
+      purchaseTotalBySup.set(sid, (purchaseTotalBySup.get(sid) || 0) + (Number(inv.total_amount) || 0));
+    }
+  }
+
+  const paidTotalBySup = new Map<string, number>();
+  for (let i = 0; i < payments.length; i++) {
+    const pay = payments[i];
+    const sid = resolveSupId(pay);
+    if (sid) {
+      paidTotalBySup.set(sid, (paidTotalBySup.get(sid) || 0) + (Number(pay.amount) || 0));
+    }
+  }
+
   const recalculatedSuppliers = suppliers.map((sup) => {
-    const supInvoices = updatedInvoices.filter((i) => matchesSupplierRecord(i, sup, suppliers.length));
-    const supPayments = payments.filter((p) => matchesSupplierRecord(p, sup, suppliers.length));
     const opening = Number(sup.opening_balance || 0);
-    const totalPurchased = supInvoices.reduce((s, i) => s + (Number(i.total_amount) || 0), 0);
-    const totalPaid = supPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+    const totalPurchased = purchaseTotalBySup.get(String(sup.id)) || 0;
+    const totalPaid = paidTotalBySup.get(String(sup.id)) || 0;
     // CALC-17: Preserve exact signed net balance so supplier advances (< 0) are never silently erased
     const signedPayable = r2(opening + totalPurchased - totalPaid);
     return {
@@ -8427,7 +8610,7 @@ export function recalculateSupplierBalances(options?: {
   // Sync recalculated supplier payables back to Supabase (DEL-03)
   if (!skipCloudWrite) {
     recalculatedSuppliers.forEach((sup) => {
-      const prev = suppliers.find((s) => s.id === sup.id);
+      const prev = supplierById.get(String(sup.id));
       if (isValidUuid(sup.id) && (!prev || prev.current_payable !== sup.current_payable)) {
         supabase
           .from("suppliers")

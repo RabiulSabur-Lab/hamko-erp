@@ -1,5 +1,6 @@
 import { useEffect, useState, useMemo, useRef } from "react";
 import { supabase, type Notification } from "@/lib/supabase";
+import { fetchAllPaginated } from "@/lib/supabaseQuery";
 import { useTranslation } from "@/lib/i18n";
 import { useAuth } from "@/lib/auth";
 import { Card, CardContent } from "@/components/ui/card";
@@ -77,7 +78,7 @@ export function NotificationsPage() {
     window.addEventListener("storage", handleStorageUpdate);
     window.addEventListener("sales_erp_storage_update", handleStorageUpdate);
 
-    // Debounced dedicated Realtime Channel for notification arrivals
+    // PERF-02: Reuse the single global RealtimeSyncManager stream instead of a duplicate page channel
     let realtimeTimer: ReturnType<typeof setTimeout> | null = null;
     const scheduleReload = () => {
       if (realtimeTimer) clearTimeout(realtimeTimer);
@@ -86,35 +87,38 @@ export function NotificationsPage() {
       }, 450);
     };
 
-    let channel: any = null;
-    try {
-      const chanName = `notifs-page-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-      channel = supabase
-        .channel(chanName)
-        .on("postgres_changes", { event: "*", schema: "public", table: "notifications" }, scheduleReload)
-        .subscribe();
-    } catch (err) {
-      console.warn("Notifications page subscription notice:", err);
-    }
+    const handleScopedRealtime = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      const eventType = String(detail?.type || "");
+      if (eventType !== "realtime_cdc" && eventType !== "scoped_pull_completed") return;
+      const changed: string[] = [];
+      if (typeof detail?.table === "string") changed.push(detail.table);
+      if (Array.isArray(detail?.tables)) changed.push(...detail.tables);
+      if (Array.isArray(detail?.updatedTables)) changed.push(...detail.updatedTables);
+      if (changed.includes("notifications")) {
+        scheduleReload();
+      }
+    };
+    window.addEventListener("sales_erp_storage_update", handleScopedRealtime);
 
     return () => {
       if (storageTimer) clearTimeout(storageTimer);
       if (realtimeTimer) clearTimeout(realtimeTimer);
       window.removeEventListener("storage", handleStorageUpdate);
       window.removeEventListener("sales_erp_storage_update", handleStorageUpdate);
-      if (channel && supabase?.removeChannel) {
-        try {
-          supabase.removeChannel(channel);
-        } catch {
-          // ignore
-        }
-      }
+      window.removeEventListener("sales_erp_storage_update", handleScopedRealtime);
     };
   }, [profile?.id]);
 
-  useAutoSync(() => {
-    void loadNotifications();
-  });
+  useAutoSync(
+    () => {
+      void loadNotifications();
+    },
+    true,
+    5000,
+    0,
+    ["notifications"],
+  );
 
   async function loadNotifications() {
     const myVersion = ++loadVersionRef.current;
@@ -131,11 +135,17 @@ export function NotificationsPage() {
       const safeUid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(profile.id || ""))
         ? String(profile.id)
         : "";
-      const query = supabase
-        .from("notifications")
-        .select("*")
-        .order("created_at", { ascending: false });
-      const { data, error } = await (safeUid ? query.or(`user_id.eq.${safeUid},user_id.is.null`) : query.is("user_id", null));
+      const { data, error } = await fetchAllPaginated<any>(
+        (from, to) => {
+          const query = supabase
+            .from("notifications")
+            .select("*")
+            .order("created_at", { ascending: false })
+            .range(from, to);
+          return safeUid ? query.or(`user_id.eq.${safeUid},user_id.is.null`) : query.is("user_id", null);
+        },
+        { label: "Notifications list", maxRows: 2000 },
+      );
       if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
 
       if (error) throw error;
@@ -160,14 +170,27 @@ export function NotificationsPage() {
   async function generateSystemNotifications() {
     if (!profile?.id) return;
     try {
+      const sinceIso = new Date(Date.now() - 3600_000).toISOString();
       const [products, customers, existing] = await Promise.all([
-        supabase.from("products").select("name, stock_quantity, reorder_level").eq("is_active", true),
-        supabase.from("customers").select("name, current_due, due_status").gt("current_due", 0),
-        supabase.from("notifications")
-          .select("title, message")
-          .eq("user_id", profile.id)
-          .in("type", ["Low Stock", "Due Reminder"])
-          .gte("created_at", new Date(Date.now() - 3600_000).toISOString()),
+        fetchAllPaginated<any>(
+          (from, to) => supabase.from("products").select("name, stock_quantity, reorder_level").eq("is_active", true).range(from, to),
+          { label: "Notifications low-stock products" },
+        ),
+        fetchAllPaginated<any>(
+          (from, to) => supabase.from("customers").select("name, current_due, due_status").gt("current_due", 0).range(from, to),
+          { label: "Notifications overdue customers" },
+        ),
+        fetchAllPaginated<any>(
+          (from, to) =>
+            supabase
+              .from("notifications")
+              .select("title, message")
+              .eq("user_id", profile.id)
+              .in("type", ["Low Stock", "Due Reminder"])
+              .gte("created_at", sinceIso)
+              .range(from, to),
+          { label: "Notifications recent check", maxRows: 2000 },
+        ),
       ]);
       if (!mountedRef.current) return;
 

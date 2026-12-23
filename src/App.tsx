@@ -1,38 +1,48 @@
-import { useState, useEffect, useRef, type ReactNode } from "react";
+import { useState, useEffect, useRef, lazy, Suspense, type ReactNode } from "react";
 import { toast } from "sonner";
-import { useAuth, resolveVerifiedRole } from "./lib/auth";
+import { useAuth, resolveVerifiedRole, hasActiveSessionToken } from "./lib/auth";
 import { useRouter, resolveDeepLinkTarget } from "./router";
-import { AuthPage } from "./pages/AuthPage";
-import { LandingPage } from "./pages/LandingPage";
 import { AppLayout } from "./components/layout/AppLayout";
-import { DashboardPage } from "./pages/DashboardPage";
-import { CustomersPage } from "./pages/CustomersPage";
-import { ProductsPage } from "./pages/ProductsPage";
-import { OrdersPage } from "./pages/OrdersPage";
-import { OrderCreate } from "./pages/OrderCreate";
-import { SupplierLedger } from "./pages/SupplierLedger";
-import { PurchaseInvoice } from "./pages/PurchaseInvoice";
-import { InventoryPage } from "./pages/InventoryPage";
-import { AccountsPage } from "./pages/AccountsPage";
-import { SfaPage } from "./pages/SfaPage";
-import { ReportsPage } from "./pages/ReportsPage";
-import { NotificationsPage } from "./pages/NotificationsPage";
-import { UserManagement } from "./pages/UserManagement";
-import { UserManualPage } from "./pages/UserManualPage";
-import { ResetPassword } from "./pages/ResetPassword";
 import { Loader2 } from "lucide-react";
 import { App as CapacitorApp } from "@capacitor/app";
 import { Capacitor } from "@capacitor/core";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { initRealtimeSync, reconnectRealtimeSync } from "./services/realtimeSync";
+import { initRealtimeSync, cleanupRealtimeSync, reconnectRealtimeSync } from "./services/realtimeSync";
 import { AppUpdateModal, AppUpdateBanner } from "./components/AppUpdateModal";
-import { PrintActionModal } from "./components/PrintActionModal";
 import {
   checkForAppUpdate,
   getUpdateVersionKey,
   isAppUpdateDismissedRecently,
   type AppUpdateCheckResult,
 } from "./services/appUpdateService";
+
+// PERF-01: Route-level code splitting with React.lazy so initial entry bundle stays lean
+const AuthPage = lazy(() => import("./pages/AuthPage").then((m) => ({ default: m.AuthPage })));
+const LandingPage = lazy(() => import("./pages/LandingPage").then((m) => ({ default: m.LandingPage })));
+const DashboardPage = lazy(() => import("./pages/DashboardPage").then((m) => ({ default: m.DashboardPage })));
+const CustomersPage = lazy(() => import("./pages/CustomersPage").then((m) => ({ default: m.CustomersPage })));
+const ProductsPage = lazy(() => import("./pages/ProductsPage").then((m) => ({ default: m.ProductsPage })));
+const OrdersPage = lazy(() => import("./pages/OrdersPage").then((m) => ({ default: m.OrdersPage })));
+const OrderCreate = lazy(() => import("./pages/OrderCreate").then((m) => ({ default: m.OrderCreate })));
+const SupplierLedger = lazy(() => import("./pages/SupplierLedger").then((m) => ({ default: m.SupplierLedger })));
+const PurchaseInvoice = lazy(() => import("./pages/PurchaseInvoice").then((m) => ({ default: m.PurchaseInvoice })));
+const InventoryPage = lazy(() => import("./pages/InventoryPage").then((m) => ({ default: m.InventoryPage })));
+const AccountsPage = lazy(() => import("./pages/AccountsPage").then((m) => ({ default: m.AccountsPage })));
+const SfaPage = lazy(() => import("./pages/SfaPage").then((m) => ({ default: m.SfaPage })));
+const ReportsPage = lazy(() => import("./pages/ReportsPage").then((m) => ({ default: m.ReportsPage })));
+const NotificationsPage = lazy(() => import("./pages/NotificationsPage").then((m) => ({ default: m.NotificationsPage })));
+const UserManagement = lazy(() => import("./pages/UserManagement").then((m) => ({ default: m.UserManagement })));
+const UserManualPage = lazy(() => import("./pages/UserManualPage").then((m) => ({ default: m.UserManualPage })));
+const ResetPassword = lazy(() => import("./pages/ResetPassword").then((m) => ({ default: m.ResetPassword })));
+const PrintActionModal = lazy(() => import("./components/PrintActionModal").then((m) => ({ default: m.PrintActionModal })));
+
+function RouteLoadingFallback() {
+  return (
+    <div className="flex h-64 items-center justify-center">
+      <Loader2 className="h-8 w-8 animate-spin text-primary" />
+    </div>
+  );
+}
 
 function ProtectedRoute({
   allowed,
@@ -74,7 +84,7 @@ function ProtectedRoute({
 }
 
 export function App() {
-  const { session, user, profile, loading: authLoading } = useAuth();
+  const { session, user, profile, loading: authLoading, sessionVerified } = useAuth();
   const { path, navigate } = useRouter();
   const [initTimeout, setInitTimeout] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
@@ -270,12 +280,15 @@ export function App() {
     };
   }, []);
 
-  // Centralized Global Realtime Subscription
+  // Centralized Global Realtime Subscription (SYNC-01: strictly gated on verified auth, cleaned up on sign-out)
   useEffect(() => {
-    if (session) {
+    if (!sessionVerified) return;
+    if (session && hasActiveSessionToken(session)) {
       void initRealtimeSync();
+    } else {
+      cleanupRealtimeSync();
     }
-  }, [session]);
+  }, [session, sessionVerified]);
 
   // Hard 6.5-second fallback timeout: Force UI unlock and render login if initialization stalls on mobile
   useEffect(() => {
@@ -416,7 +429,9 @@ export function App() {
     if (cleanPath === "/reset-password" || cleanPath.startsWith("/reset-password") || route === "reset-password") {
       return (
         <ErrorBoundary name="ResetPassword">
-          <ResetPassword />
+          <Suspense fallback={<RouteLoadingFallback />}>
+            <ResetPassword />
+          </Suspense>
         </ErrorBoundary>
       );
     }
@@ -425,14 +440,18 @@ export function App() {
       if (route === "signup" || cleanPath === "/signup" || cleanPath.startsWith("/signup")) {
         return (
           <ErrorBoundary name="AuthPage:SignUp">
-            <AuthPage />
+            <Suspense fallback={<RouteLoadingFallback />}>
+              <AuthPage />
+            </Suspense>
           </ErrorBoundary>
         );
       }
       if (route === "signin" || route === "auth" || route === "login" || cleanPath === "/login" || cleanPath === "/signin") {
         return (
           <ErrorBoundary name="AuthPage:SignIn">
-            <AuthPage />
+            <Suspense fallback={<RouteLoadingFallback />}>
+              <AuthPage />
+            </Suspense>
           </ErrorBoundary>
         );
       }
@@ -440,7 +459,9 @@ export function App() {
         return (
           <ErrorBoundary name="PublicManual">
             <div className="max-w-6xl mx-auto p-4 sm:p-6">
-              <UserManualPage />
+              <Suspense fallback={<RouteLoadingFallback />}>
+                <UserManualPage />
+              </Suspense>
             </div>
           </ErrorBoundary>
         );
@@ -448,14 +469,18 @@ export function App() {
       if (isRoot || route === "landing" || cleanPath === "/landing" || route === "about" || cleanPath === "/about" || route === "welcome" || cleanPath === "/welcome") {
         return (
           <ErrorBoundary name="LandingPage">
-            <LandingPage />
+            <Suspense fallback={<RouteLoadingFallback />}>
+              <LandingPage />
+            </Suspense>
           </ErrorBoundary>
         );
       }
       // Protected routes fallback: Unauthenticated users visiting any protected route see the Login Page
       return (
         <ErrorBoundary name="AuthPage:ProtectedLogin">
-          <AuthPage />
+          <Suspense fallback={<RouteLoadingFallback />}>
+            <AuthPage />
+          </Suspense>
         </ErrorBoundary>
       );
     }
@@ -464,7 +489,9 @@ export function App() {
       <ErrorBoundary name="AppLayout">
         <AppLayout>
           <ErrorBoundary key={route} name={`Page:${route}`}>
-            {page}
+            <Suspense fallback={<RouteLoadingFallback />}>
+              {page}
+            </Suspense>
           </ErrorBoundary>
         </AppLayout>
       </ErrorBoundary>
@@ -485,7 +512,11 @@ export function App() {
         updateInfo={updateInfo}
         onClose={() => setShowUpdateModal(false)}
       />
-      <PrintActionModal />
+      {Capacitor.isNativePlatform() && (
+        <Suspense fallback={null}>
+          <PrintActionModal />
+        </Suspense>
+      )}
     </>
   );
 }

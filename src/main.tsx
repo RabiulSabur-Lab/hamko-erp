@@ -13,7 +13,6 @@ import { RouterProvider } from "./router";
 import { App } from "./App";
 import { cleanupLocalStorage } from "./lib/storageManager";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { initRealtimeSync } from "./services/realtimeSync";
 import {
   purgeStaleWebViewAndBrowserCaches,
   registerServiceWorker,
@@ -50,7 +49,6 @@ if (typeof window !== "undefined") {
   try {
     purgeStaleWebViewAndBrowserCaches();
     cleanupLocalStorage();
-    void initRealtimeSync();
     registerServiceWorker();
   } catch (e) {
     console.warn("[app] Auto cleanup error:", e);

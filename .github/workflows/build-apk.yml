@@ -202,13 +202,13 @@ jobs:
         run: |
           npx tsc --noEmit
           npm run build
-          grep -q "3-Tier Chain Discount" dist/assets/index-*.js
+          grep -q "3-Tier Chain Discount" dist/assets/*.js
 
       - name: Hard sync Capacitor Android assets
         run: |
           rm -rf android/app/src/main/assets/public
           npx cap sync android --inline
-          grep -q "3-Tier Chain Discount" android/app/src/main/assets/public/assets/index-*.js
+          grep -q "3-Tier Chain Discount" android/app/src/main/assets/public/assets/*.js
 
       - name: Set up Java JDK 21
         uses: actions/setup-java@v5

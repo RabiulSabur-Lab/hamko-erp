@@ -361,7 +361,10 @@ export function AccountsPage() {
       // CALC-14: Paginated fetches beyond PostgREST's 1,000-row cap so lifetime dues & cashbook stay exact
       const [usersRes, colRes, expRes, cRes, oRes, officersData] = await Promise.race([
         Promise.all([
-          supabase.from("users").select("id, full_name, email, role_name"),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("users").select("id, full_name, email, role_name").range(from, to),
+            { label: "Accounts users" },
+          ),
           fetchAllPaginated<any>(
             (from, to) =>
               supabase.from("collections").select(SUPABASE_TABLE_SELECTS.collections).order("collection_date", { ascending: false }).range(from, to),
@@ -442,7 +445,10 @@ export function AccountsPage() {
         );
       } else if (colRes.error) {
         try {
-          const fallbackRes = await supabase.from("collections").select("*").order("collection_date", { ascending: false });
+          const fallbackRes = await fetchAllPaginated<any>(
+            (from, to) => supabase.from("collections").select("*").order("collection_date", { ascending: false }).range(from, to),
+            { label: "Accounts collections fallback" },
+          );
           if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
           if (!fallbackRes.error && Array.isArray(fallbackRes.data)) {
             remoteCols = (fallbackRes.data as Collection[]).filter(
@@ -470,6 +476,16 @@ export function AccountsPage() {
       }
 
       if (remoteCols !== null) {
+        // PERF-04: Pre-index customers & orders in O(1) Maps instead of linear .find() inside remoteCols.map()
+        const customerById = new Map<string, Customer>();
+        for (let i = 0; i < allCustomers.length; i++) {
+          if (allCustomers[i]?.id) customerById.set(String(allCustomers[i].id), allCustomers[i]);
+        }
+        const orderById = new Map<string, Order>();
+        for (let i = 0; i < allOrders.length; i++) {
+          if (allOrders[i]?.id) orderById.set(String(allOrders[i].id), allOrders[i]);
+        }
+
         const enrichedCols: Collection[] = remoteCols.map((c: Collection) => {
           const resolvedCollectorName = getUserNameRef.current(
             c.collected_by,
@@ -477,8 +493,8 @@ export function AccountsPage() {
           );
           return {
             ...c,
-            customer: c.customer || allCustomers.find((cust: Customer) => cust.id === c.customer_id),
-            order: c.order || allOrders.find((ord: Order) => ord.id === c.order_id),
+            customer: c.customer || (c.customer_id ? customerById.get(String(c.customer_id)) : undefined),
+            order: c.order || (c.order_id ? orderById.get(String(c.order_id)) : undefined),
             collector_name: resolvedCollectorName || (c as any).collector_name || null,
             collected_by_name: resolvedCollectorName || (c as any).collected_by_name || null,
           };
@@ -528,9 +544,15 @@ export function AccountsPage() {
     }
   }, [lang, isManagerOrAdmin]);
 
-  useAutoSync(() => {
-    void loadAccountsData(false);
-  });
+  useAutoSync(
+    () => {
+      void loadAccountsData(false);
+    },
+    true,
+    5000,
+    0,
+    ["collections", "expenses", "orders", "customers"],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -548,6 +570,8 @@ export function AccountsPage() {
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
 
+    // PERF-02: Reuse the single global RealtimeSyncManager stream instead of a duplicate page channel
+    const ACCOUNTS_TABLES = new Set(["collections", "expenses", "orders", "customers"]);
     let realtimeTimer: ReturnType<typeof setTimeout> | null = null;
     const scheduleAccountsReload = () => {
       if (realtimeTimer) clearTimeout(realtimeTimer);
@@ -555,14 +579,19 @@ export function AccountsPage() {
         if (mountedRef.current) void loadAccountsData();
       }, 450);
     };
-
-    const accChannel = supabase
-      .channel(`accounts-page-realtime-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "collections" }, scheduleAccountsReload)
-      .on("postgres_changes", { event: "*", schema: "public", table: "expenses" }, scheduleAccountsReload)
-      .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, scheduleAccountsReload)
-      .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, scheduleAccountsReload)
-      .subscribe();
+    const handleScopedRealtime = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      const eventType = String(detail?.type || "");
+      if (eventType !== "realtime_cdc" && eventType !== "scoped_pull_completed") return;
+      const changed: string[] = [];
+      if (typeof detail?.table === "string") changed.push(detail.table);
+      if (Array.isArray(detail?.tables)) changed.push(...detail.tables);
+      if (Array.isArray(detail?.updatedTables)) changed.push(...detail.updatedTables);
+      if (changed.some((t) => ACCOUNTS_TABLES.has(t))) {
+        scheduleAccountsReload();
+      }
+    };
+    window.addEventListener("sales_erp_storage_update", handleScopedRealtime);
 
     return () => {
       mountedRef.current = false;
@@ -570,13 +599,7 @@ export function AccountsPage() {
       if (realtimeTimer) clearTimeout(realtimeTimer);
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
-      try {
-        if (accChannel && supabase?.removeChannel) {
-          supabase.removeChannel(accChannel);
-        }
-      } catch {
-        // ignore channel cleanup error
-      }
+      window.removeEventListener("sales_erp_storage_update", handleScopedRealtime);
     };
   }, [loadAccountsData]);
 
@@ -732,27 +755,30 @@ export function AccountsPage() {
     const effStart = (dueStartDate && dueEndDate && dueStartDate > dueEndDate) ? dueEndDate : dueStartDate;
     const effEnd = (dueStartDate && dueEndDate && dueStartDate > dueEndDate) ? dueStartDate : dueEndDate;
     if (!effStart && !effEnd) return customersWithDue;
+
+    // PERF-04: Single O(O + C) pass indexing customers that have activity in date range via Set
+    const activeCustIdsInRange = new Set<string>();
+    for (let i = 0; i < orders.length; i++) {
+      const o = orders[i];
+      const cid = String(o?.customer_id || (o as any)?.customerId || "");
+      if (!cid || activeCustIdsInRange.has(cid)) continue;
+      const d = getDhakaDateKey(o.order_date || o.created_at);
+      if (d && (!effStart || d >= effStart) && (!effEnd || d <= effEnd)) {
+        activeCustIdsInRange.add(cid);
+      }
+    }
+    for (let i = 0; i < collections.length; i++) {
+      const col = collections[i];
+      const cid = String(col?.customer_id || (col as any)?.customerId || "");
+      if (!cid || activeCustIdsInRange.has(cid)) continue;
+      const d = getDhakaDateKey(col.collection_date || col.created_at);
+      if (d && (!effStart || d >= effStart) && (!effEnd || d <= effEnd)) {
+        activeCustIdsInRange.add(cid);
+      }
+    }
+
     return customersWithDue.filter(({ customer: c }) => {
-      const custOrders = orders.filter((o) => (o.customer_id === c.id || (o as any).customerId === c.id));
-      const hasOrderInRange = custOrders.some((o) => {
-        const d = getDhakaDateKey(o.order_date || o.created_at);
-        if (!d) return false;
-        if (effStart && d < effStart) return false;
-        if (effEnd && d > effEnd) return false;
-        return true;
-      });
-      if (hasOrderInRange) return true;
-
-      const custCols = collections.filter((col) => (col.customer_id === c.id || (col as any).customerId === c.id));
-      const hasColInRange = custCols.some((col) => {
-        const d = getDhakaDateKey(col.collection_date || col.created_at);
-        if (!d) return false;
-        if (effStart && d < effStart) return false;
-        if (effEnd && d > effEnd) return false;
-        return true;
-      });
-      if (hasColInRange) return true;
-
+      if (activeCustIdsInRange.has(String(c.id))) return true;
       const cDate = getDhakaDateKey(c.created_at || c.updated_at);
       if (cDate) {
         if (effStart && cDate < effStart) return false;

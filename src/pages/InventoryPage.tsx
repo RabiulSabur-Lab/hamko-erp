@@ -1,5 +1,6 @@
 import { useEffect, useState, useMemo, useRef } from "react";
 import { supabase, SUPABASE_TABLE_SELECTS, type Product } from "@/lib/supabase";
+import { fetchAllPaginated } from "@/lib/supabaseQuery";
 import { useI18n } from "@/lib/i18n";
 import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import { Card, CardContent } from "@/components/ui/card";
@@ -249,15 +250,21 @@ export function InventoryPage() {
       }, 450);
     };
 
-    const invChannel = supabase
-      .channel(`inventory-page-realtime-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "products" }, scheduleRealtimeLoad)
-      .on("postgres_changes", { event: "*", schema: "public", table: "inventory" }, scheduleRealtimeLoad)
-      .on("postgres_changes", { event: "*", schema: "public", table: "stock_transactions" }, scheduleRealtimeLoad)
-      .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, scheduleRealtimeLoad)
-      .on("postgres_changes", { event: "*", schema: "public", table: "order_items" }, scheduleRealtimeLoad)
-      .on("postgres_changes", { event: "*", schema: "public", table: "purchase_invoices" }, scheduleRealtimeLoad)
-      .subscribe();
+    // PERF-02: Reuse the single global RealtimeSyncManager stream instead of a duplicate page channel
+    const INV_TABLES = new Set(["products", "inventory", "stock_transactions", "orders", "order_items", "purchase_invoices"]);
+    const handleScopedRealtime = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      const eventType = String(detail?.type || "");
+      if (eventType !== "realtime_cdc" && eventType !== "scoped_pull_completed") return;
+      const changed: string[] = [];
+      if (typeof detail?.table === "string") changed.push(detail.table);
+      if (Array.isArray(detail?.tables)) changed.push(...detail.tables);
+      if (Array.isArray(detail?.updatedTables)) changed.push(...detail.updatedTables);
+      if (changed.some((t) => INV_TABLES.has(t))) {
+        scheduleRealtimeLoad();
+      }
+    };
+    window.addEventListener("sales_erp_storage_update", handleScopedRealtime);
 
     return () => {
       mountedRef.current = false;
@@ -267,18 +274,20 @@ export function InventoryPage() {
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
       window.removeEventListener("sales_erp_storage_update", handleLocalStorageSync);
-      try {
-        if (invChannel && supabase?.removeChannel) {
-          supabase.removeChannel(invChannel);
-        }
-      } catch (e) {}
+      window.removeEventListener("sales_erp_storage_update", handleScopedRealtime);
     };
   }, []);
 
   // Cloud-First re-validation on window focus, visibility change, and mobile app resume
-  useAutoSync(() => {
-    void loadData(false);
-  });
+  useAutoSync(
+    () => {
+      void loadData(false);
+    },
+    true,
+    5000,
+    0,
+    ["products", "inventory", "stock_transactions", "orders", "order_items", "purchase_invoices"],
+  );
 
   async function loadData(isManual = false) {
     const myVersion = ++loadVersionRef.current;
@@ -291,20 +300,31 @@ export function InventoryPage() {
       );
       const [pRes, cRes, invRes, pendingOrdersRes, pendingPoRes] = await Promise.race([
         Promise.all([
-          supabase.from("products").select("*, category:categories(*)").order("name", { ascending: true }).limit(2000),
-          supabase.from("categories").select("*").order("name").limit(500),
-          supabase.from("inventory").select(SUPABASE_TABLE_SELECTS.inventory).limit(2000),
-          supabase
-            .from("orders")
-            .select("id, status, order_items(product_id, quantity)")
-            .in("status", ["Pending", "Approved"])
-            .limit(1000)
-            .then((r) => r, () => ({ data: null, error: { message: "orders_unavailable" } })),
-          supabase
-            .from("purchase_invoices")
-            .select("id, status, items")
-            .limit(1000)
-            .then((r) => r, () => ({ data: null, error: { message: "po_unavailable" } })),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("products").select("*, category:categories(*)").order("name", { ascending: true }).range(from, to),
+            { label: "Inventory products" },
+          ),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("categories").select("*").order("name").range(from, to),
+            { label: "Inventory categories" },
+          ),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("inventory").select(SUPABASE_TABLE_SELECTS.inventory).range(from, to),
+            { label: "Inventory warehouse rows" },
+          ),
+          fetchAllPaginated<any>(
+            (from, to) =>
+              supabase
+                .from("orders")
+                .select("id, status, order_items(product_id, quantity)")
+                .in("status", ["Pending", "Approved"])
+                .range(from, to),
+            { label: "Inventory pending orders" },
+          ),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("purchase_invoices").select("id, status, items").range(from, to),
+            { label: "Inventory purchase invoices" },
+          ),
         ]),
         timeoutPromise,
       ]);
@@ -346,7 +366,10 @@ export function InventoryPage() {
       let rawProductList: any[] | null = !pRes.error && Array.isArray(pRes.data) ? pRes.data : null;
       if (pRes.error) {
         console.warn("Inventory products joined select notice, attempting flat query fallback:", pRes?.error?.message);
-        const fbRes = await supabase.from("products").select("*").order("name", { ascending: true }).limit(2000);
+        const fbRes = await fetchAllPaginated<any>(
+          (from, to) => supabase.from("products").select("*").order("name", { ascending: true }).range(from, to),
+          { label: "Inventory products flat fallback" },
+        );
         if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
         if (!fbRes.error && Array.isArray(fbRes.data)) {
           rawProductList = fbRes.data;

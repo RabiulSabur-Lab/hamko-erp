@@ -137,14 +137,22 @@ export function setItemWithTTL<T = any>(
 
     if (isQuota) {
       console.warn(`[storageManager] Storage quota exceeded. Running emergency prune for key "${key}"...`);
-      emergencyStoragePrune();
+      emergencyStoragePrune(false);
 
       try {
         window.localStorage.setItem(key, JSON.stringify(envelope));
         return true;
-      } catch (retryErr) {
-        console.error(`[storageManager] Failed to write "${key}" even after emergency prune:`, retryErr);
-        return false;
+      } catch (retryErr: any) {
+        // SYNC-04: Escalate to bounded retention pruning of synced large tables (auth tokens remain 100% protected)
+        console.warn(`[storageManager] Retry still hit quota for "${key}". Running bounded cache retention prune...`);
+        emergencyStoragePrune(true);
+        try {
+          window.localStorage.setItem(key, JSON.stringify(envelope));
+          return true;
+        } catch (finalErr) {
+          console.error(`[storageManager] Failed to write "${key}" even after aggressive emergency prune:`, finalErr);
+          return false;
+        }
       }
     }
 
@@ -240,27 +248,92 @@ export function cleanupLocalStorage(): StorageCleanupReport {
   return report;
 }
 
+const LARGE_CACHE_RETENTION_CAPS: Record<string, number> = {
+  sales_erp_local_notifications: 100,
+  sales_erp_notifications: 100,
+  sales_erp_procurement_audit_logs: 100,
+  sales_erp_local_transactions: 150,
+  sales_erp_local_visits: 300,
+  sales_erp_local_purchase_invoices: 300,
+  sales_erp_local_orders: 600,
+  sales_erp_local_collections: 800,
+  sales_erp_local_customers: 1000,
+};
+
+const UUID_RX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function isUnsyncedCacheRecord(item: any): boolean {
+  return Boolean(
+    item &&
+      typeof item === "object" &&
+      (item._unsynced === true ||
+        item.is_offline === true ||
+        item._isPending === true ||
+        (item.id && !UUID_RX.test(String(item.id)))),
+  );
+}
+
+function getCacheRecordSortTs(item: any): number {
+  if (!item || typeof item !== "object") return 0;
+  const raw =
+    item.updated_at ||
+    item.order_date ||
+    item.collection_date ||
+    item.visit_date ||
+    item.invoice_date ||
+    item.transaction_date ||
+    item.created_at ||
+    item._modifiedAt ||
+    0;
+  if (typeof raw === "number") return raw;
+  const parsed = Date.parse(String(raw));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function estimateLocalStorageBytes(): number {
+  if (typeof window === "undefined" || !window.localStorage) return 0;
+  let bytes = 0;
+  try {
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (!k) continue;
+      const v = window.localStorage.getItem(k) || "";
+      bytes += (k.length + v.length) * 2;
+    }
+  } catch {
+    // ignore
+  }
+  return bytes;
+}
+
 /**
- * Emergency pruning function called when QuotaExceededError is encountered.
- * Frees up critical space by purging expired entries, trimming tombstones,
- * and clearing old read notifications or audit logs.
+ * Emergency pruning function called when QuotaExceededError is encountered (SYNC-04).
+ * Strictly protects Supabase auth session keys (`isProtectedAuthStorageKey`) and ALL unsynced
+ * local edits while freeing space across ephemeral caches, tombstones, and (when aggressive
+ * or approaching the 5 MB quota) bounded retention windows for large synced tables.
  */
-export function emergencyStoragePrune(): void {
+export function emergencyStoragePrune(aggressive = false): void {
   if (typeof window === "undefined" || !window.localStorage) return;
 
   try {
     const now = Date.now();
     const allKeys = Object.keys(window.localStorage);
+    const nearQuota = aggressive || estimateLocalStorageBytes() > 3.8 * 1024 * 1024;
 
+    // Pass 1: Purge expired non-business caches, ephemeral AI insight caches, and trim tombstones & non-ledger bulky logs
     for (const key of allKeys) {
       try {
         if (isProtectedAuthStorageKey(key)) continue;
+
+        if (key.startsWith("hamko_ai_insights_cache_") || key.startsWith("temp_") || key.startsWith("test_")) {
+          window.localStorage.removeItem(key);
+          continue;
+        }
 
         const raw = window.localStorage.getItem(key);
         if (!raw) continue;
         const parsed = JSON.parse(raw);
 
-        // Purge expired non-business caches only
         if (isStorageEnvelope(parsed) && !isProtectedBusinessStorageKey(key)) {
           if (parsed.expiresAt !== null && typeof parsed.expiresAt === "number" && now > parsed.expiresAt) {
             window.localStorage.removeItem(key);
@@ -268,17 +341,17 @@ export function emergencyStoragePrune(): void {
           }
         }
 
-        // Never slash tombstones down to 50/1-day TTL (causes deleted-record resurrection); cap safely at 500 PERMANENT
         if (key.includes("_deleted_")) {
           const list = isStorageEnvelope(parsed) ? parsed.data : parsed;
           if (Array.isArray(list) && list.length > 500) {
-            setItemWithTTL(key, list.slice(list.length - 500), TTL.PERMANENT);
+            window.localStorage.setItem(
+              key,
+              JSON.stringify({ data: list.slice(list.length - 500), timestamp: now, expiresAt: null }),
+            );
           }
           continue;
         }
 
-        // Trim ONLY non-ledger bulky caches (notifications, audit logs, stock tx history) — NEVER truncate orders/collections
-        // which are required for lifetime customer balance computation, and always preserve all pending/offline records.
         if (
           key === "sales_erp_local_notifications" ||
           key === "sales_erp_notifications" ||
@@ -286,19 +359,12 @@ export function emergencyStoragePrune(): void {
           key === "sales_erp_local_transactions"
         ) {
           const list = isStorageEnvelope(parsed) ? parsed.data : parsed;
-          const cap = key.includes("transactions") ? 200 : 100;
+          const cap = LARGE_CACHE_RETENTION_CAPS[key] ?? 100;
           if (Array.isArray(list) && list.length > cap) {
-            const uuidRx = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-            const isUnsyncedItem = (item: any) =>
-              Boolean(
-                item &&
-                  (item._unsynced === true ||
-                    item.is_offline === true ||
-                    item._isPending === true ||
-                    (item.id && !uuidRx.test(String(item.id)))),
-              );
-            const unsynced = list.filter(isUnsyncedItem);
-            const synced = list.filter((item: any) => !isUnsyncedItem(item));
+            const unsynced = list.filter(isUnsyncedCacheRecord);
+            const synced = list
+              .filter((item: any) => !isUnsyncedCacheRecord(item))
+              .sort((a: any, b: any) => getCacheRecordSortTs(b) - getCacheRecordSortTs(a));
             const trimmed = [...unsynced, ...synced.slice(0, Math.max(20, cap - unsynced.length))];
             window.localStorage.setItem(
               key,
@@ -307,6 +373,39 @@ export function emergencyStoragePrune(): void {
           }
         }
       } catch {}
+    }
+
+    // Pass 2 (SYNC-04): Bounded retention on large synced tables ONLY when aggressive or near the 5 MB browser quota.
+    // Preserves 100% of unsynced/offline records and the newest synced records; never touches auth session tokens.
+    if (nearQuota) {
+      const largeTableOrder = [
+        "sales_erp_local_visits",
+        "sales_erp_local_purchase_invoices",
+        "sales_erp_local_orders",
+        "sales_erp_local_collections",
+        "sales_erp_local_customers",
+      ];
+      for (const key of largeTableOrder) {
+        try {
+          if (isProtectedAuthStorageKey(key)) continue;
+          const raw = window.localStorage.getItem(key);
+          if (!raw) continue;
+          const parsed = JSON.parse(raw);
+          const list = isStorageEnvelope(parsed) ? parsed.data : parsed;
+          const cap = LARGE_CACHE_RETENTION_CAPS[key];
+          if (cap && Array.isArray(list) && list.length > cap) {
+            const unsynced = list.filter(isUnsyncedCacheRecord);
+            const synced = list
+              .filter((item: any) => !isUnsyncedCacheRecord(item))
+              .sort((a: any, b: any) => getCacheRecordSortTs(b) - getCacheRecordSortTs(a));
+            const trimmed = [...unsynced, ...synced.slice(0, Math.max(50, cap - unsynced.length))];
+            window.localStorage.setItem(
+              key,
+              JSON.stringify({ data: trimmed, timestamp: now, expiresAt: null }),
+            );
+          }
+        } catch {}
+      }
     }
   } catch (err) {
     console.warn("[storageManager] Emergency storage prune encountered error:", err);

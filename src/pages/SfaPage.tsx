@@ -191,14 +191,21 @@ export function SfaPage() {
       }, 450);
     };
 
-    const sfaChannel = supabase
-      .channel(`sfa-page-realtime-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "visits" }, scheduleReload)
-      .on("postgres_changes", { event: "*", schema: "public", table: "sales_targets" }, scheduleReload)
-      .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, scheduleReload)
-      .on("postgres_changes", { event: "*", schema: "public", table: "route_plan" }, scheduleReload)
-      .on("postgres_changes", { event: "*", schema: "public", table: "handovers" }, scheduleReload)
-      .subscribe();
+    // PERF-02: Reuse the single global RealtimeSyncManager stream instead of a duplicate page channel
+    const SFA_TABLES = new Set(["visits", "sales_targets", "customers", "route_plan", "handovers"]);
+    const handleScopedRealtime = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      const eventType = String(detail?.type || "");
+      if (eventType !== "realtime_cdc" && eventType !== "scoped_pull_completed") return;
+      const changed: string[] = [];
+      if (typeof detail?.table === "string") changed.push(detail.table);
+      if (Array.isArray(detail?.tables)) changed.push(...detail.tables);
+      if (Array.isArray(detail?.updatedTables)) changed.push(...detail.updatedTables);
+      if (changed.some((t) => SFA_TABLES.has(t))) {
+        scheduleReload();
+      }
+    };
+    window.addEventListener("sales_erp_storage_update", handleScopedRealtime);
 
     return () => {
       mountedRef.current = false;
@@ -206,11 +213,7 @@ export function SfaPage() {
       if (realtimeTimer) clearTimeout(realtimeTimer);
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
-      try {
-        if (sfaChannel && supabase?.removeChannel) {
-          supabase.removeChannel(sfaChannel);
-        }
-      } catch (e) {}
+      window.removeEventListener("sales_erp_storage_update", handleScopedRealtime);
     };
   }, []);
 
@@ -237,7 +240,10 @@ export function SfaPage() {
             (from, to) => supabase.from("sales_targets").select("*").order("period_start", { ascending: false }).range(from, to),
             { label: "SFA targets" },
           ),
-          supabase.from("users").select("*").order("full_name"),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("users").select("*").order("full_name").range(from, to),
+            { label: "SFA users" },
+          ),
           fetchAllPaginated<any>(
             (from, to) =>
               supabase

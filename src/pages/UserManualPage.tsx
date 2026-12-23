@@ -1,5 +1,4 @@
 import { useState, useMemo, useCallback } from "react";
-import html2pdf from "html2pdf.js";
 import { toast } from "sonner";
 import { isCapacitorNative, printElementOrDocument, exportHtmlToPdf } from "@/lib/export";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -2981,6 +2980,7 @@ export function UserManualPage() {
 
       const targetEl = frameDoc.getElementById("manual-a4-root") || frameDoc.body;
 
+      const { default: html2pdf } = await import("html2pdf.js");
       await html2pdf()
         .set({
           margin: [8, 8, 8, 8],

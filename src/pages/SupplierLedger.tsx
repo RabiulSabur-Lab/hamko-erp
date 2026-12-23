@@ -53,7 +53,6 @@ import {
   RefreshCw,
 } from "lucide-react";
 
-import * as XLSX from "xlsx";
 import { toast } from "sonner";
 import { exportWorkbookToExcel, printElementOrDocument } from "@/lib/export";
 import { Dialog } from "@/components/ui/dialog";
@@ -586,6 +585,7 @@ export function SupplierLedger() {
         ],
       ];
 
+      const XLSX = await import("xlsx");
       const wsData = [...titleRows, ...dataRows, ...summaryRow];
       const ws = XLSX.utils.aoa_to_sheet(wsData);
 

@@ -2,7 +2,7 @@ import { RealtimeChannel } from "@supabase/supabase-js";
 import { supabase } from "@/lib/supabase";
 import { ensureValidSession, hasActiveSessionToken } from "@/lib/auth";
 import { applyRealtimeTablePatch, broadcastCrossTabSync } from "@/utils/localStore";
-import { pullFreshCloudStateToLocalStore } from "@/utils/cloudSync";
+import { pullFreshCloudStateToLocalStore, pullTablesToLocalStore } from "@/utils/cloudSync";
 
 export type RealtimeSyncStatus = "DISCONNECTED" | "CONNECTING" | "CONNECTED" | "ERROR";
 
@@ -41,6 +41,19 @@ const MONITORED_TABLES = [
   "handovers",
 ] as const;
 
+// Relational tables where CDC row payloads benefit from a targeted single-table joined re-fetch
+// rather than triggering a full 18-table cloud pull storm (PERF-02).
+const RELATIONAL_REFRESH_MAP: Record<string, string[]> = {
+  orders: ["orders", "customers"],
+  order_items: ["orders"],
+  collections: ["collections", "customers"],
+  customers: ["customers"],
+  products: ["products"],
+  inventory: ["inventory", "products"],
+  purchase_invoices: ["purchase_invoices", "suppliers"],
+  supplier_payments: ["supplier_payments", "suppliers"],
+};
+
 class RealtimeSyncManager {
   private static instance: RealtimeSyncManager | null = null;
 
@@ -51,11 +64,13 @@ class RealtimeSyncManager {
   private broadcastDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingBroadcastDetail: any = null;
   private status: RealtimeSyncStatus = "DISCONNECTED";
-  private isDestroyed = false;
+  private isDestroyed = true; // Starts dormant until authenticated `init()` runs (SYNC-01)
+  private isAuthenticated = false;
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private connectWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
-  private pullDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private scopedRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingRefreshTables = new Set<string>();
   private cdcNotifyTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingCdcBatch: Array<{ table: string; eventType: string; recordId?: string; customerId?: string }> = [];
   private lastResumeSyncAt = 0;
@@ -69,9 +84,11 @@ class RealtimeSyncManager {
     this.config = { ...DEFAULT_CONFIG, ...config };
     if (typeof window !== "undefined") {
       (window as any).__hamkoRealtimeBroadcast = (detail: any) => this.broadcastMutation(detail);
+      (window as any).__hamkoRealtimeCleanup = () => this.cleanup();
+      (window as any).__hamkoRealtimeIsConnected = () => this.isConnected();
     }
     this.bindPlatformLifecycleEvents();
-    this.startConvergencePolling();
+    // SYNC-01: Do NOT start 30s convergence polling in constructor — only after verified auth in `init()`
   }
 
   public static getInstance(config?: RealtimeManagerConfig): RealtimeSyncManager {
@@ -85,9 +102,21 @@ class RealtimeSyncManager {
     return this.status;
   }
 
+  public isConnected(): boolean {
+    const channelState = (this.syncChannel as any)?.state;
+    return Boolean(
+      !this.isDestroyed &&
+        this.isAuthenticated &&
+        this.syncChannel &&
+        this.status === "CONNECTED" &&
+        channelState === "joined",
+    );
+  }
+
   /**
    * Initializes or re-establishes the global Supabase Realtime channel subscription.
-   * Guarded by an in-flight mutex so concurrent callers never leak duplicate WebSocket channels.
+   * Strictly gated on a verified authenticated session (SYNC-01) and guarded by an in-flight
+   * mutex so concurrent callers never leak duplicate WebSocket channels.
    */
   public async init(): Promise<void> {
     if (typeof window === "undefined" || !supabase?.channel) return;
@@ -96,11 +125,16 @@ class RealtimeSyncManager {
     }
 
     const runInit = async (): Promise<void> => {
+      // 1. Gate strictly on verified active auth session before opening sockets or polling
+      const authed = await this.alignRealtimeAuth();
+      if (!authed) {
+        this.cleanup();
+        return;
+      }
+
+      this.isAuthenticated = true;
       this.isDestroyed = false;
       this.startConvergencePolling();
-
-      // Align realtime auth credentials with active session if present
-      await this.alignRealtimeAuth();
 
       // If channel is already connected and active, verify it is still joined
       if (this.syncChannel && this.status === "CONNECTED") {
@@ -114,7 +148,7 @@ class RealtimeSyncManager {
       this.status = "CONNECTING";
 
       try {
-        // 1. Multiplexed Postgres Changes Subscription Channel
+        // 1. Single Multiplexed Postgres Changes Subscription Channel (PERF-02)
         const channelName = `hamko-global-realtime-${Date.now().toString(36)}`;
         let channel = supabase.channel(channelName, {
           config: {
@@ -123,7 +157,6 @@ class RealtimeSyncManager {
           },
         });
 
-        // Register listener for each primary ERP table
         for (const table of MONITORED_TABLES) {
           channel = channel.on(
             "postgres_changes" as any,
@@ -141,18 +174,18 @@ class RealtimeSyncManager {
         }
         this.connectWatchdogTimer = setTimeout(() => {
           this.connectWatchdogTimer = null;
-          if (this.status === "CONNECTING" && !this.isDestroyed && this.syncChannel === channel) {
+          if (this.status === "CONNECTING" && !this.isDestroyed && this.isAuthenticated && this.syncChannel === channel) {
             console.warn("[RealtimeSync] Subscription handshake timed out after 7s. Re-establishing channel...");
             this.status = "ERROR";
             this.teardownChannels();
             this.scheduleReconnect("subscription_timeout_7s");
-            void pullFreshCloudStateToLocalStore({ force: true, silent: true }).catch(() => {});
+            void pullFreshCloudStateToLocalStore({ force: false, silent: true }).catch(() => {});
           }
         }, 7000);
 
-        // Track channel connection state (strictly bound to current active channel instance to prevent zombie CLOSED loops)
+        // Track channel connection state (strictly bound to current active channel instance)
         channel.subscribe((subStatus, err) => {
-          if (this.isDestroyed || this.syncChannel !== channel) return;
+          if (this.isDestroyed || !this.isAuthenticated || this.syncChannel !== channel) return;
 
           if (subStatus === "SUBSCRIBED") {
             if (this.connectWatchdogTimer) {
@@ -175,7 +208,6 @@ class RealtimeSyncManager {
               console.warn(`[RealtimeSync] Channel ${subStatus} notice:`, (err as any)?.message || err);
             }
             this.scheduleReconnect("channel_status_" + subStatus.toLowerCase());
-            this.scheduleDebouncedPull();
           }
         });
 
@@ -202,31 +234,37 @@ class RealtimeSyncManager {
   }
 
   /**
-   * Aligns Supabase Realtime WebSocket authorization with active session JWT
+   * Aligns Supabase Realtime WebSocket authorization strictly with an active, verified session JWT.
+   * Returns `false` when no authenticated session exists so unauthenticated sockets are never opened.
    */
-  private async alignRealtimeAuth(): Promise<void> {
+  private async alignRealtimeAuth(): Promise<boolean> {
     try {
       const sessionCheck = await ensureValidSession();
       const token = sessionCheck?.session?.access_token;
-      if (token && hasActiveSessionToken(sessionCheck.session) && supabase?.realtime?.setAuth) {
-        supabase.realtime.setAuth(token);
+      if (token && hasActiveSessionToken(sessionCheck.session)) {
+        if (supabase?.realtime?.setAuth) {
+          supabase.realtime.setAuth(token);
+        }
+        return true;
       }
+      return false;
     } catch {
-      // Fall back safely to anon credentials
+      return false;
     }
   }
 
   /**
    * Instantly reconciles database CDC payloads into localStore and dispatches a coalesced
-   * debounced UI notification (450ms) so multi-row atomic RPC bursts never cause reload storms.
+   * debounced UI notification (450ms). Scopes relational follow-ups strictly to the affected
+   * table(s) instead of triggering 18-table pull storms on every row change (PERF-02).
    */
   private handlePostgresChange(table: string, payload: any): void {
-    if (!payload) return;
+    if (!payload || this.isDestroyed || !this.isAuthenticated) return;
     const eventType = (payload.eventType || "UPDATE").toUpperCase() as "INSERT" | "UPDATE" | "DELETE";
     const record = eventType === "DELETE" ? payload.old : payload.new;
 
     try {
-      // 1. Instant localStore reconciliation (silent — debounced UI flush below avoids 30x event storms)
+      // 1. Instant localStore incremental patch (silent — coalesced UI flush below)
       if (record) {
         applyRealtimeTablePatch(table, eventType, record);
       }
@@ -273,15 +311,19 @@ class RealtimeSyncManager {
       console.warn(`[RealtimeSync] Local patch error for table ${table}:`, err);
     }
 
-    // 3. Debounced full cloud pull for relational consistency and balance convergence
-    this.scheduleDebouncedPull();
+    // 3. PERF-02: Schedule a targeted refresh ONLY for affected relational tables (never an 18-table pull storm!)
+    const scopedTables = RELATIONAL_REFRESH_MAP[table];
+    if (scopedTables && scopedTables.length > 0) {
+      this.scheduleScopedTableRefresh(scopedTables);
+    }
   }
 
   /**
    * Handles peer-to-peer real-time broadcast from another device instance.
-   * Ignores self-echoes and read/pull notifications to prevent cross-device ping-pong loops (SYNC-03).
+   * Ignores self-echoes and read/pull notifications to prevent cross-device ping-pong loops.
    */
   private handleCrossDeviceBroadcast(payload: any): void {
+    if (this.isDestroyed || !this.isAuthenticated) return;
     const senderId = payload?.payload?.senderId;
     if (senderId && senderId === this.deviceInstanceId) {
       return;
@@ -299,14 +341,25 @@ class RealtimeSyncManager {
       window.dispatchEvent(new CustomEvent("sales_erp_storage_update", { detail }));
     }
     broadcastCrossTabSync({ detail });
-    this.scheduleDebouncedPull();
+
+    // Scope remote broadcast refresh to hinted table(s) when available instead of pulling all 18 tables
+    const hintedTables: string[] = [];
+    if (typeof rawDetail?.table === "string") hintedTables.push(rawDetail.table);
+    if (Array.isArray(rawDetail?.tables)) {
+      rawDetail.tables.forEach((t: any) => {
+        if (typeof t === "string") hintedTables.push(t);
+      });
+    }
+    if (hintedTables.length > 0) {
+      this.scheduleScopedTableRefresh(hintedTables);
+    }
   }
 
   /**
-   * Broadcasts a genuine local write mutation to peer devices, debounced to coalesce rapid multi-key writes.
+   * Broadcasts a genuine local write mutation to peer devices (only when authenticated & active).
    */
   public async broadcastMutation(detail?: any): Promise<void> {
-    if (this.isDestroyed) return;
+    if (this.isDestroyed || !this.isAuthenticated) return;
     if (
       detail?.fromRemoteBroadcast === true ||
       detail?.fromPull === true ||
@@ -323,11 +376,8 @@ class RealtimeSyncManager {
       this.broadcastDebounceTimer = null;
       const toSend = this.pendingBroadcastDetail;
       this.pendingBroadcastDetail = null;
-      if (this.isDestroyed || !toSend) return;
+      if (this.isDestroyed || !this.isAuthenticated || !toSend) return;
       try {
-        if (!this.broadcastChannel) {
-          await this.init();
-        }
         if (this.broadcastChannel) {
           void this.broadcastChannel.send({
             type: "broadcast",
@@ -346,30 +396,42 @@ class RealtimeSyncManager {
   }
 
   /**
-   * Debounces full cloud state pull to prevent network thrashing on bulk mutations.
+   * Debounces targeted table refreshes (PERF-02) so CDC bursts coalesce into a single scoped
+   * fetch of ONLY the affected table(s) rather than hammering Supabase with 18-table pulls.
    */
-  private scheduleDebouncedPull(): void {
-    if (this.pullDebounceTimer) {
-      clearTimeout(this.pullDebounceTimer);
+  private scheduleScopedTableRefresh(tables: string[]): void {
+    if (this.isDestroyed || !this.isAuthenticated) return;
+    for (const tbl of tables) {
+      if (tbl) this.pendingRefreshTables.add(tbl);
     }
-    this.pullDebounceTimer = setTimeout(() => {
-      this.pullDebounceTimer = null;
-      if (!this.isDestroyed && !this.isAutoPulling) {
-        this.isAutoPulling = true;
-        void pullFreshCloudStateToLocalStore({ force: true, silent: true })
-          .catch(() => {})
-          .finally(() => {
-            this.isAutoPulling = false;
-          });
-      }
+    if (this.scopedRefreshTimer) {
+      clearTimeout(this.scopedRefreshTimer);
+    }
+    this.scopedRefreshTimer = setTimeout(() => {
+      this.scopedRefreshTimer = null;
+      if (this.isDestroyed || !this.isAuthenticated || this.isAutoPulling) return;
+      const batchTables = Array.from(this.pendingRefreshTables);
+      this.pendingRefreshTables.clear();
+      if (batchTables.length === 0) return;
+
+      this.isAutoPulling = true;
+      void pullTablesToLocalStore(batchTables, { silent: true })
+        .catch(() => {})
+        .finally(() => {
+          this.isAutoPulling = false;
+          // If more tables queued while refresh ran, drain them once
+          if (this.pendingRefreshTables.size > 0 && !this.isDestroyed && this.isAuthenticated) {
+            this.scheduleScopedTableRefresh([]);
+          }
+        });
     }, this.config.pullDebounceMs);
   }
 
   /**
-   * Schedules reconnect with exponential backoff and jitter.
+   * Schedules reconnect with exponential backoff and jitter (only while authenticated).
    */
-  public scheduleReconnect(reason?: string): void {
-    if (this.isDestroyed) return;
+  public scheduleReconnect(_reason?: string): void {
+    if (this.isDestroyed || !this.isAuthenticated) return;
     if (this.reconnectTimer) return;
 
     this.reconnectAttempts++;
@@ -380,24 +442,20 @@ class RealtimeSyncManager {
     const jitter = Math.random() * 400;
     const delay = Math.round(backoff + jitter);
 
-    if (reason) {
-      // Diagnostic trace
-      // console.debug(`[RealtimeSync] Reconnecting in ${delay}ms (${reason}, attempt ${this.reconnectAttempts})`);
-    }
-
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (!this.isDestroyed) {
+      if (!this.isDestroyed && this.isAuthenticated) {
         void this.init().catch(() => {});
       }
     }, delay);
   }
 
   /**
-   * Immediately reconnects and triggers fresh cloud synchronization.
+   * Immediately reconnects (only when authenticated) and converges cloud state.
    * Explicitly tears down channels to prevent zombie sockets on mobile resume.
    */
-  public async reconnect(reason = "manual_or_lifecycle"): Promise<void> {
+  public async reconnect(_reason = "manual_or_lifecycle"): Promise<void> {
+    if (this.isDestroyed || !this.isAuthenticated) return;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -407,12 +465,13 @@ class RealtimeSyncManager {
     this.status = "DISCONNECTED";
     await this.init();
 
-    // Trigger state convergence on reconnect if network is available
+    if (!this.isAuthenticated || this.isDestroyed) return;
+
     const now = Date.now();
-    if (!this.isAutoPulling && now - this.lastCloudSyncAt > 1500) {
+    if (!this.isAutoPulling && now - this.lastCloudSyncAt > 5000) {
       this.lastCloudSyncAt = now;
       this.isAutoPulling = true;
-      void pullFreshCloudStateToLocalStore({ force: true, silent: true })
+      void pullFreshCloudStateToLocalStore({ force: false, silent: true })
         .catch(() => {})
         .finally(() => {
           this.isAutoPulling = false;
@@ -422,21 +481,21 @@ class RealtimeSyncManager {
 
   /**
    * Attaches browser and native Capacitor mobile app lifecycle listeners.
+   * All handlers no-op until authenticated `init()` has activated the manager.
    */
   private bindPlatformLifecycleEvents(): void {
     if (typeof window === "undefined" || typeof document === "undefined") return;
 
     const handleResumeOrFocus = () => {
+      if (this.isDestroyed || !this.isAuthenticated) return;
       if (document.visibilityState === "hidden") return;
       const now = Date.now();
       if (now - this.lastResumeSyncAt < 5000) return;
       this.lastResumeSyncAt = now;
 
-      const channelState = (this.syncChannel as any)?.state;
-      const isHealthy = Boolean(this.syncChannel && this.status === "CONNECTED" && channelState === "joined");
-      if (!isHealthy) {
+      if (!this.isConnected()) {
         void this.reconnect("app_foreground_resume").catch(() => {});
-      } else if (!this.isAutoPulling && now - this.lastCloudSyncAt > 30000) {
+      } else if (!this.isAutoPulling && now - this.lastCloudSyncAt > 60000) {
         this.lastCloudSyncAt = now;
         this.isAutoPulling = true;
         void pullFreshCloudStateToLocalStore({ force: false, silent: true })
@@ -448,20 +507,17 @@ class RealtimeSyncManager {
     };
 
     const handleOnline = () => {
+      if (this.isDestroyed || !this.isAuthenticated) return;
       void this.reconnect("network_online").catch(() => {});
     };
 
-    // Web visibility & focus
     document.addEventListener("visibilitychange", handleResumeOrFocus);
     window.addEventListener("focus", handleResumeOrFocus);
     window.addEventListener("pageshow", handleResumeOrFocus);
     window.addEventListener("online", handleOnline);
-
-    // Native Cordova / Capacitor resume event
     document.addEventListener("resume", handleResumeOrFocus as EventListener);
     window.addEventListener("resume", handleResumeOrFocus as EventListener);
 
-    // Native Capacitor App Plugin listener (if running in Android / iOS container)
     try {
       const cap = (window as any).Capacitor;
       if (cap?.Plugins?.App?.addListener) {
@@ -486,7 +542,6 @@ class RealtimeSyncManager {
     }
     const prevSync = this.syncChannel;
     const prevBroadcast = this.broadcastChannel;
-    // Null out active refs FIRST so async CLOSED callbacks from removeChannel are ignored
     this.syncChannel = null;
     this.broadcastChannel = null;
     try {
@@ -502,33 +557,30 @@ class RealtimeSyncManager {
   }
 
   /**
-   * Background state convergence and health-check loop.
-   * Performs automated WebSocket health checks every 30s and throttles full database pulls
-   * to prevent Disk IO exhaustion on Supabase.
+   * Background state convergence and health-check loop (started ONLY after verified auth).
    */
   public startConvergencePolling(): void {
-    if (this.convergencePollTimer) return;
+    if (this.convergencePollTimer || this.isDestroyed || !this.isAuthenticated) return;
     this.convergencePollTimer = setInterval(() => {
-      if (this.isDestroyed) return;
+      if (this.isDestroyed || !this.isAuthenticated) {
+        this.stopConvergencePolling();
+        return;
+      }
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       if (typeof navigator !== "undefined" && navigator.onLine === false) return;
 
       const now = Date.now();
       const channelState = (this.syncChannel as any)?.state;
-      const isHealthyConnected = this.syncChannel && this.status === "CONNECTED" && channelState === "joined";
+      const isHealthyConnected = this.isConnected();
 
-      // 1. Proactive WebSocket health check: detect zombie or closed sockets
       if (!isHealthyConnected && channelState !== "joining") {
         this.lastConvergencePullAt = now;
         void this.reconnect("polling_health_check_disconnected").catch(() => {});
         return;
       }
 
-      // 2. Controlled state convergence pull:
-      // When actively CONNECTED, Realtime CDC streams all changes immediately over WebSockets.
-      // We only run a full fallback pull every 5 minutes (300s) if connected, or every 60s if disconnected/reconnecting.
       const pullIntervalMs = isHealthyConnected ? 300000 : 60000;
-      if (!this.isAutoPulling && (now - this.lastConvergencePullAt >= pullIntervalMs)) {
+      if (!this.isAutoPulling && now - this.lastConvergencePullAt >= pullIntervalMs) {
         this.isAutoPulling = true;
         this.lastConvergencePullAt = now;
         void pullFreshCloudStateToLocalStore({ force: true, silent: true })
@@ -548,18 +600,19 @@ class RealtimeSyncManager {
   }
 
   /**
-   * Fully cleans up and unsubscribes channels.
+   * Fully cleans up, stops polling, and unsubscribes channels (called on sign-out & revocation).
    */
   public cleanup(): void {
     this.isDestroyed = true;
+    this.isAuthenticated = false;
     this.stopConvergencePolling();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.pullDebounceTimer) {
-      clearTimeout(this.pullDebounceTimer);
-      this.pullDebounceTimer = null;
+    if (this.scopedRefreshTimer) {
+      clearTimeout(this.scopedRefreshTimer);
+      this.scopedRefreshTimer = null;
     }
     if (this.broadcastDebounceTimer) {
       clearTimeout(this.broadcastDebounceTimer);
@@ -569,13 +622,14 @@ class RealtimeSyncManager {
       clearTimeout(this.cdcNotifyTimer);
       this.cdcNotifyTimer = null;
     }
+    this.pendingRefreshTables.clear();
     this.pendingCdcBatch = [];
+    this.pendingBroadcastDetail = null;
     this.teardownChannels();
     this.status = "DISCONNECTED";
   }
 }
 
-// Singleton convenience accessors
 export const realtimeSyncManager = RealtimeSyncManager.getInstance();
 
 export function initRealtimeSync(): Promise<void> {
@@ -596,4 +650,8 @@ export function broadcastRealtimeMutation(detail?: any): Promise<void> {
 
 export function getRealtimeStatus(): RealtimeSyncStatus {
   return realtimeSyncManager.getStatus();
+}
+
+export function isRealtimeConnected(): boolean {
+  return realtimeSyncManager.isConnected();
 }

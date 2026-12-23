@@ -1,5 +1,6 @@
 import { useEffect, useState, useMemo, useRef } from "react";
 import { supabase } from "@/lib/supabase";
+import { fetchAllPaginated } from "@/lib/supabaseQuery";
 import { useI18n } from "@/lib/i18n";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -150,18 +151,30 @@ export function ProductsPage() {
       }, 450);
     };
 
-    const prodChannel = supabase
-      .channel(`products-page-realtime-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "products" }, scheduleRealtimeReload)
-      .on("postgres_changes", { event: "*", schema: "public", table: "categories" }, scheduleRealtimeReload)
-      .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, scheduleRealtimeReload)
-      .on("postgres_changes", { event: "*", schema: "public", table: "stock_transactions" }, scheduleRealtimeReload)
-      .subscribe();
-
+    // PERF-02: Reuse the single global RealtimeSyncManager stream instead of a duplicate page channel
+    const PRODUCTS_TABLES = new Set(["products", "categories", "orders", "stock_transactions"]);
     let storageSyncTimer: ReturnType<typeof setTimeout> | null = null;
     const handleStorageSync = (e: Event) => {
-      const detailKey = (e as CustomEvent)?.detail?.key;
-      const detailTable = (e as CustomEvent)?.detail?.table;
+      const detail = (e as CustomEvent)?.detail;
+      const detailKey = detail?.key;
+      const detailTable = detail?.table;
+      const detailTables: string[] = Array.isArray(detail?.tables)
+        ? detail.tables
+        : Array.isArray(detail?.updatedTables)
+          ? detail.updatedTables
+          : [];
+      const eventType = String(detail?.type || "");
+
+      if (eventType === "realtime_cdc" || eventType === "scoped_pull_completed") {
+        const hitsRelevant =
+          (typeof detailTable === "string" && PRODUCTS_TABLES.has(detailTable)) ||
+          detailTables.some((t) => PRODUCTS_TABLES.has(t));
+        if (hitsRelevant) {
+          scheduleRealtimeReload();
+        }
+        return;
+      }
+
       if (
         detailKey &&
         detailKey !== STORAGE_KEYS.PRODUCTS &&
@@ -203,18 +216,19 @@ export function ProductsPage() {
       if (storageSyncTimer) clearTimeout(storageSyncTimer);
       window.removeEventListener("sales_erp_storage_update", handleStorageSync);
       window.removeEventListener("storage", handleStorageSync);
-      try {
-        if (prodChannel && supabase?.removeChannel) {
-          supabase.removeChannel(prodChannel);
-        }
-      } catch (e) {}
     };
   }, []);
 
   // Anti-stale data: auto re-fetch on window focus, visibility change, and mobile app resume
-  useAutoSync(() => {
-    void loadData(false);
-  });
+  useAutoSync(
+    () => {
+      void loadData(false);
+    },
+    true,
+    5000,
+    0,
+    ["products", "categories", "orders", "stock_transactions"],
+  );
 
   useEffect(() => {
     if (query.search && query.search !== search) {
@@ -233,8 +247,14 @@ export function ProductsPage() {
       );
       const [pRes, cRes] = await Promise.race([
         Promise.all([
-          supabase.from("products").select("*, category:categories(*)").order("name", { ascending: true }).limit(2000),
-          supabase.from("categories").select("*").order("name").limit(500),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("products").select("*, category:categories(*)").order("name", { ascending: true }).range(from, to),
+            { label: "Products list" },
+          ),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("categories").select("*").order("name").range(from, to),
+            { label: "Products categories" },
+          ),
         ]),
         timeoutPromise,
       ]);
@@ -259,7 +279,10 @@ export function ProductsPage() {
       let rawProductList: any[] | null = !pRes.error && Array.isArray(pRes.data) ? pRes.data : null;
       if (pRes.error) {
         console.warn("Products joined select notice, attempting flat query fallback:", pRes?.error?.message);
-        const fbRes = await supabase.from("products").select("*").order("name", { ascending: true }).limit(2000);
+        const fbRes = await fetchAllPaginated<any>(
+          (from, to) => supabase.from("products").select("*").order("name", { ascending: true }).range(from, to),
+          { label: "Products flat fallback" },
+        );
         if (!mountedRef.current || myVersion !== loadVersionRef.current) return;
         if (!fbRes.error && Array.isArray(fbRes.data)) {
           rawProductList = fbRes.data;

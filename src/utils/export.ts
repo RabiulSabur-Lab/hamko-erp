@@ -1,5 +1,4 @@
-import * as XLSX from "xlsx";
-import html2pdf from "html2pdf.js";
+import type { WorkBook } from "xlsx";
 import { Capacitor, registerPlugin } from "@capacitor/core";
 import { Filesystem, Directory } from "@capacitor/filesystem";
 import { Share } from "@capacitor/share";
@@ -1250,6 +1249,7 @@ async function renderHtmlToPdfBytes(
     // (cap scale at 2 for very tall multi-page manuals to prevent Android WebView canvas OOM)
     const renderScale = fullHeight > 5000 ? 2 : 2.5;
 
+    const { default: html2pdf } = await import("html2pdf.js");
     const arrayBuf = (await html2pdf()
       .set({
         margin: [8, 8, 8, 8],
@@ -1625,7 +1625,7 @@ function neutralizeFormulaCell(val: string): string {
   return val;
 }
 
-function sanitizeWorkbookCells(wb: XLSX.WorkBook): void {
+function sanitizeWorkbookCells(wb: WorkBook): void {
   for (const sheetName of wb.SheetNames || []) {
     const ws = wb.Sheets?.[sheetName];
     if (!ws) continue;
@@ -1645,8 +1645,9 @@ function sanitizeWorkbookCells(wb: XLSX.WorkBook): void {
 /**
  * Exports a pre-built SheetJS `XLSX.WorkBook` across Desktop, Mobile Browsers, and Capacitor WebViews.
  */
-export async function exportWorkbookToExcel(wb: XLSX.WorkBook, filename: string): Promise<void> {
+export async function exportWorkbookToExcel(wb: WorkBook, filename: string): Promise<void> {
   try {
+    const XLSX = await import("xlsx");
     sanitizeWorkbookCells(wb);
     const safeFilename = sanitizeFileName(filename, ".xlsx");
     const arrayBuf = XLSX.write(wb, { bookType: "xlsx", type: "array" }) as ArrayBuffer;
@@ -1670,6 +1671,7 @@ export async function exportToExcel(
   data: Record<string, unknown>[],
   sheetName = "Sheet1",
 ): Promise<void> {
+  const XLSX = await import("xlsx");
   const sanitizedData = (Array.isArray(data) ? data : []).map((row) => {
     const cleanRow: Record<string, unknown> = {};
     for (const [key, val] of Object.entries(row || {})) {

@@ -22,7 +22,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { STORAGE_KEYS, getLocalData, ensureCrossPlatformCacheConsistency } from "@/utils/localStore";
 import { pullFreshCloudStateToLocalStore } from "@/utils/cloudSync";
-import { initRealtimeSync } from "@/services/realtimeSync";
+import { initRealtimeSync, isRealtimeConnected } from "@/services/realtimeSync";
 
 import { Sidebar, navItems, type NavItem } from "@/components/Sidebar";
 export type { NavItem };
@@ -130,28 +130,27 @@ export function AppLayout({ children }: { children: ReactNode }) {
 
     void fetchUnread();
 
-    let notifChannel: any = null;
-    try {
-      if (supabase?.channel) {
-        notifChannel = supabase
-          .channel("app-layout-notifications")
-          .on("postgres_changes", { event: "*", schema: "public", table: "notifications" }, () => {
-            scheduleUnreadFetch();
-          })
-          .subscribe();
-      }
-    } catch (err) {
-      console.warn("Notifications realtime subscription notice:", err);
-    }
-
+    // PERF-02: Reuse the single global RealtimeSyncManager notifications stream via storage events
+    // instead of opening a duplicate `app-layout-notifications` Supabase Realtime channel.
     const handleCustomUpdate = (e: Event) => {
-      const detailKey = (e as CustomEvent)?.detail?.key;
-      const detailTable = (e as CustomEvent)?.detail?.table;
+      const detail = (e as CustomEvent)?.detail;
+      const detailKey = detail?.key;
+      const detailTable = detail?.table;
+      const detailTables: string[] = Array.isArray(detail?.tables) ? detail.tables : [];
       if (
         detailKey &&
         detailKey !== STORAGE_KEYS.NOTIFICATIONS &&
         detailKey !== STORAGE_KEYS.DELETED_NOTIFICATIONS &&
-        detailTable !== "notifications"
+        detailTable !== "notifications" &&
+        !detailTables.includes("notifications")
+      ) {
+        return;
+      }
+      if (
+        !detailKey &&
+        detailTable &&
+        detailTable !== "notifications" &&
+        !detailTables.includes("notifications")
       ) {
         return;
       }
@@ -195,10 +194,12 @@ export function AppLayout({ children }: { children: ReactNode }) {
       // Safe fallback
     }
 
-    // Periodic background poll every 15 seconds to ensure badge consistency even if WebSockets throttle
+    // PERF-02: Pause redundant 15s unread polling while Realtime WebSocket is actively connected;
+    // automatically resumes as fallback if Realtime disconnects.
     const pollInterval = setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+      if (isRealtimeConnected()) return;
       scheduleUnreadFetch();
     }, 15000);
 
@@ -211,13 +212,6 @@ export function AppLayout({ children }: { children: ReactNode }) {
       if (capHandle?.remove) {
         capHandle.remove();
       }
-      try {
-        if (notifChannel && supabase?.removeChannel) {
-          supabase.removeChannel(notifChannel);
-        }
-      } catch {
-        // Safe fallback
-      }
       document.removeEventListener("visibilitychange", handleResumeOrFocus);
       window.removeEventListener("focus", handleResumeOrFocus);
       window.removeEventListener("pageshow", handleResumeOrFocus);
@@ -229,11 +223,15 @@ export function AppLayout({ children }: { children: ReactNode }) {
     };
   }, [userId, sessionVerified]);
 
+  const startupSyncedUserRef = useRef<string | null>(null);
+
   // Global Cross-Platform Synchronization (Web <-> Mobile):
-  // 1. Validates cache consistency & flushes queued offline field entries on startup.
-  // 2. Pulls fresh authoritative Supabase state on app initialization and background reconnect.
-  // 3. Initializes singleton RealtimeSyncManager for instant Postgres CDC updates & cross-device broadcast.
+  // SYNC-06: Strictly gated on `sessionVerified && userId` so startup never fires duplicate back-to-back 18-table pulls.
   useEffect(() => {
+    if (!sessionVerified || !userId) return;
+    if (startupSyncedUserRef.current === userId) return;
+    startupSyncedUserRef.current = userId;
+
     let isMounted = true;
 
     ensureCrossPlatformCacheConsistency();
@@ -242,7 +240,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
     const runStartupSync = async (force = true) => {
       if (!isMounted || (typeof navigator !== "undefined" && navigator.onLine === false)) return;
       const sessionCheck = await ensureValidSession();
-      if (!isMounted || sessionCheck.offline) return;
+      if (!isMounted || sessionCheck.offline || !sessionCheck.session) return;
       if (isMounted) {
         await pullFreshCloudStateToLocalStore({ force, silent: false });
       }

@@ -14,6 +14,7 @@ import { firstPositivePrice } from "@/utils/productUtils";
 import { useRouter } from "@/router";
 import { toast } from "sonner";
 import { supabase } from "@/lib/supabase";
+import { fetchAllPaginated } from "@/lib/supabaseQuery";
 import { generateUuid, sanitizeSupplierPayload, executeWithSchemaResilience } from "@/lib/payloadSanitizer";
 import {
   getSuppliers,
@@ -101,8 +102,14 @@ export function PurchaseInvoice() {
       const myVersion = ++fetchVersionRef.current;
       try {
         const [supRes, prodRes] = await Promise.all([
-          supabase.from("suppliers").select("*").order("name"),
-          supabase.from("products").select("*").order("name"),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("suppliers").select("*").order("name").range(from, to),
+            { label: "PurchaseInvoice suppliers" },
+          ),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("products").select("*").order("name").range(from, to),
+            { label: "PurchaseInvoice products" },
+          ),
         ]);
         if (!mounted || myVersion !== fetchVersionRef.current) return;
         const deletedSupIds = getDeletedIds(STORAGE_KEYS.DELETED_SUPPLIERS);

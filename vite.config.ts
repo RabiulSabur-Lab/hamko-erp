@@ -7,14 +7,15 @@ export default defineConfig({
   plugins: [react(), tailwindcss(), tsconfigPaths()],
   envPrefix: ["VITE_", "NEXT_PUBLIC_"],
   build: {
-    chunkSizeWarningLimit: 3000,
+    chunkSizeWarningLimit: 1200,
     rollupOptions: {
       output: {
         manualChunks: {
           "vendor-react": ["react", "react-dom", "@tanstack/react-query"],
           "vendor-supabase": ["@supabase/supabase-js"],
           "vendor-charts": ["recharts"],
-          "vendor-export": ["xlsx", "jspdf", "html2canvas"],
+          "vendor-xlsx": ["xlsx"],
+          "vendor-pdf": ["html2pdf.js"],
         },
       },
     },

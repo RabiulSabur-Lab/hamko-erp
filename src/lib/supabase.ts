@@ -284,12 +284,20 @@ export const capacitorAuthStorage: SupportedStorage = {
       try {
         window.localStorage.setItem(key, value);
       } catch {
-        // Mobile WebView localStorage full — prune non-auth cache and retry immediately so rotated refresh tokens persist
+        // SYNC-04: localStorage full — run bounded cache eviction (never evicting auth keys) so rotated refresh tokens ALWAYS persist
         try {
-          emergencyStoragePrune();
+          emergencyStoragePrune(true);
           window.localStorage.setItem(key, value);
         } catch (retryErr) {
-          console.warn("[SupabaseAuthStorage] localStorage write fallback to memory/native:", retryErr);
+          // Last-resort relief for auth session persistence: evict strictly replaceable read-only caches
+          try {
+            window.localStorage.removeItem("sales_erp_local_transactions");
+            window.localStorage.removeItem("sales_erp_local_notifications");
+            window.localStorage.removeItem("sales_erp_procurement_audit_logs");
+            window.localStorage.setItem(key, value);
+          } catch (finalErr) {
+            console.warn("[SupabaseAuthStorage] localStorage write fallback to memory/native:", retryErr, finalErr);
+          }
         }
       }
     }

@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { type Order, supabase } from "@/lib/supabase";
 import { getOrders, getProducts, getOrderLedgerBalanceSnapshot, deduplicateOrderItems } from "@/utils/localStore";
 import { formatDate, formatBDT } from "@/lib/utils";
@@ -93,6 +93,9 @@ export function OrderDetailsModal({ open, onClose, order: initialOrder }: OrderD
       isCurrent = false;
     };
   }, [open, initialOrder]);
+
+  // PERF-04: Hoist localStorage product catalog lookup outside orderItems.map() render loop
+  const cachedProducts = useMemo(() => (open ? getProducts() : []), [open, order?.id]);
 
   if (!open || !order) return null;
 
@@ -217,7 +220,7 @@ export function OrderDetailsModal({ open, onClose, order: initialOrder }: OrderD
                   </TableRow>
                 ) : (
                   orderItems.map((it: any) => {
-                    const prodInfo = resolveOrderProduct(it.product, it.product_id, getProducts(), {
+                    const prodInfo = resolveOrderProduct(it.product, it.product_id, cachedProducts, {
                       product_name: it.product_name,
                       sku_code: it.sku_code,
                     });

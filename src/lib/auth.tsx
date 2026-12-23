@@ -545,6 +545,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
         // Re-clear cached access token after signOut completes so capacitorAuthStorage.getItem cannot re-hydrate it
         syncCachedAccessToken(null);
+        // SYNC-01: Stop Realtime WebSockets & convergence polling immediately on session revocation
+        if (typeof window !== "undefined" && typeof (window as any).__hamkoRealtimeCleanup === "function") {
+          (window as any).__hamkoRealtimeCleanup();
+        }
       }
     },
     [updateProfileStable, updateSessionStable],
@@ -1002,6 +1006,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
           if (result.error) {
             if (result.error.kind === "auth") {
+              if (typeof window !== "undefined" && typeof (window as any).__hamkoRealtimeCleanup === "function") {
+                (window as any).__hamkoRealtimeCleanup();
+              }
               profileLoadedFromDbUidRef.current = null;
               updateSessionStable(null);
               updateProfileStable(null);
@@ -1088,6 +1095,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       updateSessionStable(sess);
       setSessionVerified(true);
       if (!sess) {
+        if (typeof window !== "undefined" && typeof (window as any).__hamkoRealtimeCleanup === "function") {
+          (window as any).__hamkoRealtimeCleanup();
+        }
         clearServerUserVerificationCache();
         profileLoadedFromDbUidRef.current = null;
         activeProfileUidRef.current = null;
@@ -1245,6 +1255,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const signOut = useCallback(async () => {
+    // SYNC-01: Tear down Realtime channels & convergence polling immediately on sign-out
+    if (typeof window !== "undefined" && typeof (window as any).__hamkoRealtimeCleanup === "function") {
+      (window as any).__hamkoRealtimeCleanup();
+    }
     // Increment fetch sequence to discard any in-flight profile loads
     profileFetchSeqRef.current += 1;
     profileFetchInFlightRef.current = null;

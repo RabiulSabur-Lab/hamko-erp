@@ -630,8 +630,10 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
     });
   }, [authLoading, userId, fetchFromSupabase]);
 
-  // Single multiplexed Realtime channel (500ms debounce + trailing refresh if busy)
+  // PERF-02: Reuse the single global RealtimeSyncManager stream via scoped storage events
+  // instead of opening a duplicate `dashboard_live_sync_*` WebSocket channel.
   useEffect(() => {
+    const DASHBOARD_TABLES = new Set(["orders", "order_items", "collections", "customers", "products"]);
     let debounceTimer: ReturnType<typeof setTimeout> | undefined;
     const scheduleSync = () => {
       if (debounceTimer) clearTimeout(debounceTimer);
@@ -646,34 +648,27 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
       }, 500);
     };
 
-    let channel: any = null;
-    try {
-      const channelName = `dashboard_live_sync_${Date.now().toString(36)}`;
-      channel = supabase
-        .channel(channelName)
-        .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, scheduleSync)
-        .on("postgres_changes", { event: "*", schema: "public", table: "order_items" }, scheduleSync)
-        .on("postgres_changes", { event: "*", schema: "public", table: "collections" }, scheduleSync)
-        .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, scheduleSync)
-        .on("postgres_changes", { event: "*", schema: "public", table: "products" }, scheduleSync)
-        .subscribe();
-    } catch (err) {
-      console.warn("Dashboard realtime subscription notice:", err);
-    }
+    const handleRealtimeEvent = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      const eventType = String(detail?.type || "");
+      if (eventType !== "realtime_cdc" && eventType !== "scoped_pull_completed") return;
+      const changedTables: string[] = [];
+      if (typeof detail?.table === "string") changedTables.push(detail.table);
+      if (Array.isArray(detail?.tables)) changedTables.push(...detail.tables);
+      if (Array.isArray(detail?.updatedTables)) changedTables.push(...detail.updatedTables);
+      if (changedTables.some((t) => DASHBOARD_TABLES.has(t))) {
+        scheduleSync();
+      }
+    };
 
+    window.addEventListener("sales_erp_storage_update", handleRealtimeEvent);
     return () => {
       if (debounceTimer) clearTimeout(debounceTimer);
-      if (channel) {
-        try {
-          supabase.removeChannel(channel);
-        } catch {
-          // ignore
-        }
-      }
+      window.removeEventListener("sales_erp_storage_update", handleRealtimeEvent);
     };
   }, [fetchFromSupabase]);
 
-  // Auto-sync on mobile app resume / focus / online reconnect (Cloud-First revalidation)
+  // Auto-sync on mobile app resume / focus / online reconnect (PERF-05: removed ignored 6000ms pollIntervalMs)
   useAutoSync(
     () => {
       if (!loading && !refreshing && !inFlightRef.current) {
@@ -683,7 +678,8 @@ export function useDashboardData(lang: "en" | "bn" = "en"): UseDashboardDataResu
     },
     !loading,
     1000,
-    6000,
+    0,
+    ["orders", "order_items", "collections", "customers", "products"],
   );
 
   return {

@@ -380,7 +380,10 @@ export function OrdersPage() {
       // CALC-14: Paginated fetches beyond PostgREST's 1,000-row cap
       const [usersQueryRes, oRes, cRes, pRes, officersData] = await Promise.race([
         Promise.all([
-          supabase.from("users").select("id, full_name, email, role_name"),
+          fetchAllPaginated<any>(
+            (from, to) => supabase.from("users").select("id, full_name, email, role_name").range(from, to),
+            { label: "Orders users" },
+          ),
           fetchAllPaginated<any>(
             (from, to) =>
               supabase
@@ -407,27 +410,42 @@ export function OrdersPage() {
       let resolvedOrderData: any[] | null = !oRes.error && Array.isArray(oRes.data) ? oRes.data : null;
       if (oRes.error) {
         console.warn("Orders primary join query notice, attempting fallback queries:", oRes?.error?.message);
-        const fallbackRes = await supabase
-          .from("orders")
-          .select("*, order_items(*), customer:customers(name, current_due, phone)")
-          .order("order_date", { ascending: false });
+        const fallbackRes = await fetchAllPaginated<any>(
+          (from, to) =>
+            supabase
+              .from("orders")
+              .select("*, order_items(*), customer:customers(name, current_due, phone)")
+              .order("order_date", { ascending: false })
+              .range(from, to),
+          { label: "Orders join fallback" },
+        );
         if (!isMountedRef.current || myVersion !== loadVersionRef.current) return;
         if (!fallbackRes.error && Array.isArray(fallbackRes.data)) {
           resolvedOrderData = fallbackRes.data;
         } else {
           // Robust flat query fallbacks: eliminate PostgREST relationship dependency
-          const flatRes = await supabase
-            .from("orders")
-            .select("*, order_items(*)")
-            .order("order_date", { ascending: false });
+          const flatRes = await fetchAllPaginated<any>(
+            (from, to) =>
+              supabase
+                .from("orders")
+                .select("*, order_items(*)")
+                .order("order_date", { ascending: false })
+                .range(from, to),
+            { label: "Orders flat fallback" },
+          );
           if (!isMountedRef.current || myVersion !== loadVersionRef.current) return;
           if (!flatRes.error && Array.isArray(flatRes.data)) {
             resolvedOrderData = flatRes.data;
           } else {
-            const bareRes = await supabase
-              .from("orders")
-              .select("*")
-              .order("order_date", { ascending: false });
+            const bareRes = await fetchAllPaginated<any>(
+              (from, to) =>
+                supabase
+                  .from("orders")
+                  .select("*")
+                  .order("order_date", { ascending: false })
+                  .range(from, to),
+              { label: "Orders bare fallback" },
+            );
             if (!isMountedRef.current || myVersion !== loadVersionRef.current) return;
             if (!bareRes.error && Array.isArray(bareRes.data)) {
               resolvedOrderData = bareRes.data;
@@ -617,14 +635,21 @@ export function OrdersPage() {
       }, 450);
     };
 
-    const ordChannel = supabase
-      .channel(`orders-page-realtime-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, scheduleOrdersReload)
-      .on("postgres_changes", { event: "*", schema: "public", table: "order_items" }, scheduleOrdersReload)
-      .on("postgres_changes", { event: "*", schema: "public", table: "customers" }, scheduleOrdersReload)
-      .on("postgres_changes", { event: "*", schema: "public", table: "products" }, scheduleOrdersReload)
-      .on("postgres_changes", { event: "*", schema: "public", table: "collections" }, scheduleOrdersReload)
-      .subscribe();
+    // PERF-02: Reuse the single global RealtimeSyncManager stream instead of a duplicate page channel
+    const ORDERS_TABLES = new Set(["orders", "order_items", "customers", "products", "collections"]);
+    const handleScopedRealtime = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      const eventType = String(detail?.type || "");
+      if (eventType !== "realtime_cdc" && eventType !== "scoped_pull_completed") return;
+      const changed: string[] = [];
+      if (typeof detail?.table === "string") changed.push(detail.table);
+      if (Array.isArray(detail?.tables)) changed.push(...detail.tables);
+      if (Array.isArray(detail?.updatedTables)) changed.push(...detail.updatedTables);
+      if (changed.some((t) => ORDERS_TABLES.has(t))) {
+        scheduleOrdersReload();
+      }
+    };
+    window.addEventListener("sales_erp_storage_update", handleScopedRealtime);
 
     return () => {
       isMounted = false;
@@ -633,11 +658,7 @@ export function OrdersPage() {
       if (realtimeReloadTimer) clearTimeout(realtimeReloadTimer);
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
-      try {
-        if (ordChannel && supabase?.removeChannel) {
-          supabase.removeChannel(ordChannel);
-        }
-      } catch (e) { }
+      window.removeEventListener("sales_erp_storage_update", handleScopedRealtime);
     };
   }, []);
 

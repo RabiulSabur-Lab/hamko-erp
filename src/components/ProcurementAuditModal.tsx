@@ -23,7 +23,6 @@ import {
   Database,
 } from "lucide-react";
 import { toast } from "sonner";
-import * as XLSX from "xlsx";
 import { useUsers } from "@/context/UsersContext";
 import { exportWorkbookToExcel } from "@/lib/export";
 
@@ -69,12 +68,13 @@ export function ProcurementAuditModal({ open, onClose, supplierId }: Procurement
     });
   }, [logs, search, actionFilter]);
 
-  function handleExportCsv() {
+  async function handleExportCsv() {
     if (filteredLogs.length === 0) {
       toast.error("No audit logs to export");
       return;
     }
 
+    const XLSX = await import("xlsx");
     const exportRows = filteredLogs.map((l) => ({
       Timestamp: l.timestamp,
       Action: l.action,
@@ -89,7 +89,7 @@ export function ProcurementAuditModal({ open, onClose, supplierId }: Procurement
     const ws = XLSX.utils.json_to_sheet(exportRows);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, "Audit Trail");
-    void exportWorkbookToExcel(wb, `Procurement_Audit_Trail_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    await exportWorkbookToExcel(wb, `Procurement_Audit_Trail_${new Date().toISOString().slice(0, 10)}.xlsx`);
     toast.success("Audit trail exported successfully.");
   }
 
