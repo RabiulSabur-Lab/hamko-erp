@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.20",
-  "versionCode": 140,
+  "version": "1.2.21",
+  "versionCode": 141,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• feat(auth): auto-prompt biometrics, persist across sign-out, and polish UI (2e0eb90)",
+  "releaseNotes": "• feat(auth): use User Management email or phone automatically as login username (8eef829)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-24T04:33:45.069Z"
+  "releasedAt": "2026-12-24T05:27:25.835Z"
 }
