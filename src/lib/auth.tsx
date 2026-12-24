@@ -20,6 +20,24 @@ import {
   DEMO_USER_IDS,
 } from "@/services/userService";
 import { STORAGE_KEYS, getDeletedIds } from "@/utils/localStore";
+import {
+  isBiometricNativeSupported,
+  checkBiometricCapability,
+  enrollBiometricSession,
+  rotateBiometricRefreshToken,
+  unlockBiometricSession,
+  clearBiometricBinding,
+  getRememberedAccount,
+  saveRememberedAccount,
+  markExplicitSignOut,
+  clearExplicitSignOut,
+  didJustExplicitlySignOut,
+  markBiometricRuntimeUnlocked,
+  clearBiometricRuntimeUnlocked,
+  isBiometricRuntimeUnlocked,
+  isBiometricEnrollPromptDismissed,
+  dismissBiometricEnrollPrompt,
+} from "@/services/biometricAuthService";
 
 const DISABLED_DEMO_EMAILS = new Set([
   "admin@saleserppro.com",
@@ -164,6 +182,13 @@ export function resolveVerifiedRole(
   };
 }
 
+export interface BiometricAuthStatus {
+  isNative: boolean;
+  available: boolean;
+  enrolled: boolean;
+  locked: boolean;
+}
+
 interface AuthContextValue {
   session: Session | null;
   user: User | null;
@@ -172,7 +197,14 @@ interface AuthContextValue {
   sessionVerified: boolean;
   authError: string | null;
   isDemo: boolean;
+  biometricStatus: BiometricAuthStatus;
+  shouldOfferBiometricEnroll: boolean;
   signIn: (email: string, password: string) => Promise<{ error: string | null }>;
+  signInWithBiometric: (lang?: string) => Promise<{ error: string | null; cancelled?: boolean }>;
+  enableBiometricLogin: (lang?: string) => Promise<{ enrolled: boolean; cancelled?: boolean; message?: string }>;
+  disableBiometricLogin: () => Promise<void>;
+  dismissBiometricEnroll: () => void;
+  lockWithBiometric: () => void;
   signUp: (email: string, password: string, fullName: string, role: Role) => Promise<{ error: string | null }>;
   signInAsDemo?: (email: string) => void;
   signOut: () => Promise<void>;
@@ -439,17 +471,31 @@ const PRESERVE_UNSYNCED_STORAGE_KEYS = new Set<string>([
   STORAGE_KEYS.ROUTE_PLAN,
 ]);
 
+function shouldStartBiometricLockedSync(): boolean {
+  if (!isBiometricNativeSupported()) return false;
+  if (isBiometricRuntimeUnlocked() || didJustExplicitlySignOut()) return false;
+  return Boolean(getRememberedAccount()?.biometricEnrolled);
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
   const [sessionVerified, setSessionVerified] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [biometricStatus, setBiometricStatus] = useState<BiometricAuthStatus>(() => ({
+    isNative: isBiometricNativeSupported(),
+    available: false,
+    enrolled: Boolean(isBiometricNativeSupported() && getRememberedAccount()?.biometricEnrolled),
+    locked: shouldStartBiometricLockedSync(),
+  }));
+  const [shouldOfferBiometricEnroll, setShouldOfferBiometricEnroll] = useState(false);
 
   const sessionRef = useRef<Session | null>(null);
   sessionRef.current = session;
   const profileRef = useRef<UserProfile | null>(null);
   profileRef.current = profile;
+  const biometricLockedRef = useRef<boolean>(shouldStartBiometricLockedSync());
   const activeProfileUidRef = useRef<string | null>(null);
   const profileLoadedFromDbUidRef = useRef<string | null>(null);
   const lastProfileRefreshAtRef = useRef<number>(0);
@@ -525,8 +571,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       clearServerUserVerificationCache();
       profileLoadedFromDbUidRef.current = null;
       activeProfileUidRef.current = null;
+      biometricLockedRef.current = false;
+      clearBiometricRuntimeUnlocked();
       syncCachedAccessToken(null);
       purgeLegacyLocalCredentials();
+      setShouldOfferBiometricEnroll(false);
+      // Clear hardware biometric binding immediately when a session is revoked or unauthorized
+      void clearBiometricBinding(true);
+      setBiometricStatus((prev) => ({ ...prev, enrolled: false, locked: false }));
       if (uid || email) {
         try {
           removeAuthCredential(uid || "", email || undefined);
@@ -999,6 +1051,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
    */
   const verifySession = useCallback(
     async (forceRefresh = false): Promise<Session | null> => {
+      // Never auto-hydrate a stored WebView session while Nagad-style cold-start Biometric Lock is active
+      if (biometricLockedRef.current) {
+        setSessionVerified(true);
+        return null;
+      }
       if (
         !forceRefresh &&
         hasActiveSessionToken(sessionRef.current) &&
@@ -1032,10 +1089,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               if (typeof window !== "undefined" && typeof (window as any).__hamkoRealtimeCleanup === "function") {
                 (window as any).__hamkoRealtimeCleanup();
               }
+              biometricLockedRef.current = false;
+              clearBiometricRuntimeUnlocked();
+              void clearBiometricBinding(true);
+              setBiometricStatus((prev) => ({ ...prev, enrolled: false, locked: false }));
+              setShouldOfferBiometricEnroll(false);
               profileLoadedFromDbUidRef.current = null;
               updateSessionStable(null);
               updateProfileStable(null);
               setAuthError(result.error.userMessage);
+              if (typeof window !== "undefined") {
+                try {
+                  sessionStorage.setItem(SESSION_EXPIRED_NOTICE_KEY, result.error.userMessage);
+                } catch {
+                  // ignore
+                }
+              }
               toast.error("Your session expired. Please sign in again.");
               return null;
             }
@@ -1090,13 +1159,51 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     async function initAuth() {
       try {
+        // 1. Inspect native Android hardware biometric availability & vault state
+        const bioCap = await checkBiometricCapability();
+        if (!mounted) return;
+        const remembered = getRememberedAccount();
+        const isVaultReady = Boolean(bioCap.isNative && bioCap.available && bioCap.hasSecret && remembered?.biometricEnrolled);
+
+        // Cold-start Nagad-style Biometric Lock: when enrolled on Android and not yet unlocked in this runtime
+        // (and user did not just explicitly sign out), hold at Login so Fingerprint Prompt unlocks the session.
+        if (isVaultReady && !isBiometricRuntimeUnlocked() && !didJustExplicitlySignOut()) {
+          biometricLockedRef.current = true;
+          setBiometricStatus({
+            isNative: bioCap.isNative,
+            available: bioCap.available,
+            enrolled: true,
+            locked: true,
+          });
+          updateSessionStable(null);
+          updateProfileStable(null);
+          return;
+        }
+
+        biometricLockedRef.current = false;
+        setBiometricStatus({
+          isNative: bioCap.isNative,
+          available: bioCap.available,
+          enrolled: isVaultReady,
+          locked: false,
+        });
+
         const verified = await verifySession(false);
         if (!mounted) return;
         if (verified?.user) {
+          markBiometricRuntimeUnlocked();
           // Await authoritative DB profile resolution before unlocking routes so Admins are never bounced on refresh
           await loadProfile(verified.user.id, verified.user, true).catch((err) => {
             console.warn("Initial profile load notice:", err);
           });
+          if (mounted && verified.user.email) {
+            const loadedProf = profileRef.current;
+            saveRememberedAccount({
+              identifier: verified.user.email,
+              displayName: loadedProf?.full_name || verified.user.email.split("@")[0],
+              roleName: loadedProf?.role_name,
+            });
+          }
         } else {
           updateProfileStable(null);
         }
@@ -1115,6 +1222,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     const { data: sub } = supabase.auth.onAuthStateChange((event, sess) => {
       if (!mounted) return;
+      // Hold back auto-hydrating cached WebView sessions while cold-start Biometric Lock is active
+      if (biometricLockedRef.current && event !== "SIGNED_OUT") {
+        return;
+      }
       updateSessionStable(sess);
       setSessionVerified(true);
       if (!sess) {
@@ -1128,6 +1239,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         updateProfileStable(null);
         setLoading(false);
         return;
+      }
+
+      // Silently re-encrypt rotated Supabase refresh tokens inside AndroidKeyStore when biometric is enrolled
+      if ((event === "TOKEN_REFRESHED" || event === "SIGNED_IN") && sess.refresh_token) {
+        void rotateBiometricRefreshToken(sess);
       }
 
       // Immediately purge any stale profile from a previously signed-in account
@@ -1225,6 +1341,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     // Clear any stale profile or verification state before initiating a fresh login
+    biometricLockedRef.current = false;
     clearServerUserVerificationCache();
     profileLoadedFromDbUidRef.current = null;
     activeProfileUidRef.current = null;
@@ -1252,10 +1369,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
 
       if (data.session) {
+        const prevRemembered = getRememberedAccount();
+        const switchedAccount =
+          Boolean(prevRemembered?.biometricUserId) &&
+          prevRemembered?.biometricUserId !== data.session.user.id;
+        if (switchedAccount) {
+          // Different user logged in on this device -> wipe prior user's biometric keystore binding
+          await clearBiometricBinding(true);
+        }
+
         syncCachedAccessToken(data.session.access_token, data.session.expires_at);
         lastServerVerifiedToken = data.session.access_token;
         lastServerVerifiedUser = data.session.user;
         lastServerVerifiedAtMs = Date.now();
+        clearExplicitSignOut();
+        markBiometricRuntimeUnlocked();
         updateSessionStable(data.session);
         setSessionVerified(true);
         setAuthError(null);
@@ -1270,6 +1398,44 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               "Your account is inactive, deleted, or not authorized in this ERP. Please contact Super Admin.",
           };
         }
+
+        // Save ONLY non-sensitive identifier + display name/role hint (NEVER raw passwords)
+        const activeProf = profileRef.current;
+        saveRememberedAccount({
+          identifier: cleanEmail,
+          displayName: activeProf?.full_name || data.session.user.email?.split("@")[0] || "User",
+          roleName: activeProf?.role_name,
+        });
+
+        // On native Android: either silently rotate existing vault for same user or offer one-tap "Enable Once" prompt
+        const bioCap = await checkBiometricCapability();
+        const enrolledForThisUser = Boolean(
+          bioCap.isNative &&
+            bioCap.available &&
+            bioCap.hasSecret &&
+            !switchedAccount &&
+            getRememberedAccount()?.biometricUserId === data.session.user.id,
+        );
+        if (enrolledForThisUser && data.session.refresh_token) {
+          await rotateBiometricRefreshToken(data.session);
+        }
+        setBiometricStatus({
+          isNative: bioCap.isNative,
+          available: bioCap.available,
+          enrolled: enrolledForThisUser,
+          locked: false,
+        });
+        if (
+          bioCap.isNative &&
+          bioCap.available &&
+          !enrolledForThisUser &&
+          !isBiometricEnrollPromptDismissed(data.session.user.id)
+        ) {
+          setShouldOfferBiometricEnroll(true);
+        } else {
+          setShouldOfferBiometricEnroll(false);
+        }
+
         return { error: null };
       }
 
@@ -1279,6 +1445,208 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return { error: classified.userMessage || err?.message || "Sign in failed. Please check your connection." };
     }
   }, [loadProfile, updateSessionStable, updateProfileStable]);
+
+  const signInWithBiometric = useCallback(
+    async (lang?: string): Promise<{ error: string | null; cancelled?: boolean }> => {
+      const unlockRes = await unlockBiometricSession(lang);
+      if (!unlockRes.unlocked || !unlockRes.payload) {
+        if (unlockRes.cancelled) {
+          return { error: null, cancelled: true };
+        }
+        if (unlockRes.invalidated) {
+          biometricLockedRef.current = false;
+          setBiometricStatus((prev) => ({ ...prev, enrolled: false, locked: false }));
+        }
+        return {
+          error:
+            unlockRes.message ||
+            "Biometric verification could not be completed. Please sign in with your password.",
+        };
+      }
+
+      const { refreshToken, userId, email } = unlockRes.payload;
+      if (isDisabledDemoEmail(email)) {
+        await clearBiometricBinding(true);
+        setBiometricStatus((prev) => ({ ...prev, enrolled: false, locked: false }));
+        return { error: "This account is disabled. Please sign in with an authorized account." };
+      }
+
+      const isOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+
+      // Unlocking the runtime allows GoTrue + Realtime + AppLayout sync to initialize once verified
+      biometricLockedRef.current = false;
+      clearServerUserVerificationCache();
+      profileLoadedFromDbUidRef.current = null;
+      activeProfileUidRef.current = null;
+      profileFetchInFlightRef.current = null;
+      lastRevokeReasonRef.current = null;
+
+      try {
+        let restoredSession: Session | null = null;
+
+        if (!isOffline) {
+          const { data, error } = await withQueryTimeout(
+            supabase.auth.refreshSession({ refresh_token: refreshToken }),
+            10000,
+            "Biometric session restore",
+          );
+
+          if (error || !data?.session) {
+            const classified = classifySupabaseError(error || new Error("Session refresh failed"));
+            if (classified.kind === "offline" || classified.kind === "cors_or_network" || classified.kind === "timeout") {
+              // Network dropped mid-refresh: check if local stored session belongs to the exact same verified user
+              const { data: localData } = await supabase.auth.getSession();
+              if (localData?.session?.user?.id === userId) {
+                restoredSession = localData.session;
+              } else {
+                biometricLockedRef.current = true;
+                return { error: classified.userMessage };
+              }
+            } else {
+              // Refresh token invalid, expired, or server-revoked (`admin_revoke_user_sessions`) -> wipe binding immediately!
+              await clearBiometricBinding(true);
+              await Promise.resolve(capacitorAuthStorage.removeItem(SUPABASE_AUTH_STORAGE_KEY)).catch(() => {});
+              syncCachedAccessToken(null);
+              clearBiometricRuntimeUnlocked();
+              setBiometricStatus((prev) => ({ ...prev, enrolled: false, locked: false }));
+              return {
+                error:
+                  lang === "bn"
+                    ? "আপনার ফিঙ্গারপ্রিন্ট সেশনটির মেয়াদ শেষ বা বাতিল হয়েছে। অনুগ্রহ করে পাসওয়ার্ড দিয়ে লগইন করুন।"
+                    : "Your saved biometric session expired or was revoked. Please sign in with your password.",
+              };
+            }
+          } else {
+            restoredSession = data.session;
+          }
+        } else {
+          // Offline unlock: allow ONLY if local persisted session strictly matches the hardware-decrypted userId
+          const { data: localData } = await supabase.auth.getSession();
+          if (localData?.session?.user?.id === userId) {
+            restoredSession = localData.session;
+          } else {
+            biometricLockedRef.current = true;
+            return {
+              error:
+                lang === "bn"
+                  ? "ইন্টারনেট সংযোগ ছাড়া সেশন যাচাই করা যায়নি। সংযোগ চালু করে আবার চেষ্টা করুন।"
+                  : "You appear to be offline. Connect to the internet to verify your biometric session.",
+            };
+          }
+        }
+
+        if (!restoredSession || restoredSession.user?.id !== userId) {
+          await clearBiometricBinding(true);
+          clearBiometricRuntimeUnlocked();
+          setBiometricStatus((prev) => ({ ...prev, enrolled: false, locked: false }));
+          return { error: "Session identity mismatch. Please sign in with your password." };
+        }
+
+        // Persist the rotated refresh token back into the hardware-backed AndroidKeyStore vault
+        if (restoredSession.refresh_token) {
+          await rotateBiometricRefreshToken(restoredSession);
+        }
+
+        syncCachedAccessToken(restoredSession.access_token, restoredSession.expires_at);
+        lastServerVerifiedToken = restoredSession.access_token;
+        lastServerVerifiedUser = restoredSession.user;
+        lastServerVerifiedAtMs = Date.now();
+        clearExplicitSignOut();
+        markBiometricRuntimeUnlocked();
+        updateSessionStable(restoredSession);
+        setSessionVerified(true);
+        setAuthError(null);
+
+        const profileOk = await loadProfile(restoredSession.user.id, restoredSession.user, true).catch((err) => {
+          console.warn("[Auth] Post-biometric profile load notice:", err);
+          return false;
+        });
+
+        if (!profileOk && !doesProfileMatchAuthUser(profileRef.current, restoredSession.user)) {
+          await clearBiometricBinding(true);
+          setBiometricStatus((prev) => ({ ...prev, enrolled: false, locked: false }));
+          return {
+            error:
+              lastRevokeReasonRef.current ||
+              "Your account is inactive, deleted, or not authorized in this ERP. Please contact Super Admin.",
+          };
+        }
+
+        const activeProf = profileRef.current;
+        saveRememberedAccount({
+          identifier: restoredSession.user.email || email,
+          displayName: activeProf?.full_name || email.split("@")[0] || "User",
+          roleName: activeProf?.role_name,
+          biometricEnrolled: true,
+          biometricUserId: restoredSession.user.id,
+        });
+        setBiometricStatus((prev) => ({ ...prev, enrolled: true, locked: false }));
+        setShouldOfferBiometricEnroll(false);
+        return { error: null };
+      } catch (err: any) {
+        const classified = classifySupabaseError(err);
+        if (classified.kind === "auth") {
+          await clearBiometricBinding(true);
+          clearBiometricRuntimeUnlocked();
+          setBiometricStatus((prev) => ({ ...prev, enrolled: false, locked: false }));
+        }
+        return { error: classified.userMessage || err?.message || "Biometric sign-in failed." };
+      }
+    },
+    [loadProfile, updateSessionStable],
+  );
+
+  const enableBiometricLogin = useCallback(
+    async (lang?: string) => {
+      const activeSess = sessionRef.current;
+      const activeProf = profileRef.current;
+      if (!activeSess?.refresh_token || !activeSess.user?.id || !activeSess.user.email) {
+        return { enrolled: false, message: "An active signed-in session is required." };
+      }
+      const res = await enrollBiometricSession({
+        refreshToken: activeSess.refresh_token,
+        userId: activeSess.user.id,
+        email: activeSess.user.email,
+        displayName: activeProf?.full_name,
+        roleName: activeProf?.role_name,
+        lang,
+      });
+      if (res.enrolled) {
+        setBiometricStatus((prev) => ({ ...prev, available: true, enrolled: true, locked: false }));
+        setShouldOfferBiometricEnroll(false);
+      }
+      return res;
+    },
+    [],
+  );
+
+  const disableBiometricLogin = useCallback(async () => {
+    await clearBiometricBinding(true);
+    setBiometricStatus((prev) => ({ ...prev, enrolled: false, locked: false }));
+    setShouldOfferBiometricEnroll(false);
+  }, []);
+
+  const dismissBiometricEnroll = useCallback(() => {
+    const uid = sessionRef.current?.user?.id;
+    if (uid) {
+      dismissBiometricEnrollPrompt(uid);
+    }
+    setShouldOfferBiometricEnroll(false);
+  }, []);
+
+  const lockWithBiometric = useCallback(() => {
+    if (!biometricStatus.enrolled || !isBiometricNativeSupported()) return;
+    if (typeof window !== "undefined" && typeof (window as any).__hamkoRealtimeCleanup === "function") {
+      (window as any).__hamkoRealtimeCleanup();
+    }
+    biometricLockedRef.current = true;
+    clearBiometricRuntimeUnlocked();
+    clearExplicitSignOut();
+    setBiometricStatus((prev) => ({ ...prev, locked: true }));
+    updateProfileStable(null);
+    updateSessionStable(null);
+    setSessionVerified(true);
+  }, [biometricStatus.enrolled, updateProfileStable, updateSessionStable]);
 
   const signUp = useCallback(async (email: string, password: string, fullName: string, _role: Role) => {
     const cleanEmail = email.trim().toLowerCase();
@@ -1313,6 +1681,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     profileFetchSeqRef.current += 1;
     profileFetchInFlightRef.current = null;
     lastRevokeReasonRef.current = null;
+    biometricLockedRef.current = false;
+    markExplicitSignOut();
+    setShouldOfferBiometricEnroll(false);
+    // Explicitly wipe hardware biometric keystore binding & vaulted session token on manual sign-out
+    // (preserves ONLY the non-sensitive remembered email/name auto-fill hint until cleared by user)
+    await clearBiometricBinding(true);
+    setBiometricStatus((prev) => ({ ...prev, enrolled: false, locked: false }));
     clearServerUserVerificationCache();
     profileLoadedFromDbUidRef.current = null;
     activeProfileUidRef.current = null;
@@ -1405,14 +1780,40 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       sessionVerified,
       authError,
       isDemo: false,
+      biometricStatus,
+      shouldOfferBiometricEnroll,
       signIn,
+      signInWithBiometric,
+      enableBiometricLogin,
+      disableBiometricLogin,
+      dismissBiometricEnroll,
+      lockWithBiometric,
       signUp,
       signInAsDemo,
       signOut,
       refreshProfile,
       verifySession,
     }),
-    [session, verifiedProfile, loading, sessionVerified, authError, signIn, signUp, signInAsDemo, signOut, refreshProfile, verifySession],
+    [
+      session,
+      verifiedProfile,
+      loading,
+      sessionVerified,
+      authError,
+      biometricStatus,
+      shouldOfferBiometricEnroll,
+      signIn,
+      signInWithBiometric,
+      enableBiometricLogin,
+      disableBiometricLogin,
+      dismissBiometricEnroll,
+      lockWithBiometric,
+      signUp,
+      signInAsDemo,
+      signOut,
+      refreshProfile,
+      verifySession,
+    ],
   );
 
   return (

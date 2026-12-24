@@ -1,6 +1,12 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { useAuth, SESSION_EXPIRED_NOTICE_KEY } from "@/lib/auth";
 import { validatePasswordStrength } from "@/lib/utils";
+import {
+  getRememberedAccount,
+  clearRememberedAccount,
+  didJustExplicitlySignOut,
+  type RememberedAccountHint,
+} from "@/services/biometricAuthService";
 import { useI18n } from "@/lib/i18n";
 import { useTheme } from "@/lib/theme";
 import { useRouter } from "@/router";
@@ -24,6 +30,8 @@ import {
   RefreshCw,
   Phone,
   KeyRound,
+  Fingerprint,
+  UserX,
 } from "lucide-react";
 import { supabase, capacitorAuthStorage, SUPABASE_AUTH_STORAGE_KEY } from "@/lib/supabase";
 import { toast } from "sonner";
@@ -85,14 +93,21 @@ const toBengaliNumerals = (num: number | string) =>
   num.toString().replace(/\d/g, (d) => "০১২৩৪৫৬৭৮৯"[Number(d)]);
 
 export function AuthPage() {
-  const { signIn } = useAuth();
+  const { signIn, signInWithBiometric, biometricStatus, disableBiometricLogin } = useAuth();
   const { t, lang, setLang } = useI18n();
   const { theme, toggleTheme } = useTheme();
   const { path, navigate } = useRouter();
 
-  const [email, setEmail] = useState("");
+  const [rememberedAccount, setRememberedAccount] = useState<RememberedAccountHint | null>(() =>
+    getRememberedAccount(),
+  );
+  const [email, setEmail] = useState(() => getRememberedAccount()?.identifier || "");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
+  const [biometricLoading, setBiometricLoading] = useState(false);
+  const emailInputRef = useRef<HTMLInputElement | null>(null);
+  const passwordInputRef = useRef<HTMLInputElement | null>(null);
+  const autoBiometricTriggeredRef = useRef(false);
   const [sessionExpiredNotice, setSessionExpiredNotice] = useState<string | null>(() => {
     if (typeof window === "undefined") return null;
     try {
@@ -111,6 +126,74 @@ export function AuthPage() {
     const rem = Math.ceil((st.lockedUntilMs - Date.now()) / 1000);
     return rem > 0 ? rem : 0;
   });
+
+  const canUseBiometricForCurrentInput = Boolean(
+    biometricStatus.isNative &&
+      biometricStatus.available &&
+      biometricStatus.enrolled &&
+      rememberedAccount?.biometricEnrolled &&
+      email.trim().toLowerCase() === rememberedAccount.identifier,
+  );
+
+  const handleBiometricSignIn = useCallback(
+    async (isAutoPrompt = false) => {
+      if (loading || biometricLoading || loginCooldownSec > 0) return;
+      if (!canUseBiometricForCurrentInput) return;
+      setBiometricLoading(true);
+      try {
+        const res = await signInWithBiometric(lang);
+        if (res.cancelled) {
+          // Clean immediate fallback to the login form on user cancel
+          if (!isAutoPrompt) {
+            passwordInputRef.current?.focus();
+          }
+          return;
+        }
+        if (res.error) {
+          setRememberedAccount(getRememberedAccount());
+          toast.error(res.error);
+          return;
+        }
+        writeLoginRateState({ failures: 0, lockedUntilMs: 0 });
+        setSessionExpiredNotice(null);
+        toast.success(lang === "bn" ? "ফিঙ্গারপ্রিন্ট লগইন সফল হয়েছে!" : "Signed in with Fingerprint!");
+        navigate("/dashboard");
+      } catch (err: any) {
+        setRememberedAccount(getRememberedAccount());
+        if (!isAutoPrompt) {
+          toast.error(err?.message || "Biometric login failed. Please sign in with your password.");
+        }
+      } finally {
+        setBiometricLoading(false);
+      }
+    },
+    [loading, biometricLoading, loginCooldownSec, canUseBiometricForCurrentInput, signInWithBiometric, lang, navigate],
+  );
+
+  // Nagad-style one-shot automatic BiometricPrompt on app open (skipped right after explicit sign-out)
+  useEffect(() => {
+    if (autoBiometricTriggeredRef.current) return;
+    if (!canUseBiometricForCurrentInput) return;
+    if (didJustExplicitlySignOut() || loginCooldownSec > 0) return;
+
+    autoBiometricTriggeredRef.current = true;
+    const timer = setTimeout(() => {
+      void handleBiometricSignIn(true);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [canUseBiometricForCurrentInput, loginCooldownSec, handleBiometricSignIn]);
+
+  const handleSwitchOrClearAccount = async () => {
+    if (loading || biometricLoading) return;
+    await clearRememberedAccount();
+    await disableBiometricLogin();
+    setRememberedAccount(null);
+    setEmail("");
+    setPassword("");
+    autoBiometricTriggeredRef.current = true;
+    toast.info(lang === "bn" ? "সংরক্ষিত অ্যাকাউন্ট মুছে ফেলা হয়েছে।" : "Remembered account cleared.");
+    setTimeout(() => emailInputRef.current?.focus(), 50);
+  };
 
   useEffect(() => {
     if (loginCooldownSec <= 0) return;
@@ -498,10 +581,55 @@ export function AuthPage() {
             </div>
           )}
 
+          {/* Nagad-style Remembered Account Banner (non-sensitive display hint only; never stores passwords) */}
+          {rememberedAccount && (
+            <div className="mb-4 flex items-center gap-3 rounded-xl border border-primary/25 bg-primary/5 px-3.5 py-2.5 shadow-2xs">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-sky-500 to-blue-600 text-xs font-bold text-white shadow-xs">
+                {rememberedAccount.avatarInitials}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <p className="text-sm font-semibold text-foreground truncate">
+                    {rememberedAccount.displayName}
+                  </p>
+                  {rememberedAccount.roleName && (
+                    <span className="shrink-0 rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                      {rememberedAccount.roleName}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-muted-foreground truncate font-mono">
+                  {rememberedAccount.identifier}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleSwitchOrClearAccount()}
+                className="shrink-0 inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground transition-colors cursor-pointer"
+                title={lang === "bn" ? "অন্য অ্যাকাউন্ট ব্যবহার করুন" : "Switch Account / Clear"}
+              >
+                <UserX className="h-3.5 w-3.5" />
+                <span>{lang === "bn" ? "পরিবর্তন" : "Switch"}</span>
+              </button>
+            </div>
+          )}
+
           <form onSubmit={handleSubmit} className="space-y-4">
             <div className="space-y-1.5">
-              <Label htmlFor="email">{t("email")}</Label>
+              <div className="flex items-center justify-between">
+                <Label htmlFor="email">{t("email")}</Label>
+                {rememberedAccount && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSwitchOrClearAccount()}
+                    className="text-[11px] text-muted-foreground hover:text-primary hover:underline transition-colors cursor-pointer"
+                  >
+                    {lang === "bn" ? "অ্যাকাউন্ট পরিবর্তন / মুছুন" : "Switch Account / Clear"}
+                  </button>
+                )}
+              </div>
               <Input
+                ref={emailInputRef}
                 id="email"
                 type="email"
                 placeholder="name@company.com"
@@ -525,12 +653,14 @@ export function AuthPage() {
               </div>
               <div className="relative">
                 <Input
+                  ref={passwordInputRef}
                   id="password"
                   type={showPassword ? "text" : "password"}
                   placeholder="••••••••"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   autoComplete="current-password"
+                  autoFocus={Boolean(rememberedAccount && !canUseBiometricForCurrentInput)}
                   className="pr-10"
                   required
                 />
@@ -545,14 +675,46 @@ export function AuthPage() {
               </div>
             </div>
 
-            <Button type="submit" className="w-full" disabled={loading || loginCooldownSec > 0}>
-              {loading && <Loader2 className="h-4 w-4 animate-spin" />}
-              {loginCooldownSec > 0
-                ? lang === "bn"
-                  ? `অপেক্ষা করুন (${loginCooldownSec}s)`
-                  : `Please wait (${loginCooldownSec}s)`
-                : t("signIn")}
-            </Button>
+            {/* Nagad-style Primary LOGIN + Sleek Biometric Fingerprint Button */}
+            <div className="flex items-center gap-2.5 pt-0.5">
+              <Button
+                type="submit"
+                className="flex-1 h-11 font-semibold shadow-xs"
+                disabled={loading || biometricLoading || loginCooldownSec > 0}
+              >
+                {loading && <Loader2 className="h-4 w-4 animate-spin" />}
+                {loginCooldownSec > 0
+                  ? lang === "bn"
+                    ? `অপেক্ষা করুন (${loginCooldownSec}s)`
+                    : `Please wait (${loginCooldownSec}s)`
+                  : t("signIn")}
+              </Button>
+
+              {canUseBiometricForCurrentInput && (
+                <button
+                  type="button"
+                  onClick={() => void handleBiometricSignIn(false)}
+                  disabled={loading || biometricLoading || loginCooldownSec > 0}
+                  aria-label={lang === "bn" ? "ফিঙ্গারপ্রিন্ট দিয়ে লগইন করুন" : "Sign in with Fingerprint"}
+                  title={lang === "bn" ? "ফিঙ্গারপ্রিন্ট দিয়ে লগইন করুন" : "Unlock with Fingerprint"}
+                  className="flex h-11 w-12 shrink-0 items-center justify-center rounded-lg border-2 border-primary/45 bg-gradient-to-br from-sky-500/15 to-blue-600/15 text-primary shadow-xs hover:bg-primary/20 hover:border-primary active:scale-95 transition-all disabled:opacity-50 cursor-pointer"
+                >
+                  {biometricLoading ? (
+                    <Loader2 className="h-5 w-5 animate-spin" />
+                  ) : (
+                    <Fingerprint className="h-6 w-6" />
+                  )}
+                </button>
+              )}
+            </div>
+
+            {canUseBiometricForCurrentInput && (
+              <p className="text-center text-[11px] text-muted-foreground">
+                {lang === "bn"
+                  ? "দ্রুত আনলক করতে ফিঙ্গারপ্রিন্ট আইকনে ট্যাপ করুন"
+                  : "Tap the fingerprint icon for instant biometric login"}
+              </p>
+            )}
           </form>
 
           <div className="mt-6 text-center text-xs text-muted-foreground">

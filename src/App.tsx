@@ -37,6 +37,7 @@ const UserManagement = lazy(() => import("./pages/UserManagement").then((m) => (
 const UserManualPage = lazy(() => import("./pages/UserManualPage").then((m) => ({ default: m.UserManualPage })));
 const ResetPassword = lazy(() => import("./pages/ResetPassword").then((m) => ({ default: m.ResetPassword })));
 const PrintActionModal = lazy(() => import("./components/PrintActionModal").then((m) => ({ default: m.PrintActionModal })));
+const BiometricEnrollModal = lazy(() => import("./components/BiometricEnrollModal").then((m) => ({ default: m.BiometricEnrollModal })));
 
 function RouteLoadingFallback() {
   return (
@@ -90,7 +91,7 @@ function ProtectedRoute({
 }
 
 export function App() {
-  const { session, user, profile, loading: authLoading, sessionVerified, verifySession } = useAuth();
+  const { session, user, profile, loading: authLoading, sessionVerified, verifySession, biometricStatus } = useAuth();
   const { path, navigate } = useRouter();
   const [initTimeout, setInitTimeout] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
@@ -558,6 +559,15 @@ export function App() {
           </ErrorBoundary>
         );
       }
+      if (biometricStatus.locked) {
+        return (
+          <ErrorBoundary name="AuthPage:BiometricLock">
+            <Suspense fallback={<RouteLoadingFallback />}>
+              <AuthPage />
+            </Suspense>
+          </ErrorBoundary>
+        );
+      }
       if (isRoot || route === "landing" || cleanPath === "/landing" || route === "about" || cleanPath === "/about" || route === "welcome" || cleanPath === "/welcome") {
         return (
           <ErrorBoundary name="LandingPage">
@@ -607,6 +617,7 @@ export function App() {
       {Capacitor.isNativePlatform() && (
         <Suspense fallback={null}>
           <PrintActionModal />
+          <BiometricEnrollModal />
         </Suspense>
       )}
     </>

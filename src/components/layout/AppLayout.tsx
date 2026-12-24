@@ -3,7 +3,9 @@ import {
   Menu, X, Moon, Sun, Globe, Bell, LogOut, ChevronDown,
   LayoutDashboard, Users, Package, ShoppingCart, Truck, Warehouse,
   Wallet, MapPin, BarChart3, UserCog, Download, BookOpen, Plus, ArrowLeft,
+  Fingerprint, Lock,
 } from "lucide-react";
+import { toast } from "sonner";
 import { supabase } from "@/lib/supabase";
 import { withQueryTimeout } from "@/lib/supabaseQuery";
 import {
@@ -28,7 +30,17 @@ import { Sidebar, navItems, type NavItem } from "@/components/Sidebar";
 export type { NavItem };
 
 export function AppLayout({ children }: { children: ReactNode }) {
-  const { profile, user, session, sessionVerified, signOut } = useAuth();
+  const {
+    profile,
+    user,
+    session,
+    sessionVerified,
+    signOut,
+    biometricStatus,
+    enableBiometricLogin,
+    disableBiometricLogin,
+    lockWithBiometric,
+  } = useAuth();
   const userId = session?.user?.id ?? null;
   const sessionRef = useRef(session);
   sessionRef.current = session;
@@ -421,6 +433,69 @@ export function AppLayout({ children }: { children: ReactNode }) {
                         </Badge>
                       )}
                     </button>
+                    {biometricStatus.isNative && biometricStatus.available && (
+                      <>
+                        {biometricStatus.enrolled ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setUserMenuOpen(false);
+                                lockWithBiometric();
+                                navigate("/login");
+                              }}
+                              className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-sm text-foreground hover:bg-accent transition-colors"
+                            >
+                              <Lock className="h-4 w-4 text-primary" />
+                              <span className="flex-1 text-left">
+                                {lang === "bn" ? "অ্যাপ লক করুন" : "Lock App"}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setUserMenuOpen(false);
+                                await disableBiometricLogin();
+                                toast.info(
+                                  lang === "bn"
+                                    ? "ফিঙ্গারপ্রিন্ট লগইন বন্ধ করা হয়েছে।"
+                                    : "Fingerprint Login disabled.",
+                                );
+                              }}
+                              className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-sm text-muted-foreground hover:bg-accent transition-colors"
+                            >
+                              <Fingerprint className="h-4 w-4" />
+                              <span className="flex-1 text-left">
+                                {lang === "bn" ? "ফিঙ্গারপ্রিন্ট বন্ধ করুন" : "Disable Fingerprint"}
+                              </span>
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setUserMenuOpen(false);
+                              const res = await enableBiometricLogin(lang);
+                              if (res.enrolled) {
+                                toast.success(
+                                  lang === "bn"
+                                    ? "ফিঙ্গারপ্রিন্ট লগইন চালু হয়েছে!"
+                                    : "Fingerprint Login enabled!",
+                                );
+                              } else if (!res.cancelled) {
+                                toast.error(res.message || "Could not enable Fingerprint Login.");
+                              }
+                            }}
+                            className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-sm text-foreground hover:bg-accent transition-colors"
+                          >
+                            <Fingerprint className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                            <span className="flex-1 text-left">
+                              {lang === "bn" ? "ফিঙ্গারপ্রিন্ট লগইন চালু করুন" : "Enable Fingerprint Login"}
+                            </span>
+                          </button>
+                        )}
+                      </>
+                    )}
                     <button
                       onClick={async () => {
                         setUserMenuOpen(false);
@@ -521,6 +596,69 @@ export function AppLayout({ children }: { children: ReactNode }) {
                         </Badge>
                       )}
                     </button>
+                    {biometricStatus.isNative && biometricStatus.available && (
+                      <>
+                        {biometricStatus.enrolled ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setUserMenuOpen(false);
+                                lockWithBiometric();
+                                navigate("/login");
+                              }}
+                              className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-sm text-foreground hover:bg-accent transition-colors"
+                            >
+                              <Lock className="h-4 w-4 text-primary" />
+                              <span className="flex-1 text-left">
+                                {lang === "bn" ? "অ্যাপ লক করুন" : "Lock App"}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setUserMenuOpen(false);
+                                await disableBiometricLogin();
+                                toast.info(
+                                  lang === "bn"
+                                    ? "ফিঙ্গারপ্রিন্ট লগইন বন্ধ করা হয়েছে।"
+                                    : "Fingerprint Login disabled.",
+                                );
+                              }}
+                              className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-sm text-muted-foreground hover:bg-accent transition-colors"
+                            >
+                              <Fingerprint className="h-4 w-4" />
+                              <span className="flex-1 text-left">
+                                {lang === "bn" ? "ফিঙ্গারপ্রিন্ট বন্ধ করুন" : "Disable Fingerprint"}
+                              </span>
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setUserMenuOpen(false);
+                              const res = await enableBiometricLogin(lang);
+                              if (res.enrolled) {
+                                toast.success(
+                                  lang === "bn"
+                                    ? "ফিঙ্গারপ্রিন্ট লগইন চালু হয়েছে!"
+                                    : "Fingerprint Login enabled!",
+                                );
+                              } else if (!res.cancelled) {
+                                toast.error(res.message || "Could not enable Fingerprint Login.");
+                              }
+                            }}
+                            className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-sm text-foreground hover:bg-accent transition-colors"
+                          >
+                            <Fingerprint className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                            <span className="flex-1 text-left">
+                              {lang === "bn" ? "ফিঙ্গারপ্রিন্ট লগইন চালু করুন" : "Enable Fingerprint Login"}
+                            </span>
+                          </button>
+                        )}
+                      </>
+                    )}
                     <button
                       onClick={async () => {
                         setUserMenuOpen(false);
