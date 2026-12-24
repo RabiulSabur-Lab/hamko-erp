@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.22",
-  "versionCode": 142,
+  "version": "1.2.23",
+  "versionCode": 143,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• Performance improvements, real-time cloud sync & mobile ERP enhancements",
+  "releaseNotes": "• fix(auth): sync remembered account and biometric identifier on phone updates (a5573e0)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-24T08:19:43.453Z"
+  "releasedAt": "2026-12-24T08:29:49.502Z"
 }
