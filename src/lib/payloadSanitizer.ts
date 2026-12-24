@@ -1,3 +1,5 @@
+import { normalizePhoneNumber } from "./phone";
+
 /**
  * Schema Resilience & Database Payload Sanitizer
  *
@@ -885,6 +887,9 @@ export function sanitizeUserPayload<T extends Record<string, any>>(raw: T, isIns
   const sanitized = sanitizePayload("users", raw, { generateIdIfMissing: isInsert });
   if (sanitized.email) {
     sanitized.email = String(sanitized.email).trim().toLowerCase();
+  }
+  if (sanitized.phone !== undefined) {
+    sanitized.phone = normalizePhoneNumber(sanitized.phone) || null;
   }
   if (isInsert && !sanitized.full_name) {
     const fallbackName = String(raw?.full_name || raw?.fullName || raw?.name || "").trim();

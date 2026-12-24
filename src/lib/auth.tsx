@@ -11,6 +11,7 @@ import {
   type Role,
 } from "./supabase";
 import { withQueryTimeout, classifySupabaseError, type ClassifiedSupabaseError } from "./supabaseQuery";
+import { parseLoginIdentifier, normalizePhoneNumber } from "./phone";
 import {
   getStoredUsers,
   saveStoredUsers,
@@ -200,7 +201,7 @@ interface AuthContextValue {
   isDemo: boolean;
   biometricStatus: BiometricAuthStatus;
   shouldOfferBiometricEnroll: boolean;
-  signIn: (email: string, password: string) => Promise<{ error: string | null }>;
+  signIn: (identifier: string, password: string) => Promise<{ error: string | null; retryAfterSeconds?: number }>;
   signInWithBiometric: (lang?: string) => Promise<{ error: string | null; cancelled?: boolean }>;
   enableBiometricLogin: (lang?: string) => Promise<{ enrolled: boolean; cancelled?: boolean; message?: string }>;
   disableBiometricLogin: () => Promise<void>;
@@ -1210,8 +1211,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             const loadedProf = profileRef.current;
             saveRememberedAccount({
               identifier: verified.user.email,
+              email: loadedProf?.email || verified.user.email,
+              phone: loadedProf?.phone,
               displayName: loadedProf?.full_name || verified.user.email.split("@")[0],
               roleName: loadedProf?.role_name,
+              preserveExistingIdentifier: true,
             });
           }
         } else {
@@ -1342,11 +1346,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, [verifySession, loadProfile, updateSessionStable, updateProfileStable]);
 
-  const signIn = useCallback(async (email: string, password: string) => {
-    const cleanEmail = email.trim().toLowerCase();
+  const signIn = useCallback(async (identifier: string, password: string): Promise<{ error: string | null; retryAfterSeconds?: number }> => {
+    const parsedId = parseLoginIdentifier(identifier);
     const cleanPassword = password.trim();
 
-    if (isDisabledDemoEmail(cleanEmail)) {
+    if (parsedId.type === "invalid" || !cleanPassword) {
+      return { error: "Invalid login credentials" };
+    }
+
+    if (parsedId.type === "email" && isDisabledDemoEmail(parsedId.normalized)) {
       return { error: "Legacy demo accounts have been disabled. Please sign in with your authorized ERP account." };
     }
 
@@ -1361,47 +1369,129 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     purgeLegacyLocalCredentials();
 
     try {
-      const { data, error } = await withQueryTimeout(
-        supabase.auth.signInWithPassword({
-          email: cleanEmail,
-          password: cleanPassword,
-        }),
-        10000,
-        "Sign in",
-      );
+      let authSession: Session | null = null;
 
-      if (error) {
-        const classified = classifySupabaseError(error);
-        if (classified.kind === "cors_or_network" || classified.kind === "offline" || classified.kind === "timeout") {
-          return { error: classified.userMessage };
+      if (parsedId.type === "email") {
+        const { data, error } = await withQueryTimeout(
+          supabase.auth.signInWithPassword({
+            email: parsedId.normalized,
+            password: cleanPassword,
+          }),
+          10000,
+          "Sign in",
+        );
+
+        if (error) {
+          const classified = classifySupabaseError(error);
+          if (classified.kind === "cors_or_network" || classified.kind === "offline" || classified.kind === "timeout") {
+            return { error: classified.userMessage };
+          }
+          return { error: error.message };
         }
-        return { error: error.message };
+        authSession = data.session ?? null;
+      } else {
+        // Phone login: clear any stale cached user JWT first so Edge Function call uses clean anon key,
+        // then resolve phone -> email & authenticate server-side with persistent rate limiting
+        // (zero unauthenticated SELECT on public.users and zero email/phone enumeration).
+        syncCachedAccessToken(null);
+
+        const { data: edgeData, error: edgeError } = await withQueryTimeout(
+          supabase.functions.invoke("auth-phone-login", {
+            body: {
+              phone: parsedId.normalized,
+              password: cleanPassword,
+            },
+          }),
+          12000,
+          "Phone sign in",
+        );
+
+        if (edgeError) {
+          const ctx = (edgeError as any)?.context;
+          const status = Number(ctx?.status || (edgeError as any)?.status || 0);
+          let serverMsg = "";
+          let retryAfterSeconds: number | undefined;
+          if (ctx && typeof ctx.json === "function") {
+            try {
+              const parsedBody = await ctx.clone().json();
+              if (parsedBody?.error) serverMsg = String(parsedBody.error);
+              const retryVal = Number(parsedBody?.retryAfterSeconds);
+              if (Number.isFinite(retryVal) && retryVal > 0) {
+                retryAfterSeconds = Math.ceil(retryVal);
+              }
+            } catch {
+              // ignore non-JSON body
+            }
+          }
+
+          if (status === 429) {
+            return {
+              error:
+                serverMsg ||
+                "Too many failed sign-in attempts. Please wait before trying again.",
+              retryAfterSeconds: retryAfterSeconds ?? 60,
+            };
+          }
+          if (status === 401 || status === 400) {
+            return { error: "Invalid login credentials" };
+          }
+
+          const classified = classifySupabaseError(edgeError);
+          if (classified.kind === "cors_or_network" || classified.kind === "offline" || classified.kind === "timeout") {
+            return { error: classified.userMessage };
+          }
+          return { error: serverMsg || "Invalid login credentials" };
+        }
+
+        const accessToken = String(edgeData?.session?.access_token || "").trim();
+        const refreshToken = String(edgeData?.session?.refresh_token || "").trim();
+        if (!edgeData?.success || !accessToken || !refreshToken) {
+          return { error: "Invalid login credentials" };
+        }
+
+        const { data: sessData, error: sessError } = await withQueryTimeout(
+          supabase.auth.setSession({
+            access_token: accessToken,
+            refresh_token: refreshToken,
+          }),
+          10000,
+          "Phone session activation",
+        );
+
+        if (sessError || !sessData?.session) {
+          const classified = classifySupabaseError(sessError || new Error("Session activation failed"));
+          if (classified.kind === "cors_or_network" || classified.kind === "offline" || classified.kind === "timeout") {
+            return { error: classified.userMessage };
+          }
+          return { error: sessError?.message || "Invalid login credentials" };
+        }
+        authSession = sessData.session;
       }
 
-      if (data.session) {
+      if (authSession) {
         const prevRemembered = getRememberedAccount();
         const switchedAccount =
           Boolean(prevRemembered?.biometricUserId) &&
-          prevRemembered?.biometricUserId !== data.session.user.id;
+          prevRemembered?.biometricUserId !== authSession.user.id;
         if (switchedAccount) {
           // Different user logged in on this device -> wipe prior user's biometric keystore binding
           await clearBiometricBinding(true);
         }
 
-        syncCachedAccessToken(data.session.access_token, data.session.expires_at);
-        lastServerVerifiedToken = data.session.access_token;
-        lastServerVerifiedUser = data.session.user;
+        syncCachedAccessToken(authSession.access_token, authSession.expires_at);
+        lastServerVerifiedToken = authSession.access_token;
+        lastServerVerifiedUser = authSession.user;
         lastServerVerifiedAtMs = Date.now();
         clearExplicitSignOut();
         markBiometricRuntimeUnlocked();
-        updateSessionStable(data.session);
+        updateSessionStable(authSession);
         setSessionVerified(true);
         setAuthError(null);
-        const profileOk = await loadProfile(data.session.user.id, data.session.user, true).catch((err) => {
+        const profileOk = await loadProfile(authSession.user.id, authSession.user, true).catch((err) => {
           console.warn("Post-login profile load notice:", err);
           return false;
         });
-        if (!profileOk && !doesProfileMatchAuthUser(profileRef.current, data.session.user)) {
+        if (!profileOk && !doesProfileMatchAuthUser(profileRef.current, authSession.user)) {
           return {
             error:
               lastRevokeReasonRef.current ||
@@ -1409,11 +1499,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           };
         }
 
-        // Save ONLY non-sensitive identifier + display name/role hint (NEVER raw passwords)
+        // Save ONLY non-sensitive identifier (preserving email or phone used to log in) + display hints (NEVER raw passwords)
         const activeProf = profileRef.current;
+        const resolvedEmail = normalizeEmail(activeProf?.email || authSession.user.email || (parsedId.type === "email" ? parsedId.normalized : ""));
+        const resolvedPhone = normalizePhoneNumber(activeProf?.phone || (parsedId.type === "phone" ? parsedId.normalized : ""));
         saveRememberedAccount({
-          identifier: cleanEmail,
-          displayName: activeProf?.full_name || data.session.user.email?.split("@")[0] || "User",
+          identifier: parsedId.normalized,
+          email: resolvedEmail || null,
+          phone: resolvedPhone || null,
+          displayName: activeProf?.full_name || (resolvedEmail ? resolvedEmail.split("@")[0] : parsedId.normalized) || "User",
           roleName: activeProf?.role_name,
         });
 
@@ -1424,10 +1518,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             bioCap.available &&
             bioCap.hasSecret &&
             !switchedAccount &&
-            getRememberedAccount()?.biometricUserId === data.session.user.id,
+            getRememberedAccount()?.biometricUserId === authSession.user.id,
         );
-        if (enrolledForThisUser && data.session.refresh_token) {
-          await rotateBiometricRefreshToken(data.session);
+        if (enrolledForThisUser && authSession.refresh_token) {
+          await rotateBiometricRefreshToken(authSession);
         }
         setBiometricStatus({
           isNative: bioCap.isNative,
@@ -1439,7 +1533,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           bioCap.isNative &&
           bioCap.available &&
           !enrolledForThisUser &&
-          !isBiometricEnrollPromptDismissed(data.session.user.id)
+          !isBiometricEnrollPromptDismissed(authSession.user.id)
         ) {
           setShouldOfferBiometricEnroll(true);
         } else {
@@ -1591,10 +1685,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const activeProf = profileRef.current;
         saveRememberedAccount({
           identifier: restoredSession.user.email || email,
+          email: activeProf?.email || restoredSession.user.email || email,
+          phone: activeProf?.phone,
           displayName: activeProf?.full_name || email.split("@")[0] || "User",
           roleName: activeProf?.role_name,
           biometricEnrolled: true,
           biometricUserId: restoredSession.user.id,
+          preserveExistingIdentifier: true,
         });
         setBiometricStatus((prev) => ({ ...prev, enrolled: true, locked: false }));
         setShouldOfferBiometricEnroll(false);
@@ -1623,6 +1720,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         refreshToken: activeSess.refresh_token,
         userId: activeSess.user.id,
         email: activeSess.user.email,
+        phone: activeProf?.phone,
         displayName: activeProf?.full_name,
         roleName: activeProf?.role_name,
         lang,

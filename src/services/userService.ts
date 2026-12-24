@@ -1,6 +1,7 @@
 import { supabase, createSecondaryAuthClient } from "@/lib/supabase";
 import { withQueryTimeout } from "@/lib/supabaseQuery";
 import { sanitizeUserPayload, executeWithSchemaResilience } from "@/lib/payloadSanitizer";
+import { normalizePhoneNumber } from "@/lib/phone";
 import {
   STORAGE_KEYS,
   getLocalData,
@@ -503,12 +504,17 @@ export function normalizeManagedUserRecord(raw: any): ManagedUser | null {
     String(raw.full_name || raw.fullName || raw.name || "").trim() ||
     (rawEmail ? rawEmail.split("@")[0] : "User");
 
+  const normalizedPhone =
+    raw.phone !== undefined && raw.phone !== null
+      ? normalizePhoneNumber(raw.phone) || null
+      : null;
+
   const cleaned = sanitizeManagedUser({
     ...raw,
     id: resolvedId,
     email: rawEmail,
     full_name: fullName,
-    phone: raw.phone !== undefined ? raw.phone : null,
+    phone: normalizedPhone,
     role: normalizedRole,
     role_name: normalizedRoleName,
     is_active: raw.is_active !== false,
@@ -517,6 +523,26 @@ export function normalizeManagedUserRecord(raw: any): ManagedUser | null {
   }) as ManagedUser;
 
   return cleaned;
+}
+
+/**
+ * Checks whether another active ERP user already owns the given normalized phone number.
+ */
+export function findConflictingActiveUserByPhone(
+  rawPhone: string | null | undefined,
+  excludeUserId?: string | null,
+  usersList?: ManagedUser[],
+): ManagedUser | undefined {
+  const norm = normalizePhoneNumber(rawPhone);
+  if (!norm) return undefined;
+  const list = usersList && usersList.length > 0 ? usersList : getStoredUsers();
+  const exclude = excludeUserId ? String(excludeUserId).trim() : "";
+  return list.find((u) => {
+    if (!u || u.is_active === false) return false;
+    if (exclude && String(u.id).trim() === exclude) return false;
+    const uNorm = normalizePhoneNumber(u.phone);
+    return Boolean(uNorm && uNorm === norm);
+  });
 }
 
 /**
@@ -672,9 +698,18 @@ async function syncUserRecordToSupabase(user: ManagedUser, isInsert = false): Pr
       return { synced: true };
     }
 
-    // If unique email constraint (23505) triggered, retry conflict resolution on email
+    // Distinguish phone uniqueness violations from email conflicts before attempting email upsert fallback
     const errCode = String(error.code || "");
     const errMsg = String(error.message || "").toLowerCase();
+    if (
+      errCode === "23505" &&
+      (errMsg.includes("idx_users_unique_active_phone") || errMsg.includes("phone"))
+    ) {
+      return {
+        synced: false,
+        error: new Error("Another active ERP user is already registered with this phone number."),
+      };
+    }
     if (errCode === "23505" || errMsg.includes("users_email_key") || errMsg.includes("duplicate key")) {
       const { error: emailUpsertErr } = await withQueryTimeout(
         executeWithSchemaResilience("users", cleanPayload, (p) =>
@@ -1033,12 +1068,22 @@ export async function updateManagedUser(
   let credentialsUpdated = false;
   let effectiveEmail = originalEmail || requestedEmail;
 
+  const normalizedPhone = normalizePhoneNumber(updates.phone) || null;
+  if (normalizedPhone && updates.is_active !== false) {
+    const conflict = findConflictingActiveUserByPhone(normalizedPhone, targetId);
+    if (conflict) {
+      throw new Error(
+        `Phone number ${normalizedPhone} is already assigned to active user "${conflict.full_name || conflict.email}".`,
+      );
+    }
+  }
+
   const edgeUpdateRes = await tryUpdateUserViaEdgeFunction({
     userId: targetId,
     authUserId: editingUser.auth_user_id || targetId,
     fullName: updates.fullName.trim(),
     email: requestedEmail || originalEmail,
-    phone: updates.phone ? updates.phone.trim() : null,
+    phone: normalizedPhone,
     role: canonicalRole,
     roleLabel,
     is_active: updates.is_active,
@@ -1162,7 +1207,7 @@ export async function updateManagedUser(
     id: targetId,
     email: effectiveEmail,
     full_name: updates.fullName.trim(),
-    phone: updates.phone ? updates.phone.trim() : null,
+    phone: normalizedPhone,
     role: canonicalRole,
     role_name: roleLabel,
     is_active: updates.is_active,
@@ -1783,10 +1828,19 @@ export async function createManagedUser(formData: {
 }): Promise<{ success: boolean; user: ManagedUser }> {
   const name = formData.fullName.trim();
   const email = formData.email.trim().toLowerCase();
-  const phone = formData.phone.trim();
+  const phone = normalizePhoneNumber(formData.phone);
   const password = formData.password.trim();
   const { role, role_name: roleLabel } = normalizeSystemRole(formData.role);
   const now = new Date().toISOString();
+
+  if (phone && formData.is_active !== false) {
+    const conflict = findConflictingActiveUserByPhone(phone);
+    if (conflict) {
+      throw new Error(
+        `Phone number ${phone} is already assigned to active user "${conflict.full_name || conflict.email}".`,
+      );
+    }
+  }
 
   // If this email was previously deleted/tombstoned, untombstone it
   removeDeletedId(STORAGE_KEYS.DELETED_USERS, email);

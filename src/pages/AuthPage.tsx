@@ -4,6 +4,12 @@ import { Capacitor } from "@capacitor/core";
 import { useAuth, SESSION_EXPIRED_NOTICE_KEY } from "@/lib/auth";
 import { validatePasswordStrength } from "@/lib/utils";
 import {
+  parseLoginIdentifier,
+  doesLoginInputMatchRemembered,
+  formatPhoneToE164,
+  isPhoneLoginIdentifier,
+} from "@/lib/phone";
+import {
   getRememberedAccount,
   didJustExplicitlySignOut,
   clearExplicitSignOut,
@@ -87,8 +93,8 @@ function sanitizeLoginErrorMessage(rawError: string, lang: string): string {
     return rawError;
   }
   return lang === "bn"
-    ? "ইমেইল অথবা পাসওয়ার্ড সঠিক নয়। অনুগ্রহ করে আবার চেষ্টা করুন।"
-    : "Invalid email or password. Please check your credentials and try again.";
+    ? "ইমেইল/ফোন নম্বর অথবা পাসওয়ার্ড সঠিক নয়। অনুগ্রহ করে আবার চেষ্টা করুন।"
+    : "Invalid email/phone or password. Please check your credentials and try again.";
 }
 
 const toBengaliNumerals = (num: number | string) =>
@@ -103,12 +109,12 @@ export function AuthPage() {
   const [rememberedAccount, setRememberedAccount] = useState<RememberedAccountHint | null>(() =>
     getRememberedAccount(),
   );
-  const [email, setEmail] = useState(() => getRememberedAccount()?.identifier || "");
+  const [identifier, setIdentifier] = useState(() => getRememberedAccount()?.identifier || "");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [biometricLoading, setBiometricLoading] = useState(false);
   const [biometricNotice, setBiometricNotice] = useState<string | null>(null);
-  const emailInputRef = useRef<HTMLInputElement | null>(null);
+  const identifierInputRef = useRef<HTMLInputElement | null>(null);
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
   const biometricInFlightRef = useRef(false);
   const lastPromptSettledAtRef = useRef(0);
@@ -139,7 +145,7 @@ export function AuthPage() {
       biometricStatus.available &&
       biometricStatus.enrolled &&
       rememberedAccount?.biometricEnrolled &&
-      email.trim().toLowerCase() === rememberedAccount.identifier,
+      doesLoginInputMatchRemembered(identifier, rememberedAccount),
   );
   const canUseBiometricRef = useRef(canUseBiometricForCurrentInput);
   canUseBiometricRef.current = canUseBiometricForCurrentInput;
@@ -270,14 +276,14 @@ export function AuthPage() {
     await forgetDeviceAndClear();
     setRememberedAccount(null);
     setBiometricNotice(null);
-    setEmail("");
+    setIdentifier("");
     setPassword("");
     toast.info(
       lang === "bn"
         ? "ডিভাইস থেকে অ্যাকাউন্ট ও ফিঙ্গারপ্রিন্ট মুছে ফেলা হয়েছে।"
         : "Device forgotten and saved account cleared.",
     );
-    setTimeout(() => emailInputRef.current?.focus(), 50);
+    setTimeout(() => identifierInputRef.current?.focus(), 50);
   };
 
   useEffect(() => {
@@ -339,22 +345,40 @@ export function AuthPage() {
       );
       return;
     }
-    const cleanEmail = email.trim();
+    const cleanIdentifier = identifier.trim();
     const cleanPass = password.trim();
-    if (!cleanEmail || !cleanPass) {
-      toast.error(lang === "bn" ? "অনুগ্রহ করে ইমেইল ও পাসওয়ার্ড প্রদান করুন" : "Please enter your email and password");
+    if (!cleanIdentifier || !cleanPass) {
+      toast.error(
+        lang === "bn"
+          ? "অনুগ্রহ করে ইমেইল/ফোন নম্বর ও পাসওয়ার্ড প্রদান করুন"
+          : "Please enter your email or phone number and password",
+      );
+      return;
+    }
+    const parsedId = parseLoginIdentifier(cleanIdentifier);
+    if (parsedId.type === "invalid") {
+      toast.error(
+        lang === "bn"
+          ? "অনুগ্রহ করে সঠিক ইমেইল অথবা মোবাইল নম্বর প্রদান করুন।"
+          : "Please enter a valid email address or mobile phone number.",
+      );
       return;
     }
     setLoading(true);
     try {
-      const { error } = await signIn(cleanEmail, cleanPass);
+      const { error, retryAfterSeconds } = await signIn(cleanIdentifier, cleanPass);
       if (error) {
         // [AUTH-10] Rate-limit repeated failed logins and avoid leaking account existence
         const prevRate = readLoginRateState();
         const nextFailures = prevRate.failures + 1;
         let lockSeconds = 0;
-        if (nextFailures >= 8) lockSeconds = 60;
-        else if (nextFailures >= 5) lockSeconds = 30;
+        if (retryAfterSeconds && retryAfterSeconds > 0) {
+          lockSeconds = retryAfterSeconds;
+        } else if (nextFailures >= 8) {
+          lockSeconds = 60;
+        } else if (nextFailures >= 5) {
+          lockSeconds = 30;
+        }
         writeLoginRateState({
           failures: nextFailures,
           lockedUntilMs: lockSeconds > 0 ? Date.now() + lockSeconds * 1000 : 0,
@@ -419,13 +443,7 @@ export function AuthPage() {
   };
 
   // Format phone to E.164 standard (e.g. +88017XXXXXXXX)
-  const formatPhone = (raw: string) => {
-    const cleaned = raw.replace(/[\s-]/g, "");
-    if (cleaned.startsWith("+")) return cleaned;
-    if (cleaned.startsWith("880")) return `+${cleaned}`;
-    if (cleaned.startsWith("0")) return `+88${cleaned}`;
-    return `+880${cleaned}`;
-  };
+  const formatPhone = (raw: string) => formatPhoneToE164(raw);
 
   // Handle Tab B: Send SMS OTP (SEC-05: strict server verification, never advance on error)
   const handleSendSmsOtp = async (e?: React.FormEvent) => {
@@ -547,7 +565,16 @@ export function AuthPage() {
   };
 
   const handleOpenRecovery = () => {
-    setEmailResetInput(email || "");
+    const trimmed = identifier.trim();
+    if (isPhoneLoginIdentifier(trimmed)) {
+      setSmsPhoneInput(trimmed);
+      setEmailResetInput(rememberedAccount?.email || "");
+      setRecoveryTab("sms");
+    } else {
+      setEmailResetInput(trimmed.includes("@") ? trimmed : rememberedAccount?.email || "");
+      setSmsPhoneInput(rememberedAccount?.phone || "");
+      setRecoveryTab("email");
+    }
     setEmailSentSuccess(false);
     setSmsStep("phone");
     setOtpCode("");
@@ -762,15 +789,19 @@ export function AuthPage() {
 
             <form onSubmit={handleSubmit} className="space-y-3.5">
               <div className="space-y-1.5">
-                <Label htmlFor="email">{t("email")}</Label>
+                <Label htmlFor="login-identifier">{t("emailOrPhone")}</Label>
                 <Input
-                  ref={emailInputRef}
-                  id="email"
-                  type="email"
-                  placeholder="name@company.com"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  autoComplete="email"
+                  ref={identifierInputRef}
+                  id="login-identifier"
+                  type="text"
+                  inputMode="text"
+                  placeholder={t("emailOrPhonePlaceholder")}
+                  value={identifier}
+                  onChange={(e) => setIdentifier(e.target.value)}
+                  autoComplete="username"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                   required
                 />
               </div>

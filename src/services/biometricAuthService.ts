@@ -1,6 +1,7 @@
 import { Capacitor, registerPlugin } from "@capacitor/core";
 import { initials } from "@/lib/utils";
 import { sanitizeTextInput } from "@/lib/payloadSanitizer";
+import { isPhoneLoginIdentifier, normalizePhoneNumber } from "@/lib/phone";
 
 interface BiometricAuthNativePlugin {
   isAvailable(): Promise<{
@@ -49,6 +50,8 @@ const BiometricAuth = registerPlugin<BiometricAuthNativePlugin>("BiometricAuth")
  */
 export interface RememberedAccountHint {
   identifier: string;
+  email?: string | null;
+  phone?: string | null;
   displayName: string;
   roleName?: string;
   avatarInitials: string;
@@ -94,15 +97,24 @@ export function getRememberedAccount(): RememberedAccountHint | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") return null;
-    const identifier = sanitizeTextInput(parsed.identifier, { maxLength: 254 }).toLowerCase();
+    const rawIdentifier = sanitizeTextInput(parsed.identifier, { maxLength: 254 });
+    const identifier = isPhoneLoginIdentifier(rawIdentifier)
+      ? normalizePhoneNumber(rawIdentifier)
+      : rawIdentifier.toLowerCase();
     if (!identifier) return null;
+    const rawEmail = sanitizeTextInput(parsed.email, { maxLength: 254 }).toLowerCase();
+    const email = rawEmail && rawEmail.includes("@") ? rawEmail : identifier.includes("@") ? identifier : null;
+    const rawPhone = normalizePhoneNumber(parsed.phone);
+    const phone = rawPhone || (!identifier.includes("@") ? identifier : null);
     const displayName =
       sanitizeTextInput(parsed.displayName, { maxLength: 120 }) ||
-      identifier.split("@")[0] ||
+      (email ? email.split("@")[0] : identifier) ||
       "User";
     const roleName = sanitizeTextInput(parsed.roleName, { maxLength: 60 }) || undefined;
     return {
       identifier,
+      email,
+      phone,
       displayName,
       roleName,
       avatarInitials: initials(displayName) || "U",
@@ -123,40 +135,74 @@ export function getRememberedAccount(): RememberedAccountHint | null {
  */
 export function saveRememberedAccount(input: {
   identifier: string;
+  email?: string | null;
+  phone?: string | null;
   displayName?: string | null;
   roleName?: string | null;
   biometricEnrolled?: boolean;
   biometricUserId?: string | null;
+  preserveExistingIdentifier?: boolean;
 }): RememberedAccountHint | null {
   if (typeof window === "undefined") return null;
-  const identifier = sanitizeTextInput(input.identifier, { maxLength: 254 }).toLowerCase();
-  if (!identifier) return null;
+  const rawInputIdentifier = sanitizeTextInput(input.identifier, { maxLength: 254 });
+  const normalizedInputIdentifier = isPhoneLoginIdentifier(rawInputIdentifier)
+    ? normalizePhoneNumber(rawInputIdentifier)
+    : rawInputIdentifier.toLowerCase();
+  if (!normalizedInputIdentifier) return null;
+
+  const inputEmailClean = sanitizeTextInput(input.email, { maxLength: 254 }).toLowerCase();
+  const resolvedInputEmail =
+    inputEmailClean && inputEmailClean.includes("@")
+      ? inputEmailClean
+      : normalizedInputIdentifier.includes("@")
+        ? normalizedInputIdentifier
+        : null;
+  const resolvedInputPhone =
+    normalizePhoneNumber(input.phone) ||
+    (!normalizedInputIdentifier.includes("@") ? normalizedInputIdentifier : null);
 
   const existing = getRememberedAccount();
-  const sameIdentifier = existing && existing.identifier === identifier;
+  const sameIdentifier = Boolean(
+    existing &&
+      (existing.identifier === normalizedInputIdentifier ||
+        (resolvedInputEmail && existing.email && existing.email === resolvedInputEmail) ||
+        (resolvedInputPhone && existing.phone && existing.phone === resolvedInputPhone) ||
+        (input.biometricUserId && existing.biometricUserId && existing.biometricUserId === input.biometricUserId)),
+  );
+
+  // Preserve the user's preferred login identifier (email OR phone) when refreshing session / biometrics
+  const finalIdentifier =
+    input.preserveExistingIdentifier && sameIdentifier && existing?.identifier
+      ? existing.identifier
+      : normalizedInputIdentifier;
+  const finalEmail = resolvedInputEmail || (sameIdentifier ? existing?.email ?? null : null);
+  const finalPhone = resolvedInputPhone || (sameIdentifier ? existing?.phone ?? null : null);
+
   const displayName =
     sanitizeTextInput(input.displayName, { maxLength: 120 }) ||
-    (sameIdentifier ? existing.displayName : "") ||
-    identifier.split("@")[0] ||
+    (sameIdentifier ? existing?.displayName : "") ||
+    (finalEmail ? finalEmail.split("@")[0] : finalIdentifier) ||
     "User";
   const roleName =
     sanitizeTextInput(input.roleName, { maxLength: 60 }) ||
-    (sameIdentifier ? existing.roleName : undefined);
+    (sameIdentifier ? existing?.roleName : undefined);
 
   const hint: RememberedAccountHint = {
-    identifier,
+    identifier: finalIdentifier,
+    email: finalEmail,
+    phone: finalPhone,
     displayName,
     roleName,
     avatarInitials: initials(displayName) || "U",
     biometricEnrolled:
       input.biometricEnrolled !== undefined
         ? Boolean(input.biometricEnrolled)
-        : Boolean(sameIdentifier && existing.biometricEnrolled),
+        : Boolean(sameIdentifier && existing?.biometricEnrolled),
     biometricUserId:
       input.biometricUserId !== undefined
         ? input.biometricUserId
         : sameIdentifier
-          ? existing.biometricUserId ?? null
+          ? existing?.biometricUserId ?? null
           : null,
     updatedAt: Date.now(),
   };
@@ -174,10 +220,13 @@ export function setRememberedBiometricStatus(enrolled: boolean, userId?: string 
   if (!existing) return;
   saveRememberedAccount({
     identifier: existing.identifier,
+    email: existing.email,
+    phone: existing.phone,
     displayName: existing.displayName,
     roleName: existing.roleName,
     biometricEnrolled: enrolled,
     biometricUserId: enrolled ? (userId ?? existing.biometricUserId ?? null) : null,
+    preserveExistingIdentifier: true,
   });
 }
 
@@ -310,6 +359,7 @@ export async function enrollBiometricSession(params: {
   refreshToken: string;
   userId: string;
   email: string;
+  phone?: string | null;
   displayName?: string | null;
   roleName?: string | null;
   lang?: string;
@@ -345,10 +395,13 @@ export async function enrollBiometricSession(params: {
     if (res?.enrolled) {
       saveRememberedAccount({
         identifier: cleanEmail,
+        email: cleanEmail,
+        phone: params.phone,
         displayName: params.displayName,
         roleName: params.roleName,
         biometricEnrolled: true,
         biometricUserId: cleanUid,
+        preserveExistingIdentifier: true,
       });
       clearBiometricEnrollPromptDismissal(cleanUid);
       markBiometricRuntimeUnlocked();
@@ -388,7 +441,7 @@ export async function rotateBiometricRefreshToken(session: {
   const payload: BiometricVaultPayload = {
     refreshToken: session.refresh_token,
     userId: session.user.id,
-    email: sanitizeTextInput(session.user.email || remembered.identifier, { maxLength: 254 }).toLowerCase(),
+    email: sanitizeTextInput(session.user.email || remembered.email || remembered.identifier, { maxLength: 254 }).toLowerCase(),
     enrolledAt: Date.now(),
   };
 

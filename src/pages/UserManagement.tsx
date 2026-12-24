@@ -36,6 +36,7 @@ import { useAuth } from "@/lib/auth";
 import { useI18n } from "@/lib/i18n";
 import { validatePasswordStrength } from "@/lib/utils";
 import { sanitizeTextInput, sanitizePhoneInput } from "@/lib/payloadSanitizer";
+import { normalizePhoneNumber } from "@/lib/phone";
 import { useAutoSync } from "@/hooks/useAutoSync";
 import { exportAllLocalData } from "@/utils/cloudSync";
 import {
@@ -50,6 +51,7 @@ import {
   updateManagedUser,
   deleteManagedUser,
   createManagedUser,
+  findConflictingActiveUserByPhone,
   parseAuthRateLimitSeconds,
   isHourlyEmailRateLimit,
 } from "@/services/userService";
@@ -431,7 +433,8 @@ export function UserManagement() {
 
     const name = sanitizeTextInput(formData.fullName, { maxLength: 160 });
     const email = sanitizeTextInput(formData.email, { maxLength: 254 }).toLowerCase();
-    const phone = sanitizePhoneInput(formData.phone);
+    const rawPhone = sanitizePhoneInput(formData.phone);
+    const phone = normalizePhoneNumber(rawPhone);
     const password = formData.password.trim();
     const { role } = normalizeSystemRole(formData.role);
 
@@ -441,6 +444,10 @@ export function UserManagement() {
     }
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       toast.error("Please enter a valid email address.");
+      return;
+    }
+    if (rawPhone && phone.replace(/\D/g, "").length < 7) {
+      toast.error("Please enter a valid phone number (e.g. 017XXXXXXXX or +88017XXXXXXXX).");
       return;
     }
     const pwCheck = validatePasswordStrength(password);
@@ -453,6 +460,17 @@ export function UserManagement() {
     if (users.some((u) => (u.email || "").toLowerCase() === email)) {
       toast.error("A user with this email address already exists.");
       return;
+    }
+
+    // Enforce unique normalized phone among active users so phone login always resolves unambiguously
+    if (phone && formData.is_active) {
+      const phoneConflict = findConflictingActiveUserByPhone(phone, undefined, users);
+      if (phoneConflict) {
+        toast.error(
+          `Phone number ${phone} is already assigned to active user "${phoneConflict.full_name || phoneConflict.email}".`,
+        );
+        return;
+      }
     }
 
     creatingUserRef.current = true;
@@ -517,7 +535,8 @@ export function UserManagement() {
 
     const name = sanitizeTextInput(editForm.fullName, { maxLength: 160 });
     const email = sanitizeTextInput(editForm.email, { maxLength: 254 }).toLowerCase();
-    const phone = sanitizePhoneInput(editForm.phone);
+    const rawPhone = sanitizePhoneInput(editForm.phone);
+    const phone = normalizePhoneNumber(rawPhone);
     const newPassword = (editForm.newPassword || "").trim();
 
     if (!name) {
@@ -528,6 +547,11 @@ export function UserManagement() {
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       savingEditRef.current = false;
       toast.error("Please enter a valid email address.");
+      return;
+    }
+    if (rawPhone && phone.replace(/\D/g, "").length < 7) {
+      savingEditRef.current = false;
+      toast.error("Please enter a valid phone number (e.g. 017XXXXXXXX or +88017XXXXXXXX).");
       return;
     }
 
@@ -581,6 +605,18 @@ export function UserManagement() {
 
     const finalRole: SystemRole = isEditingSelf ? prevRole : requestedRole;
     const finalIsActive = isEditingSelf ? true : editForm.is_active;
+
+    // Enforce unique normalized phone among active users so phone login always resolves unambiguously
+    if (phone && finalIsActive) {
+      const phoneConflict = findConflictingActiveUserByPhone(phone, editingUser.id, users);
+      if (phoneConflict) {
+        savingEditRef.current = false;
+        toast.error(
+          `Phone number ${phone} is already assigned to active user "${phoneConflict.full_name || phoneConflict.email}".`,
+        );
+        return;
+      }
+    }
 
     setSavingEdit(true);
     mutationVersionRef.current += 1;
@@ -1376,12 +1412,15 @@ export function UserManagement() {
               <Input
                 id="user-phone"
                 type="tel"
-                placeholder="e.g. +880 1711-234567"
+                placeholder="e.g. 01711234567 or +880 1711-234567"
                 value={formData.phone}
                 onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
                 className="pl-9 h-9 text-xs"
               />
             </div>
+            <p className="text-[11px] text-muted-foreground">
+              Automatically normalized and usable as a login username (must be unique among active users).
+            </p>
           </div>
 
           {/* Password */}
@@ -1579,12 +1618,15 @@ export function UserManagement() {
                 <Input
                   id="edit-user-phone"
                   type="tel"
-                  placeholder="e.g. +880 1711-234567"
+                  placeholder="e.g. 01711234567 or +880 1711-234567"
                   value={editForm.phone}
                   onChange={(e) => setEditForm({ ...editForm, phone: e.target.value })}
                   className="pl-9 h-9 text-xs"
                 />
               </div>
+              <p className="text-[11px] text-muted-foreground">
+                Normalized automatically and usable interchangeably with email for sign-in (unique per active user).
+              </p>
             </div>
 
             {/* Role Dropdown: STRICTLY TWO ROLES */}

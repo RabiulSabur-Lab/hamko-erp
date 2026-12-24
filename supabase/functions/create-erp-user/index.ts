@@ -100,15 +100,64 @@ function sanitizeText(raw: unknown, maxLen = 160): string {
     .slice(0, maxLen);
 }
 
+function convertBengaliDigits(input: string): string {
+  return input.replace(/[০-৯]/g, (ch) => String(ch.charCodeAt(0) - 0x09e6));
+}
+
+/**
+ * Normalizes Bangladeshi mobile numbers (`017XXXXXXXX`, `88017XXXXXXXX`, `+88017XXXXXXXX`,
+ * `0088017XXXXXXXX`, spaces/dashes, Bengali digits) to canonical 11-digit `01XXXXXXXXX`,
+ * matching `public.normalize_bd_phone(text)` identically.
+ */
 function sanitizePhone(raw: unknown): string | null {
-  const cleaned = String(raw ?? "")
+  const cleaned = convertBengaliDigits(String(raw ?? ""))
     .normalize("NFC")
-    .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200D\uFEFF]/g, "")
-    .replace(/[^0-9+\-\s()]/g, "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 40);
-  return cleaned || null;
+    .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\uFEFF]/g, "")
+    .trim();
+  if (!cleaned) return null;
+
+  const digits = cleaned.replace(/\D/g, "");
+  if (!digits) return null;
+
+  if (/^008801[3-9]\d{8}$/.test(digits)) return digits.slice(4);
+  if (/^8801[3-9]\d{8}$/.test(digits)) return digits.slice(2);
+  if (/^01[3-9]\d{8}$/.test(digits)) return digits;
+  if (/^1[3-9]\d{8}$/.test(digits)) return `0${digits}`;
+
+  const fallback = cleaned.startsWith("+") ? `+${digits}` : digits;
+  return fallback.slice(0, 40) || null;
+}
+
+/**
+ * Prevents assigning the same normalized phone number to two different active ERP users
+ * so phone-based login always resolves unambiguously.
+ */
+async function findActiveUserWithPhone(
+  client: ReturnType<typeof createClient>,
+  normalizedPhone: string | null,
+  excludeUserId?: string,
+): Promise<{ id: string; full_name?: string | null; email?: string | null } | null> {
+  if (!normalizedPhone) return null;
+  let query = client
+    .from("users")
+    .select("id, full_name, email, phone, is_active")
+    .not("phone", "is", null);
+
+  if (excludeUserId) {
+    query = query.neq("id", excludeUserId);
+  }
+
+  const { data } = await query;
+  if (!Array.isArray(data)) return null;
+
+  for (const row of data as any[]) {
+    if (row?.is_active === false) continue;
+    const rowNorm = sanitizePhone(row?.phone);
+    if (rowNorm && rowNorm === normalizedPhone) {
+      return { id: row.id, full_name: row.full_name, email: row.email };
+    }
+  }
+  return null;
 }
 
 /**
@@ -435,6 +484,21 @@ Deno.serve(async (req: Request) => {
         }
       }
 
+      if (phone && finalIsActive) {
+        const phoneOwner = await findActiveUserWithPhone(adminClient, phone, targetRow.id);
+        if (phoneOwner) {
+          return jsonResponse(
+            {
+              error: "Another active ERP user is already registered with this phone number.",
+              code: "PHONE_EXISTS",
+              actionHandled: true,
+            },
+            409,
+            corsHeaders,
+          );
+        }
+      }
+
       // Resolve target auth.users account
       const authUser = await findAuthUserByIdOrEmail(
         adminClient,
@@ -538,13 +602,18 @@ Deno.serve(async (req: Request) => {
             // Best-effort rollback
           }
         }
+        const isPhoneConflict =
+          dbUpdErr?.code === "23505" &&
+          String(dbUpdErr?.message || "").toLowerCase().includes("phone");
         return jsonResponse(
           {
-            error: `Failed to update ERP user profile: ${dbUpdErr?.message || "Unknown DB error"}`,
-            code: dbUpdErr?.code || "DB_UPDATE_FAILED",
+            error: isPhoneConflict
+              ? "Another active ERP user is already registered with this phone number."
+              : `Failed to update ERP user profile: ${dbUpdErr?.message || "Unknown DB error"}`,
+            code: isPhoneConflict ? "PHONE_EXISTS" : (dbUpdErr?.code || "DB_UPDATE_FAILED"),
             actionHandled: true,
           },
-          500,
+          isPhoneConflict ? 409 : 500,
           corsHeaders,
         );
       }
@@ -772,6 +841,20 @@ Deno.serve(async (req: Request) => {
       );
     }
 
+    if (phone && isActive) {
+      const phoneOwner = await findActiveUserWithPhone(adminClient, phone);
+      if (phoneOwner) {
+        return jsonResponse(
+          {
+            error: "Another active ERP user is already registered with this phone number.",
+            code: "PHONE_EXISTS",
+          },
+          409,
+          corsHeaders,
+        );
+      }
+    }
+
     // 5. Create Auth user via Admin API (email_confirm: true sends ZERO confirmation emails)
     let targetUserId: string | null = null;
     let createdNewAuthUser = false;
@@ -893,9 +976,17 @@ Deno.serve(async (req: Request) => {
           // Best-effort rollback
         }
       }
+      const isPhoneConflict =
+        insertErr?.code === "23505" &&
+        String(insertErr?.message || "").toLowerCase().includes("phone");
       return jsonResponse(
-        { error: `Failed to save ERP user profile: ${insertErr.message}`, code: insertErr.code || "DB_INSERT_FAILED" },
-        500,
+        {
+          error: isPhoneConflict
+            ? "Another active ERP user is already registered with this phone number."
+            : `Failed to save ERP user profile: ${insertErr.message}`,
+          code: isPhoneConflict ? "PHONE_EXISTS" : (insertErr.code || "DB_INSERT_FAILED"),
+        },
+        isPhoneConflict ? 409 : 500,
         corsHeaders,
       );
     }
