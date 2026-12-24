@@ -507,6 +507,20 @@ export function AppLayout({ children }: { children: ReactNode }) {
                       <LogOut className="h-4 w-4" />
                       {t("signOut")}
                     </button>
+                    {biometricStatus.isNative && biometricStatus.enrolled && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setUserMenuOpen(false);
+                          await signOut({ forgetDevice: true });
+                          navigate("/login");
+                        }}
+                        className="flex w-full items-center gap-2 rounded-md px-3 py-1.5 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-colors"
+                      >
+                        <LogOut className="h-3.5 w-3.5" />
+                        <span>{lang === "bn" ? "ডিভাইস ভুলুন ও সাইন আউট" : "Sign Out & Forget Device"}</span>
+                      </button>
+                    )}
                   </div>
                 </>
               )}
@@ -670,6 +684,20 @@ export function AppLayout({ children }: { children: ReactNode }) {
                       <LogOut className="h-4 w-4" />
                       {t("signOut")}
                     </button>
+                    {biometricStatus.isNative && biometricStatus.enrolled && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setUserMenuOpen(false);
+                          await signOut({ forgetDevice: true });
+                          navigate("/login");
+                        }}
+                        className="flex w-full items-center gap-2 rounded-md px-3 py-1.5 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-colors"
+                      >
+                        <LogOut className="h-3.5 w-3.5" />
+                        <span>{lang === "bn" ? "ডিভাইস ভুলুন ও সাইন আউট" : "Sign Out & Forget Device"}</span>
+                      </button>
+                    )}
                   </div>
                 </>
               )}

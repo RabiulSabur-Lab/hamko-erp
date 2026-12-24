@@ -1,10 +1,12 @@
 import { useState, useEffect, useRef, useCallback } from "react";
+import { App as CapacitorApp } from "@capacitor/app";
+import { Capacitor } from "@capacitor/core";
 import { useAuth, SESSION_EXPIRED_NOTICE_KEY } from "@/lib/auth";
 import { validatePasswordStrength } from "@/lib/utils";
 import {
   getRememberedAccount,
-  clearRememberedAccount,
   didJustExplicitlySignOut,
+  clearExplicitSignOut,
   type RememberedAccountHint,
 } from "@/services/biometricAuthService";
 import { useI18n } from "@/lib/i18n";
@@ -93,7 +95,7 @@ const toBengaliNumerals = (num: number | string) =>
   num.toString().replace(/\d/g, (d) => "০১২৩৪৫৬৭৮৯"[Number(d)]);
 
 export function AuthPage() {
-  const { signIn, signInWithBiometric, biometricStatus, disableBiometricLogin } = useAuth();
+  const { signIn, signInWithBiometric, biometricStatus, forgetDeviceAndClear } = useAuth();
   const { t, lang, setLang } = useI18n();
   const { theme, toggleTheme } = useTheme();
   const { path, navigate } = useRouter();
@@ -105,9 +107,14 @@ export function AuthPage() {
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [biometricLoading, setBiometricLoading] = useState(false);
+  const [biometricNotice, setBiometricNotice] = useState<string | null>(null);
   const emailInputRef = useRef<HTMLInputElement | null>(null);
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
+  const biometricInFlightRef = useRef(false);
+  const lastPromptSettledAtRef = useRef(0);
   const autoBiometricTriggeredRef = useRef(false);
+  const autoPromptSuppressedRef = useRef(false);
+  const wasBackgroundedAtRef = useRef(0);
   const [sessionExpiredNotice, setSessionExpiredNotice] = useState<string | null>(() => {
     if (typeof window === "undefined") return null;
     try {
@@ -134,64 +141,142 @@ export function AuthPage() {
       rememberedAccount?.biometricEnrolled &&
       email.trim().toLowerCase() === rememberedAccount.identifier,
   );
+  const canUseBiometricRef = useRef(canUseBiometricForCurrentInput);
+  canUseBiometricRef.current = canUseBiometricForCurrentInput;
+
+  // Pre-warm DashboardPage bundle while on the biometric lock screen so post-fingerprint navigation is near-instant
+  useEffect(() => {
+    if (!canUseBiometricForCurrentInput) return;
+    const id = setTimeout(() => {
+      void import("@/pages/DashboardPage").catch(() => null);
+    }, 100);
+    return () => clearTimeout(id);
+  }, [canUseBiometricForCurrentInput]);
 
   const handleBiometricSignIn = useCallback(
     async (isAutoPrompt = false) => {
-      if (loading || biometricLoading || loginCooldownSec > 0) return;
-      if (!canUseBiometricForCurrentInput) return;
+      if (loading || biometricLoading || biometricInFlightRef.current || loginCooldownSec > 0) return;
+      if (!canUseBiometricRef.current) return;
+      biometricInFlightRef.current = true;
       setBiometricLoading(true);
+      setBiometricNotice(null);
       try {
         const res = await signInWithBiometric(lang);
         if (res.cancelled) {
-          // Clean immediate fallback to the login form on user cancel
+          // Clean immediate fallback to credentials on cancel without error noise or re-prompt loops
           if (!isAutoPrompt) {
             passwordInputRef.current?.focus();
           }
           return;
         }
         if (res.error) {
+          // Suppress further auto-prompts on expired/revoked tokens to guarantee zero loops
+          autoPromptSuppressedRef.current = true;
           setRememberedAccount(getRememberedAccount());
+          setBiometricNotice(res.error);
           toast.error(res.error);
+          setTimeout(() => passwordInputRef.current?.focus(), 60);
           return;
         }
         writeLoginRateState({ failures: 0, lockedUntilMs: 0 });
         setSessionExpiredNotice(null);
+        setBiometricNotice(null);
         toast.success(lang === "bn" ? "ফিঙ্গারপ্রিন্ট লগইন সফল হয়েছে!" : "Signed in with Fingerprint!");
         navigate("/dashboard");
       } catch (err: any) {
+        autoPromptSuppressedRef.current = true;
         setRememberedAccount(getRememberedAccount());
+        const msg = err?.message || "Biometric login failed. Please sign in with your password.";
+        setBiometricNotice(msg);
         if (!isAutoPrompt) {
-          toast.error(err?.message || "Biometric login failed. Please sign in with your password.");
+          toast.error(msg);
         }
       } finally {
+        lastPromptSettledAtRef.current = Date.now();
+        biometricInFlightRef.current = false;
         setBiometricLoading(false);
       }
     },
-    [loading, biometricLoading, loginCooldownSec, canUseBiometricForCurrentInput, signInWithBiometric, lang, navigate],
+    [loading, biometricLoading, loginCooldownSec, signInWithBiometric, lang, navigate],
   );
+  const handleBiometricSignInRef = useRef(handleBiometricSignIn);
+  handleBiometricSignInRef.current = handleBiometricSignIn;
 
-  // Nagad-style one-shot automatic BiometricPrompt on app open (skipped right after explicit sign-out)
+  // 1. Auto-prompt native BiometricPrompt on cold launch once AuthPage mounts (no button tap needed; guarded against duplicates)
   useEffect(() => {
-    if (autoBiometricTriggeredRef.current) return;
+    if (autoBiometricTriggeredRef.current || autoPromptSuppressedRef.current) return;
     if (!canUseBiometricForCurrentInput) return;
     if (didJustExplicitlySignOut() || loginCooldownSec > 0) return;
 
     autoBiometricTriggeredRef.current = true;
     const timer = setTimeout(() => {
-      void handleBiometricSignIn(true);
-    }, 350);
+      void handleBiometricSignInRef.current(true);
+    }, 180);
     return () => clearTimeout(timer);
-  }, [canUseBiometricForCurrentInput, loginCooldownSec, handleBiometricSignIn]);
+  }, [canUseBiometricForCurrentInput, loginCooldownSec]);
 
-  const handleSwitchOrClearAccount = async () => {
+  // 2. Auto-prompt native BiometricPrompt on Android app resume from background (strictly ignoring BiometricPrompt dismissal bounce)
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let isMounted = true;
+    let stateHandle: { remove: () => Promise<void> } | null = null;
+
+    CapacitorApp.addListener("appStateChange", (state) => {
+      if (!isMounted) return;
+      if (!state.isActive) {
+        // Real transition to background: allow next foreground return to auto-prompt cleanly
+        if (!biometricInFlightRef.current) {
+          wasBackgroundedAtRef.current = Date.now();
+          clearExplicitSignOut();
+        }
+        return;
+      }
+
+      // App returned to foreground: trigger ONLY if genuinely backgrounded & outside prompt-dismissal cooldown
+      const backgroundedAt = wasBackgroundedAtRef.current;
+      wasBackgroundedAtRef.current = 0;
+      if (backgroundedAt <= 0) return;
+      if (Date.now() - lastPromptSettledAtRef.current < 2200) return;
+      if (biometricInFlightRef.current || autoPromptSuppressedRef.current) return;
+      if (!canUseBiometricRef.current) return;
+
+      setTimeout(() => {
+        if (isMounted && canUseBiometricRef.current && !biometricInFlightRef.current) {
+          void handleBiometricSignInRef.current(true);
+        }
+      }, 220);
+    })
+      .then((handle) => {
+        if (!isMounted) {
+          void handle.remove();
+          return;
+        }
+        stateHandle = handle;
+      })
+      .catch(() => null);
+
+    return () => {
+      isMounted = false;
+      if (stateHandle) {
+        void stateHandle.remove();
+      }
+    };
+  }, []);
+
+  const handleForgetOrSwitchAccount = async () => {
     if (loading || biometricLoading) return;
-    await clearRememberedAccount();
-    await disableBiometricLogin();
+    autoBiometricTriggeredRef.current = true;
+    autoPromptSuppressedRef.current = true;
+    await forgetDeviceAndClear();
     setRememberedAccount(null);
+    setBiometricNotice(null);
     setEmail("");
     setPassword("");
-    autoBiometricTriggeredRef.current = true;
-    toast.info(lang === "bn" ? "সংরক্ষিত অ্যাকাউন্ট মুছে ফেলা হয়েছে।" : "Remembered account cleared.");
+    toast.info(
+      lang === "bn"
+        ? "ডিভাইস থেকে অ্যাকাউন্ট ও ফিঙ্গারপ্রিন্ট মুছে ফেলা হয়েছে।"
+        : "Device forgotten and saved account cleared.",
+    );
     setTimeout(() => emailInputRef.current?.focus(), 50);
   };
 
@@ -524,200 +609,243 @@ export function AuthPage() {
         </div>
       </div>
 
-      {/* Right form panel — full screen on mobile, half-width on md+ */}
-      <div className="flex-1 flex items-center justify-center p-6 lg:p-12 bg-background min-h-screen md:min-h-0">
+      {/* Right form panel — crisp Nagad/bKash-grade mobile-first lock/login card, half-width on md+ */}
+      <div className="flex-1 flex items-center justify-center p-4 sm:p-6 lg:p-12 bg-gradient-to-b from-sky-50/70 via-background to-background dark:from-slate-950 dark:via-background dark:to-background md:bg-none min-h-screen md:min-h-0">
         <div className="w-full max-w-sm">
-          {/* Compact mobile-only header — logo + branding shown only on small screens */}
-          <div className="md:hidden mb-6 text-center">
-            <div className="inline-flex items-center justify-center bg-white p-2 rounded-xl shadow-sm mb-3 border border-border/40">
-              <img src="/Hamko.png" alt="Hamko" className="h-12 w-auto object-contain" />
-            </div>
-            <h1 className="text-lg font-bold text-foreground leading-tight">Hamko ERP</h1>
-            <p className="text-xs text-muted-foreground mt-0.5">
-              {lang === "bn" ? "হামকো কুকওয়্যার ডিস্ট্রিবিউশন ইআরপি" : "Hamko Cookware Distribution ERP"}
-            </p>
-          </div>
-          <div className="flex justify-between gap-2 mb-6">
-            <Button variant="ghost" size="sm" onClick={() => navigate("/")} className="gap-1.5">
+          <div className="flex justify-between gap-2 mb-4">
+            <Button variant="ghost" size="sm" onClick={() => navigate("/")} className="gap-1.5 h-8 px-2">
               <ArrowLeft className="h-4 w-4" /> {lang === "bn" ? "হোম" : "Home"}
             </Button>
-            <div className="flex gap-2">
-              <Button variant="ghost" size="icon" onClick={() => setLang(lang === "en" ? "bn" : "en")}>
+            <div className="flex gap-1.5">
+              <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => setLang(lang === "en" ? "bn" : "en")}>
                 <Globe className="h-4 w-4" />
               </Button>
-              <Button variant="ghost" size="icon" onClick={toggleTheme}>
+              <Button variant="ghost" size="icon" className="h-8 w-8" onClick={toggleTheme}>
                 {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
               </Button>
             </div>
           </div>
 
-          <div className="mb-6">
-            <h2 className="text-2xl font-bold">{t("welcome")}</h2>
-            <p className="text-sm text-muted-foreground mt-1">
-              {t("signInSubtitle")}
-            </p>
-          </div>
-
-          {sessionExpiredNotice && (
-            <div
-              role="alert"
-              className="mb-4 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200"
-            >
-              <p className="font-semibold">
-                {lang === "bn" ? "সেশনের মেয়াদ শেষ হয়েছে" : "Session Expired"}
-              </p>
-              <p className="mt-0.5 opacity-90">{sessionExpiredNotice}</p>
-            </div>
-          )}
-
-          {loginCooldownSec > 0 && (
-            <div
-              role="alert"
-              className="mb-4 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200"
-            >
-              {lang === "bn"
-                ? `নিরাপত্তার জন্য লগইন সাময়িকভাবে বিরতিতে আছে (${loginCooldownSec} সেকেন্ড বাকি)।`
-                : `Sign-in temporarily paused for security (${loginCooldownSec}s remaining).`}
-            </div>
-          )}
-
-          {/* Nagad-style Remembered Account Banner (non-sensitive display hint only; never stores passwords) */}
-          {rememberedAccount && (
-            <div className="mb-4 flex items-center gap-3 rounded-xl border border-primary/25 bg-primary/5 px-3.5 py-2.5 shadow-2xs">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-sky-500 to-blue-600 text-xs font-bold text-white shadow-xs">
-                {rememberedAccount.avatarInitials}
+          <div className="rounded-2xl border border-border/70 bg-card/95 p-5 shadow-lg backdrop-blur-sm md:rounded-none md:border-0 md:bg-transparent md:p-0 md:shadow-none">
+            {/* Compact mobile-only brand emblem */}
+            <div className="md:hidden mb-4 flex flex-col items-center text-center">
+              <div className="inline-flex items-center justify-center bg-white p-2 rounded-xl shadow-xs mb-2 border border-border/40">
+                <img src="/Hamko.png" alt="Hamko" className="h-10 w-auto object-contain" />
               </div>
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5">
-                  <p className="text-sm font-semibold text-foreground truncate">
-                    {rememberedAccount.displayName}
-                  </p>
-                  {rememberedAccount.roleName && (
-                    <span className="shrink-0 rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
-                      {rememberedAccount.roleName}
-                    </span>
-                  )}
-                </div>
-                <p className="text-[11px] text-muted-foreground truncate font-mono">
-                  {rememberedAccount.identifier}
+              <h1 className="text-base font-bold text-foreground leading-tight">Hamko ERP</h1>
+              <p className="text-[11px] text-muted-foreground mt-0.5">
+                {lang === "bn" ? "হামকো কুকওয়্যার ডিস্ট্রিবিউশন ইআরপি" : "Hamko Cookware Distribution ERP"}
+              </p>
+            </div>
+
+            {!rememberedAccount && (
+              <div className="mb-5">
+                <h2 className="text-2xl font-bold">{t("welcome")}</h2>
+                <p className="text-sm text-muted-foreground mt-1">
+                  {t("signInSubtitle")}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => void handleSwitchOrClearAccount()}
-                className="shrink-0 inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground transition-colors cursor-pointer"
-                title={lang === "bn" ? "অন্য অ্যাকাউন্ট ব্যবহার করুন" : "Switch Account / Clear"}
-              >
-                <UserX className="h-3.5 w-3.5" />
-                <span>{lang === "bn" ? "পরিবর্তন" : "Switch"}</span>
-              </button>
-            </div>
-          )}
+            )}
 
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <Label htmlFor="email">{t("email")}</Label>
-                {rememberedAccount && (
+            {(sessionExpiredNotice || biometricNotice) && (
+              <div
+                role="alert"
+                className="mb-4 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200"
+              >
+                <p className="font-semibold">
+                  {biometricNotice
+                    ? lang === "bn"
+                      ? "পাসওয়ার্ড দিয়ে লগইন করুন"
+                      : "Sign In With Password"
+                    : lang === "bn"
+                    ? "সেশনের মেয়াদ শেষ হয়েছে"
+                    : "Session Expired"}
+                </p>
+                <p className="mt-0.5 opacity-90">{biometricNotice || sessionExpiredNotice}</p>
+              </div>
+            )}
+
+            {loginCooldownSec > 0 && (
+              <div
+                role="alert"
+                className="mb-4 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200"
+              >
+                {lang === "bn"
+                  ? `নিরাপত্তার জন্য লগইন সাময়িকভাবে বিরতিতে আছে (${loginCooldownSec} সেকেন্ড বাকি)।`
+                  : `Sign-in temporarily paused for security (${loginCooldownSec}s remaining).`}
+              </div>
+            )}
+
+            {/* Nagad/bKash-style Remembered Account Badge (non-sensitive hint only; never stores passwords) */}
+            {rememberedAccount && (
+              <div className="mb-4 rounded-xl border border-primary/25 bg-gradient-to-br from-sky-500/8 via-primary/5 to-transparent p-3 shadow-2xs">
+                <div className="flex items-center gap-3">
+                  <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-sky-500 to-blue-600 text-sm font-bold text-white shadow-sm ring-2 ring-background">
+                    {rememberedAccount.avatarInitials}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <p className="text-sm font-bold text-foreground truncate">
+                        {rememberedAccount.displayName}
+                      </p>
+                      {rememberedAccount.roleName && (
+                        <span className="shrink-0 rounded-full bg-primary/12 px-2 py-0.5 text-[10px] font-semibold text-primary">
+                          {rememberedAccount.roleName}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-muted-foreground truncate font-mono mt-0.5">
+                      {rememberedAccount.identifier}
+                    </p>
+                  </div>
+                </div>
+                <div className="mt-2.5 pt-2 border-t border-border/50 flex items-center justify-between text-[11px]">
+                  <span className="text-muted-foreground">
+                    {canUseBiometricForCurrentInput
+                      ? lang === "bn"
+                        ? "ফিঙ্গারপ্রিন্ট সক্রিয় আছে"
+                        : "Fingerprint Unlock Ready"
+                      : lang === "bn"
+                      ? "সংরক্ষিত অ্যাকাউন্ট"
+                      : "Remembered Account"}
+                  </span>
                   <button
                     type="button"
-                    onClick={() => void handleSwitchOrClearAccount()}
-                    className="text-[11px] text-muted-foreground hover:text-primary hover:underline transition-colors cursor-pointer"
+                    onClick={() => void handleForgetOrSwitchAccount()}
+                    className="inline-flex items-center gap-1 font-medium text-muted-foreground hover:text-destructive transition-colors cursor-pointer"
                   >
-                    {lang === "bn" ? "অ্যাকাউন্ট পরিবর্তন / মুছুন" : "Switch Account / Clear"}
+                    <UserX className="h-3.5 w-3.5" />
+                    <span>{lang === "bn" ? "ডিভাইস ভুলুন / পরিবর্তন" : "Forget Device / Switch"}</span>
                   </button>
-                )}
+                </div>
               </div>
-              <Input
-                ref={emailInputRef}
-                id="email"
-                type="email"
-                placeholder="name@company.com"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                autoComplete="email"
-                required
-              />
-            </div>
+            )}
 
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <Label htmlFor="password">{t("password")}</Label>
-                <button
-                  type="button"
-                  onClick={handleOpenRecovery}
-                  className="text-xs text-primary hover:underline font-medium cursor-pointer transition-colors"
-                >
-                  {t("forgotPassword")}
-                </button>
-              </div>
-              <div className="relative">
-                <Input
-                  ref={passwordInputRef}
-                  id="password"
-                  type={showPassword ? "text" : "password"}
-                  placeholder="••••••••"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  autoComplete="current-password"
-                  autoFocus={Boolean(rememberedAccount && !canUseBiometricForCurrentInput)}
-                  className="pr-10"
-                  required
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword((prev) => !prev)}
-                  tabIndex={-1}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
-                >
-                  {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                </button>
-              </div>
-            </div>
-
-            {/* Nagad-style Primary LOGIN + Sleek Biometric Fingerprint Button */}
-            <div className="flex items-center gap-2.5 pt-0.5">
-              <Button
-                type="submit"
-                className="flex-1 h-11 font-semibold shadow-xs"
-                disabled={loading || biometricLoading || loginCooldownSec > 0}
-              >
-                {loading && <Loader2 className="h-4 w-4 animate-spin" />}
-                {loginCooldownSec > 0
-                  ? lang === "bn"
-                    ? `অপেক্ষা করুন (${loginCooldownSec}s)`
-                    : `Please wait (${loginCooldownSec}s)`
-                  : t("signIn")}
-              </Button>
-
-              {canUseBiometricForCurrentInput && (
+            {/* Nagad/bKash-grade Prominent Fingerprint Hero Trigger (native Android when enrolled) */}
+            {canUseBiometricForCurrentInput && (
+              <div className="mb-4 flex flex-col items-center text-center">
                 <button
                   type="button"
                   onClick={() => void handleBiometricSignIn(false)}
                   disabled={loading || biometricLoading || loginCooldownSec > 0}
-                  aria-label={lang === "bn" ? "ফিঙ্গারপ্রিন্ট দিয়ে লগইন করুন" : "Sign in with Fingerprint"}
-                  title={lang === "bn" ? "ফিঙ্গারপ্রিন্ট দিয়ে লগইন করুন" : "Unlock with Fingerprint"}
-                  className="flex h-11 w-12 shrink-0 items-center justify-center rounded-lg border-2 border-primary/45 bg-gradient-to-br from-sky-500/15 to-blue-600/15 text-primary shadow-xs hover:bg-primary/20 hover:border-primary active:scale-95 transition-all disabled:opacity-50 cursor-pointer"
+                  aria-label={lang === "bn" ? "ফিঙ্গারপ্রিন্ট দিয়ে আনলক করুন" : "Unlock with Fingerprint"}
+                  className="group relative flex h-16 w-16 items-center justify-center rounded-full border-2 border-primary/50 bg-gradient-to-br from-sky-500/15 via-primary/15 to-blue-600/20 text-primary shadow-md hover:border-primary hover:shadow-lg active:scale-95 transition-all disabled:opacity-60 cursor-pointer"
                 >
+                  {!biometricLoading && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute inset-0 rounded-full border-2 border-primary/30 animate-ping [animation-duration:2.6s]"
+                    />
+                  )}
                   {biometricLoading ? (
-                    <Loader2 className="h-5 w-5 animate-spin" />
+                    <Loader2 className="h-7 w-7 animate-spin" />
                   ) : (
-                    <Fingerprint className="h-6 w-6" />
+                    <Fingerprint className="h-8 w-8 transition-transform group-hover:scale-105" />
                   )}
                 </button>
-              )}
-            </div>
-
-            {canUseBiometricForCurrentInput && (
-              <p className="text-center text-[11px] text-muted-foreground">
-                {lang === "bn"
-                  ? "দ্রুত আনলক করতে ফিঙ্গারপ্রিন্ট আইকনে ট্যাপ করুন"
-                  : "Tap the fingerprint icon for instant biometric login"}
-              </p>
+                <p className="mt-2 text-xs font-semibold text-foreground">
+                  {biometricLoading
+                    ? lang === "bn"
+                      ? "ফিঙ্গারপ্রিন্ট যাচাই হচ্ছে..."
+                      : "Verifying Fingerprint..."
+                    : lang === "bn"
+                    ? "ফিঙ্গারপ্রিন্ট দিয়ে আনলক করুন"
+                    : "Tap to Unlock with Fingerprint"}
+                </p>
+                <div className="mt-3 flex w-full items-center gap-2.5 text-[11px] text-muted-foreground">
+                  <div className="h-px flex-1 bg-border/80" />
+                  <span>{lang === "bn" ? "অথবা পাসওয়ার্ড দিন" : "or sign in with password"}</span>
+                  <div className="h-px flex-1 bg-border/80" />
+                </div>
+              </div>
             )}
-          </form>
 
-          <div className="mt-6 text-center text-xs text-muted-foreground">
+            <form onSubmit={handleSubmit} className="space-y-3.5">
+              <div className="space-y-1.5">
+                <Label htmlFor="email">{t("email")}</Label>
+                <Input
+                  ref={emailInputRef}
+                  id="email"
+                  type="email"
+                  placeholder="name@company.com"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  autoComplete="email"
+                  required
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <Label htmlFor="password">{t("password")}</Label>
+                  <button
+                    type="button"
+                    onClick={handleOpenRecovery}
+                    className="text-xs text-primary hover:underline font-medium cursor-pointer transition-colors"
+                  >
+                    {t("forgotPassword")}
+                  </button>
+                </div>
+                <div className="relative">
+                  <Input
+                    ref={passwordInputRef}
+                    id="password"
+                    type={showPassword ? "text" : "password"}
+                    placeholder="••••••••"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    autoComplete="current-password"
+                    autoFocus={Boolean(rememberedAccount && !canUseBiometricForCurrentInput)}
+                    className="pr-10"
+                    required
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    tabIndex={-1}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+                  >
+                    {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </div>
+
+              {/* Primary LOGIN + Sleek Side Fingerprint Button */}
+              <div className="flex items-center gap-2.5 pt-0.5">
+                <Button
+                  type="submit"
+                  className="flex-1 h-11 font-semibold shadow-xs"
+                  disabled={loading || biometricLoading || loginCooldownSec > 0}
+                >
+                  {loading && <Loader2 className="h-4 w-4 animate-spin" />}
+                  {loginCooldownSec > 0
+                    ? lang === "bn"
+                      ? `অপেক্ষা করুন (${loginCooldownSec}s)`
+                      : `Please wait (${loginCooldownSec}s)`
+                    : t("signIn")}
+                </Button>
+
+                {canUseBiometricForCurrentInput && (
+                  <button
+                    type="button"
+                    onClick={() => void handleBiometricSignIn(false)}
+                    disabled={loading || biometricLoading || loginCooldownSec > 0}
+                    aria-label={lang === "bn" ? "ফিঙ্গারপ্রিন্ট দিয়ে লগইন করুন" : "Sign in with Fingerprint"}
+                    title={lang === "bn" ? "ফিঙ্গারপ্রিন্ট দিয়ে লগইন করুন" : "Unlock with Fingerprint"}
+                    className="flex h-11 w-12 shrink-0 items-center justify-center rounded-lg border-2 border-primary/45 bg-gradient-to-br from-sky-500/15 to-blue-600/15 text-primary shadow-xs hover:bg-primary/20 hover:border-primary active:scale-95 transition-all disabled:opacity-50 cursor-pointer"
+                  >
+                    {biometricLoading ? (
+                      <Loader2 className="h-5 w-5 animate-spin" />
+                    ) : (
+                      <Fingerprint className="h-6 w-6" />
+                    )}
+                  </button>
+                )}
+              </div>
+            </form>
+          </div>
+
+          <div className="mt-5 text-center text-xs text-muted-foreground">
             <p className="flex items-center justify-center gap-1.5">
               <Shield className="h-3.5 w-3.5 text-muted-foreground/70" />
               <span>{t("registrationNotice")}</span>

@@ -61,6 +61,9 @@ public class BiometricAuthPlugin extends Plugin {
   private static final int GCM_TAG_BITS = 128;
   private static final int GCM_IV_BYTES = 12;
 
+  // Class-level lock preventing duplicate/overlapping Android BiometricPrompt sheets on rapid launch/resume
+  private final AtomicBoolean promptInFlight = new AtomicBoolean(false);
+
   private SharedPreferences getVaultPrefs() {
     return getContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
   }
@@ -298,8 +301,17 @@ public class BiometricAuthPlugin extends Plugin {
     }
 
     final AppCompatActivity activity = getActivity();
-    if (activity == null || activity.isFinishing()) {
+    if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
       call.reject("Activity unavailable for biometric prompt", "ACTIVITY_UNAVAILABLE");
+      return;
+    }
+
+    if (!promptInFlight.compareAndSet(false, true)) {
+      JSObject ret = new JSObject();
+      ret.put("enrolled", false);
+      ret.put("cancelled", true);
+      ret.put("code", "ALREADY_IN_PROGRESS");
+      call.resolve(ret);
       return;
     }
 
@@ -318,6 +330,7 @@ public class BiometricAuthPlugin extends Plugin {
             @Override
             public void onAuthenticationSucceeded(@NonNull BiometricPrompt.AuthenticationResult result) {
               if (!settled.compareAndSet(false, true)) return;
+              promptInFlight.set(false);
               try {
                 encryptAndPersistWithPublicKey(secret);
                 JSObject ret = new JSObject();
@@ -336,6 +349,7 @@ public class BiometricAuthPlugin extends Plugin {
             @Override
             public void onAuthenticationError(int errorCode, @NonNull CharSequence errString) {
               if (!settled.compareAndSet(false, true)) return;
+              promptInFlight.set(false);
               deleteKeystoreAndVault();
               JSObject ret = new JSObject();
               ret.put("enrolled", false);
@@ -363,6 +377,7 @@ public class BiometricAuthPlugin extends Plugin {
         prompt.authenticate(promptInfo, cryptoObject);
       } catch (Exception e) {
         if (!settled.compareAndSet(false, true)) return;
+        promptInFlight.set(false);
         deleteKeystoreAndVault();
         JSObject ret = new JSObject();
         ret.put("enrolled", false);
@@ -436,8 +451,17 @@ public class BiometricAuthPlugin extends Plugin {
     }
 
     final AppCompatActivity activity = getActivity();
-    if (activity == null || activity.isFinishing()) {
+    if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
       call.reject("Activity unavailable for biometric prompt", "ACTIVITY_UNAVAILABLE");
+      return;
+    }
+
+    if (!promptInFlight.compareAndSet(false, true)) {
+      JSObject ret = new JSObject();
+      ret.put("unlocked", false);
+      ret.put("cancelled", true);
+      ret.put("code", "ALREADY_IN_PROGRESS");
+      call.resolve(ret);
       return;
     }
 
@@ -455,6 +479,7 @@ public class BiometricAuthPlugin extends Plugin {
             @Override
             public void onAuthenticationSucceeded(@NonNull BiometricPrompt.AuthenticationResult result) {
               if (!settled.compareAndSet(false, true)) return;
+              promptInFlight.set(false);
               try {
                 BiometricPrompt.CryptoObject authCrypto = result.getCryptoObject();
                 if (authCrypto == null || authCrypto.getCipher() == null) {
@@ -478,6 +503,7 @@ public class BiometricAuthPlugin extends Plugin {
             @Override
             public void onAuthenticationError(int errorCode, @NonNull CharSequence errString) {
               if (!settled.compareAndSet(false, true)) return;
+              promptInFlight.set(false);
               JSObject ret = new JSObject();
               ret.put("unlocked", false);
               ret.put("cancelled", isCancelErrorCode(errorCode));
@@ -504,6 +530,7 @@ public class BiometricAuthPlugin extends Plugin {
         prompt.authenticate(promptInfo, cryptoObject);
       } catch (KeyPermanentlyInvalidatedException invEx) {
         if (!settled.compareAndSet(false, true)) return;
+        promptInFlight.set(false);
         // OS fingerprint enrollment changed — auto-wipe stale binding
         deleteKeystoreAndVault();
         JSObject ret = new JSObject();
@@ -513,6 +540,7 @@ public class BiometricAuthPlugin extends Plugin {
         call.resolve(ret);
       } catch (Exception e) {
         if (!settled.compareAndSet(false, true)) return;
+        promptInFlight.set(false);
         JSObject ret = new JSObject();
         ret.put("unlocked", false);
         ret.put("code", "KEYSTORE_ERROR");

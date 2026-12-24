@@ -100,6 +100,7 @@ export function App() {
   const navigateRef = useRef(navigate);
   const pathRef = useRef(path);
   const sessionRef = useRef(session);
+  const biometricLockedRef = useRef(biometricStatus.locked);
   const lastBackPressTsRef = useRef<number>(0);
   const lastDeepLinkRef = useRef<{ url: string; ts: number }>({ url: "", ts: 0 });
   const lastUpdateCheckTsRef = useRef<number>(0);
@@ -107,6 +108,7 @@ export function App() {
   navigateRef.current = navigate;
   pathRef.current = path;
   sessionRef.current = session;
+  biometricLockedRef.current = biometricStatus.locked;
 
   // [AND-01] Android Hardware Back Button handler: close open modals first, then pop nested routes,
   // and require a double-tap within 2s on top-level screens before exiting the app.
@@ -234,6 +236,8 @@ export function App() {
     const performUpdateCheck = async (isManual = false) => {
       // Background APK update checking is strictly restricted to native mobile apps
       if (!Capacitor.isNativePlatform() && !isManual) return;
+      // Defer non-critical background update probes while waiting on biometric unlock so launch feels instant
+      if (!isManual && biometricLockedRef.current) return;
 
       const now = Date.now();
       // Throttle background checks to at most once every 15 seconds (manual checks always bypass)
@@ -301,6 +305,8 @@ export function App() {
     if (Capacitor.isNativePlatform()) {
       CapacitorApp.addListener("appStateChange", (state) => {
         if (!state.isActive) return;
+        // While biometric lock screen is active, defer all background network work until unlock succeeds
+        if (biometricLockedRef.current) return;
         // Skip network resume operations gracefully when offline so the app never crashes
         if (typeof navigator !== "undefined" && navigator.onLine === false) return;
         // Immediately check for native APK update against hosted version.json
@@ -360,6 +366,17 @@ export function App() {
       window.removeEventListener("hamko_check_app_update", handleManualCheck);
     };
   }, []);
+
+  // Trigger deferred native update check smoothly once the user finishes biometric unlock
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    if (!session || biometricStatus.locked) return;
+    if (lastUpdateCheckTsRef.current > 0) return;
+    const timer = setTimeout(() => {
+      window.dispatchEvent(new CustomEvent("hamko_check_app_update", { detail: { manual: false } }));
+    }, 2200);
+    return () => clearTimeout(timer);
+  }, [session, biometricStatus.locked]);
 
   // Centralized Global Realtime Subscription (SYNC-01: strictly gated on verified auth, cleaned up on sign-out)
   useEffect(() => {
