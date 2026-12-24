@@ -157,9 +157,13 @@ export function saveRememberedAccount(input: {
       : normalizedInputIdentifier.includes("@")
         ? normalizedInputIdentifier
         : null;
-  const resolvedInputPhone =
-    normalizePhoneNumber(input.phone) ||
-    (!normalizedInputIdentifier.includes("@") ? normalizedInputIdentifier : null);
+  const hasExplicitPhone = input.phone !== undefined;
+  const explicitPhone = hasExplicitPhone ? (normalizePhoneNumber(input.phone) || null) : null;
+  const resolvedInputPhone = hasExplicitPhone
+    ? explicitPhone
+    : !normalizedInputIdentifier.includes("@")
+      ? normalizedInputIdentifier
+      : null;
 
   const existing = getRememberedAccount();
   const sameIdentifier = Boolean(
@@ -170,13 +174,22 @@ export function saveRememberedAccount(input: {
         (input.biometricUserId && existing.biometricUserId && existing.biometricUserId === input.biometricUserId)),
   );
 
-  // Preserve the user's preferred login identifier (email OR phone) when refreshing session / biometrics
-  const finalIdentifier =
-    input.preserveExistingIdentifier && sameIdentifier && existing?.identifier
-      ? existing.identifier
-      : normalizedInputIdentifier;
   const finalEmail = resolvedInputEmail || (sameIdentifier ? existing?.email ?? null : null);
-  const finalPhone = resolvedInputPhone || (sameIdentifier ? existing?.phone ?? null : null);
+  // Honor explicit `phone: null` when an admin removes a user's phone instead of keeping stale phone forever
+  const finalPhone = hasExplicitPhone
+    ? explicitPhone
+    : resolvedInputPhone || (sameIdentifier ? existing?.phone ?? null : null);
+
+  // Preserve the user's preferred login type (email vs phone) on session/profile refreshes,
+  // while automatically updating stale phone identifiers when the user's DB phone changes or is cleared.
+  let finalIdentifier = normalizedInputIdentifier;
+  if (input.preserveExistingIdentifier && sameIdentifier && existing?.identifier) {
+    if (existing.identifier.includes("@")) {
+      finalIdentifier = finalEmail || existing.identifier;
+    } else {
+      finalIdentifier = finalPhone || finalEmail || existing.identifier;
+    }
+  }
 
   const displayName =
     sanitizeTextInput(input.displayName, { maxLength: 120 }) ||

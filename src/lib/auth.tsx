@@ -905,6 +905,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             profileLoadedFromDbUidRef.current = verifiedAuthUser.id;
             updateProfileStable(verifiedProfile);
 
+            // Keep Remembered Account & Android Biometric matching synced if Admin updated/cleared this user's phone or email
+            if (verifiedProfile.email) {
+              saveRememberedAccount({
+                identifier: verifiedProfile.email,
+                email: verifiedProfile.email,
+                phone: verifiedProfile.phone ?? null,
+                displayName: verifiedProfile.full_name,
+                roleName: verifiedProfile.role_name,
+                preserveExistingIdentifier: true,
+              });
+            }
+
             // Reconcile local users cache cleanly: preserve full role & replace any stale entry matching UID or email
             try {
               const currentStored = getStoredUsers();
