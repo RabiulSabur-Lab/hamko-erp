@@ -12,7 +12,17 @@ export function Tabs({ value, onValueChange, children, className }: { value: str
 }
 
 export function TabsList({ children, className }: { children: ReactNode; className?: string }) {
-  return <div data-apk-tabs-list="" className={cn("inline-flex h-10 items-center justify-center rounded-lg bg-muted p-1 text-muted-foreground", className)}>{children}</div>;
+  return (
+    <div
+      data-apk-tabs-list=""
+      className={cn(
+        "inline-flex max-w-full overflow-x-auto no-scrollbar h-10 items-center justify-start lg:justify-center rounded-lg bg-muted p-1 text-muted-foreground",
+        className,
+      )}
+    >
+      {children}
+    </div>
+  );
 }
 
 export function TabsTrigger({ value, children, className }: { value: string; children: ReactNode; className?: string }) {

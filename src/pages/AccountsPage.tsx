@@ -149,9 +149,9 @@ function TableDateRangePicker({
   };
 
   return (
-    <div className="flex flex-col sm:flex-row sm:items-center gap-1.5">
+    <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 w-full sm:w-auto min-w-0">
       <div className={cn(
-        "flex items-center gap-1.5 bg-background border rounded-md px-2 py-1 shadow-sm text-xs transition-colors",
+        "flex flex-wrap sm:flex-nowrap items-center gap-1.5 bg-background border rounded-md px-2 py-1 shadow-sm text-xs transition-colors w-full sm:w-auto min-w-0",
         isInverted ? "border-amber-500/60 ring-1 ring-amber-500/30" : "border-border/80"
       )}>
         <Calendar className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
@@ -159,22 +159,22 @@ function TableDateRangePicker({
           type="date"
           value={startDate}
           onChange={(e) => handleStartChange(e.target.value)}
-          className="h-6 w-28 bg-transparent text-xs text-foreground focus:outline-none cursor-pointer"
+          className="h-6 min-w-0 flex-1 sm:flex-none sm:w-28 bg-transparent text-xs text-foreground focus:outline-none cursor-pointer"
           title="Start Date"
         />
-        <span className="text-muted-foreground text-xs font-normal">to</span>
+        <span className="text-muted-foreground text-xs font-normal shrink-0">to</span>
         <input
           type="date"
           value={endDate}
           onChange={(e) => handleEndChange(e.target.value)}
-          className="h-6 w-28 bg-transparent text-xs text-foreground focus:outline-none cursor-pointer"
+          className="h-6 min-w-0 flex-1 sm:flex-none sm:w-28 bg-transparent text-xs text-foreground focus:outline-none cursor-pointer"
           title="End Date"
         />
         {(startDate || endDate) && (
           <button
             type="button"
             onClick={onClear}
-            className="h-5 w-5 flex items-center justify-center rounded text-muted-foreground hover:text-foreground hover:bg-muted ml-0.5 transition-colors"
+            className="h-5 w-5 shrink-0 flex items-center justify-center rounded text-muted-foreground hover:text-foreground hover:bg-muted ml-0.5 transition-colors"
             title="Clear date filter"
           >
             <X className="h-3.5 w-3.5" />
@@ -1432,18 +1432,18 @@ export function AccountsPage() {
     })));
   }
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 min-w-0 max-w-full">
       {/* KPI cards */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-        <Card interactive className="bg-gradient-to-br from-teal-100/50 via-white/35 to-cyan-50/40 border-teal-200/80 dark:from-teal-500/20 dark:via-slate-900/40 dark:to-slate-900/45 dark:border-teal-400/25">
-          <CardContent className="p-4">
+      <div className="grid grid-cols-2 gap-2.5 sm:gap-3 sm:grid-cols-3 lg:grid-cols-5">
+        <Card interactive className="min-w-0 overflow-hidden bg-gradient-to-br from-teal-100/50 via-white/35 to-cyan-50/40 border-teal-200/80 dark:from-teal-500/20 dark:via-slate-900/40 dark:to-slate-900/45 dark:border-teal-400/25">
+          <CardContent className="p-3 sm:p-4">
             <div className="flex items-center justify-between gap-2">
               <p className="text-xs font-semibold text-teal-800 dark:text-teal-300 truncate">{t("todaysCollection") || (lang === "bn" ? "আজকের কালেকশন" : "Today's Collection")}</p>
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-teal-500/12 text-teal-600 dark:bg-teal-500/15 dark:text-teal-400 ring-1 ring-inset ring-teal-500/20">
+              <div className="flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl bg-teal-500/12 text-teal-600 dark:bg-teal-500/15 dark:text-teal-400 ring-1 ring-inset ring-teal-500/20">
                 <Wallet className="h-4 w-4" />
               </div>
             </div>
-            <p className="text-xl font-bold tabular-nums tracking-tight mt-2 text-teal-700 dark:text-teal-400">{formatBDT(todayCollection, lang)}</p>
+            <p className="text-base sm:text-xl font-bold tabular-nums tracking-tight mt-2 text-teal-700 dark:text-teal-400 truncate">{formatBDT(todayCollection, lang)}</p>
             <p className="text-[11px] text-muted-foreground mt-1">
               {lang === "bn"
                 ? `আজ ${toBnDigit(todayCollectionCount)}টি রিসিট আদায়`
@@ -1468,27 +1468,27 @@ export function AccountsPage() {
             )}
           </CardContent>
         </Card>
-        <Card interactive>
-          <CardContent className="p-4">
+        <Card interactive className="min-w-0 overflow-hidden">
+          <CardContent className="p-3 sm:p-4">
             <div className="flex items-center justify-between gap-2">
               <p className="text-xs font-medium text-muted-foreground truncate">{t("totalCollection")}</p>
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/12 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-400 ring-1 ring-inset ring-emerald-500/20">
+              <div className="flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/12 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-400 ring-1 ring-inset ring-emerald-500/20">
                 <DollarSign className="h-4 w-4" />
               </div>
             </div>
-            <p className="text-xl font-bold tabular-nums tracking-tight mt-2 text-emerald-600 dark:text-emerald-400">{formatBDT(totalCollection)}</p>
+            <p className="text-base sm:text-xl font-bold tabular-nums tracking-tight mt-2 text-emerald-600 dark:text-emerald-400 truncate">{formatBDT(totalCollection)}</p>
           </CardContent>
         </Card>
         {isManagerOrAdmin ? (
-          <Card interactive>
-            <CardContent className="p-4">
+          <Card interactive className="min-w-0 overflow-hidden">
+            <CardContent className="p-3 sm:p-4">
               <div className="flex items-center justify-between gap-2">
                 <p className="text-xs font-medium text-muted-foreground truncate">{t("totalExpenses")}</p>
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-500/12 text-rose-600 dark:bg-rose-500/15 dark:text-rose-400 ring-1 ring-inset ring-rose-500/20">
+                <div className="flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl bg-rose-500/12 text-rose-600 dark:bg-rose-500/15 dark:text-rose-400 ring-1 ring-inset ring-rose-500/20">
                   <TrendingDown className="h-4 w-4" />
                 </div>
               </div>
-              <p className="text-xl font-bold tabular-nums tracking-tight mt-2 text-rose-600 dark:text-rose-400">{formatBDT(totalExpense)}</p>
+              <p className="text-base sm:text-xl font-bold tabular-nums tracking-tight mt-2 text-rose-600 dark:text-rose-400 truncate">{formatBDT(totalExpense)}</p>
               <div className="flex items-center gap-1.5 mt-1 text-[11px] text-muted-foreground flex-wrap">
                 <span>OPEX: {formatBDT(opexExpense)}</span>
                 <span>•</span>
@@ -1497,45 +1497,45 @@ export function AccountsPage() {
             </CardContent>
           </Card>
         ) : (
-          <Card interactive>
-            <CardContent className="p-4">
+          <Card interactive className="min-w-0 overflow-hidden">
+            <CardContent className="p-3 sm:p-4">
               <div className="flex items-center justify-between gap-2">
                 <p className="text-xs font-medium text-muted-foreground truncate">{t("myTotalCollections")}</p>
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/12 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400 ring-1 ring-inset ring-emerald-500/20">
+                <div className="flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/12 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400 ring-1 ring-inset ring-emerald-500/20">
                   <DollarSign className="h-4 w-4" />
                 </div>
               </div>
-              <p className="text-xl font-bold tabular-nums tracking-tight mt-2 text-emerald-700 dark:text-emerald-400">{formatBDT(myCollectionTotal)}</p>
+              <p className="text-base sm:text-xl font-bold tabular-nums tracking-tight mt-2 text-emerald-700 dark:text-emerald-400 truncate">{formatBDT(myCollectionTotal)}</p>
               <p className="text-[11px] text-muted-foreground mt-1">{t("loggedByYou")}</p>
             </CardContent>
           </Card>
         )}
-        <Card interactive>
-          <CardContent className="p-4">
+        <Card interactive className="min-w-0 overflow-hidden">
+          <CardContent className="p-3 sm:p-4">
             <div className="flex items-center justify-between gap-2">
               <p className="text-xs font-medium text-muted-foreground truncate">{t("netCashFlow")}</p>
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-500/12 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400 ring-1 ring-inset ring-blue-500/20">
+              <div className="flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl bg-blue-500/12 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400 ring-1 ring-inset ring-blue-500/20">
                 <Wallet className="h-4 w-4" />
               </div>
             </div>
-            <p className={`text-xl font-bold tabular-nums tracking-tight mt-2 ${netCash >= 0 ? "text-blue-600 dark:text-blue-400" : "text-rose-600 dark:text-rose-400"}`}>{formatBDT(netCash)}</p>
+            <p className={`text-base sm:text-xl font-bold tabular-nums tracking-tight mt-2 truncate ${netCash >= 0 ? "text-blue-600 dark:text-blue-400" : "text-rose-600 dark:text-rose-400"}`}>{formatBDT(netCash)}</p>
             <p className="text-[11px] text-muted-foreground mt-1">{t("collectionsMinusOutflows")}</p>
           </CardContent>
         </Card>
-        <Card interactive>
-          <CardContent className="p-4">
+        <Card interactive className="min-w-0 overflow-hidden col-span-2 sm:col-span-1">
+          <CardContent className="p-3 sm:p-4">
             <div className="flex items-center justify-between gap-2">
               <p className="text-xs font-medium text-muted-foreground truncate">{t("totalDue")}</p>
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/12 text-amber-600 dark:bg-amber-500/15 dark:text-amber-400 ring-1 ring-inset ring-amber-500/20">
+              <div className="flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/12 text-amber-600 dark:bg-amber-500/15 dark:text-amber-400 ring-1 ring-inset ring-amber-500/20">
                 <BookOpen className="h-4 w-4" />
               </div>
             </div>
-            <p className="text-xl font-bold tabular-nums tracking-tight mt-2 text-amber-600 dark:text-amber-400">{formatBDT(totalDue)}</p>
+            <p className="text-base sm:text-xl font-bold tabular-nums tracking-tight mt-2 text-amber-600 dark:text-amber-400 truncate">{formatBDT(totalDue)}</p>
           </CardContent>
         </Card>
       </div>
 
-      <div className="flex flex-col gap-2 sm:flex-row sm:justify-end sm:items-center">
+      <div className="flex flex-wrap items-center justify-end gap-2">
         {isOfflineMode && (
           <Badge variant="outline" className="gap-1 border-amber-500/40 bg-amber-50 text-amber-700 dark:bg-amber-950/30 dark:text-amber-400">
             <span className="h-1.5 w-1.5 rounded-full bg-amber-500 animate-pulse" />
@@ -1544,6 +1544,7 @@ export function AccountsPage() {
         )}
         <Button variant="outline" size="sm" onClick={() => loadAccountsData(true)} disabled={loading} title="Live cloud sync" className="gap-1.5">
           <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin text-primary' : ''}`} />
+          <span className="sm:hidden">{loading ? "..." : "Sync"}</span>
           <span className="hidden sm:inline">{loading ? "Syncing..." : "Live Sync"}</span>
         </Button>
         {isManagerOrAdmin && (
@@ -1552,7 +1553,7 @@ export function AccountsPage() {
         <Button size="sm" onClick={openCollection}><Plus className="h-4 w-4" /> {t("cashCollection")}</Button>
       </div>
 
-      <Tabs value={tab} onValueChange={setTab}>
+      <Tabs value={tab} onValueChange={setTab} className="min-w-0 max-w-full">
         <TabsList>
           <TabsTrigger value="collections">{t("cashCollection")}</TabsTrigger>
           {isManagerOrAdmin && <TabsTrigger value="expenses">{t("expenseEntry")}</TabsTrigger>}
@@ -1561,10 +1562,10 @@ export function AccountsPage() {
         </TabsList>
 
         <TabsContent value="collections">
-          <Card>
+          <Card className="min-w-0 overflow-hidden">
             <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2">
               <CardTitle className="text-base">{t("collectionReport")}</CardTitle>
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto min-w-0">
                 <TableDateRangePicker
                   startDate={colStartDate}
                   endDate={colEndDate}
@@ -1575,7 +1576,7 @@ export function AccountsPage() {
                 <Select
                   value={colOfficerFilter}
                   onChange={(e) => setColOfficerFilter(e.target.value)}
-                  className="h-8 text-xs w-44"
+                  className="h-8 text-xs w-full sm:w-44"
                 >
                   <option value="">{t("allOfficers")}</option>
                   {(contextOfficers && contextOfficers.length > 0 ? contextOfficers : salesOfficers).map((so) => (
@@ -1584,7 +1585,7 @@ export function AccountsPage() {
                     </option>
                   ))}
                 </Select>
-                <Button variant="outline" size="sm" onClick={handleExportCollections}><Download className="h-4 w-4" /> {t("exportExcel")}</Button>
+                <Button variant="outline" size="sm" onClick={handleExportCollections} className="w-full sm:w-auto"><Download className="h-4 w-4" /> {t("exportExcel")}</Button>
               </div>
             </CardHeader>
             <CardContent className="p-0 relative max-w-full">
@@ -1601,52 +1602,54 @@ export function AccountsPage() {
                       return (
                         <div key={c.id} className="p-4 space-y-2.5 bg-transparent hover:bg-white/40 dark:hover:bg-white/[0.04] transition-colors">
                           <div className="flex items-start justify-between gap-2">
-                            <div>
+                            <div className="min-w-0 flex-1">
                               <button
                                 type="button"
                                 onClick={() => {
                                   setSelectedCollection(c);
                                   setCollectionDetailsOpen(true);
                                 }}
-                                className="font-mono text-sm font-bold text-primary hover:underline transition-colors text-left"
+                                className="font-mono text-sm font-bold text-primary hover:underline transition-colors text-left break-all"
                               >
                                 {displayColNo}
                               </button>
-                              <p className="text-xs font-semibold text-foreground mt-0.5">
+                              <p className="text-xs font-semibold text-foreground mt-0.5 break-words">
                                 {(c.customer?.outlet_name || c.customer?.name) ?? "—"}
                               </p>
                             </div>
-                            <span className="font-mono text-base font-bold text-emerald-600">
+                            <span className="font-mono text-base font-bold text-emerald-600 shrink-0 tabular-nums">
                               {formatBDT(c.amount)}
                             </span>
                           </div>
 
-                          <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-muted-foreground pt-1">
-                            <span className="inline-flex items-center gap-1 bg-muted/60 px-2 py-0.5 rounded text-[11px]">
-                              <User className="h-3 w-3" />
-                              {getUserName(
-                                c.collected_by,
-                                c.collector?.full_name || (c as any).collector_name || (c as any).collected_by_name || (c as any).sales_rep_name
-                              )}
+                          <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs text-muted-foreground pt-1">
+                            <span className="inline-flex items-center gap-1 bg-muted/60 px-2 py-0.5 rounded text-[11px] max-w-full truncate">
+                              <User className="h-3 w-3 shrink-0" />
+                              <span className="truncate">
+                                {getUserName(
+                                  c.collected_by,
+                                  c.collector?.full_name || (c as any).collector_name || (c as any).collected_by_name || (c as any).sales_rep_name
+                                )}
+                              </span>
                             </span>
-                            <span>{formatDate(c.collection_date)}</span>
+                            <span className="shrink-0">{formatDate(c.collection_date)}</span>
                           </div>
 
-                          <div className="flex items-center justify-between pt-1 border-t border-border/40 text-xs">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <Badge variant="secondary" className="text-[10px]">{c.payment_method}</Badge>
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/40 text-xs">
+                            <div className="flex items-center gap-1.5 flex-wrap min-w-0 flex-1">
+                              <Badge variant="secondary" className="text-[10px] shrink-0">{c.payment_method}</Badge>
                               {(c.cheque_number || c.bank_name) && (
-                                <span className="text-[10px] text-muted-foreground font-mono">
+                                <span className="text-[10px] text-muted-foreground font-mono break-all">
                                   {c.bank_name ? `${c.bank_name}` : ""}{c.cheque_number ? ` #${c.cheque_number}` : ""}
                                 </span>
                               )}
                             </div>
 
-                            <div className="flex items-center gap-1">
+                            <div className="flex items-center gap-1.5 shrink-0 ml-auto">
                               <Button
                                 variant="outline"
                                 size="sm"
-                                className="h-7 text-xs gap-1"
+                                className="h-7 px-2.5 text-xs gap-1 shrink-0"
                                 onClick={() => {
                                   setSelectedCollection(c);
                                   setCollectionDetailsOpen(true);
@@ -1659,7 +1662,7 @@ export function AccountsPage() {
                                 <Button
                                   variant="ghost"
                                   size="icon"
-                                  className="h-7 w-7 text-destructive hover:bg-destructive/10"
+                                  className="h-7 w-7 shrink-0 text-destructive hover:bg-destructive/10"
                                   onClick={() => handleDeleteCollection(c.id)}
                                   title={t("delete")}
                                 >
@@ -1774,10 +1777,10 @@ export function AccountsPage() {
 
         {isManagerOrAdmin && (
           <TabsContent value="expenses">
-            <Card>
+            <Card className="min-w-0 overflow-hidden">
               <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2">
                 <CardTitle className="text-base">{t("expenseReport")}</CardTitle>
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto min-w-0">
                   <TableDateRangePicker
                     startDate={expStartDate}
                     endDate={expEndDate}
@@ -1785,7 +1788,7 @@ export function AccountsPage() {
                     onEndDateChange={setExpEndDate}
                     onClear={() => { setExpStartDate(""); setExpEndDate(""); }}
                   />
-                  <Button variant="outline" size="sm" onClick={handleExportExpenses}><Download className="h-4 w-4" /> {t("exportExcel")}</Button>
+                  <Button variant="outline" size="sm" onClick={handleExportExpenses} className="w-full sm:w-auto"><Download className="h-4 w-4" /> {t("exportExcel")}</Button>
                 </div>
               </CardHeader>
               <CardContent className="p-0 relative max-w-full">
@@ -1875,10 +1878,10 @@ export function AccountsPage() {
         )}
 
         <TabsContent value="cashbook">
-          <Card>
+          <Card className="min-w-0 overflow-hidden">
             <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2">
               <CardTitle className="text-base">{t("cashBook")}</CardTitle>
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto min-w-0">
                 <TableDateRangePicker
                   startDate={cashbookStartDate}
                   endDate={cashbookEndDate}
@@ -1886,7 +1889,7 @@ export function AccountsPage() {
                   onEndDateChange={setCashbookEndDate}
                   onClear={() => { setCashbookStartDate(""); setCashbookEndDate(""); }}
                 />
-                <Button variant="outline" size="sm" onClick={handleExportCashbook}><Download className="h-4 w-4" /> {t("exportExcel")}</Button>
+                <Button variant="outline" size="sm" onClick={handleExportCashbook} className="w-full sm:w-auto"><Download className="h-4 w-4" /> {t("exportExcel")}</Button>
               </div>
             </CardHeader>
             <CardContent className="p-0 relative max-w-full">
@@ -1990,10 +1993,10 @@ export function AccountsPage() {
         </TabsContent>
 
         <TabsContent value="dues">
-          <Card>
+          <Card className="min-w-0 overflow-hidden">
             <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2">
               <CardTitle className="text-base">{t("customerDue")}</CardTitle>
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto min-w-0">
                 <TableDateRangePicker
                   startDate={dueStartDate}
                   endDate={dueEndDate}
@@ -2001,7 +2004,7 @@ export function AccountsPage() {
                   onEndDateChange={setDueEndDate}
                   onClear={() => { setDueStartDate(""); setDueEndDate(""); }}
                 />
-                <Button variant="outline" size="sm" onClick={handleExportCustomerDues}><Download className="h-4 w-4" /> {t("exportExcel")}</Button>
+                <Button variant="outline" size="sm" onClick={handleExportCustomerDues} className="w-full sm:w-auto"><Download className="h-4 w-4" /> {t("exportExcel")}</Button>
               </div>
             </CardHeader>
             <CardContent className="p-0 relative max-w-full">

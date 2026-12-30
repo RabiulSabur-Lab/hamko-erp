@@ -91,7 +91,7 @@ export function Dialog({ open, onClose, title, description, children, className,
   return createPortal(
     <div
       className={cn(
-        "fixed inset-0 z-50 flex justify-center p-2.5 sm:p-4 print:hidden",
+        "fixed inset-0 z-50 flex justify-center px-2.5 pt-[max(0.625rem,env(safe-area-inset-top))] pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:p-4 print:hidden",
         viewportMaxHeight ? "items-start pt-2" : "items-center",
       )}
     >
@@ -102,14 +102,14 @@ export function Dialog({ open, onClose, title, description, children, className,
         data-apk-dialog=""
         style={viewportMaxHeight ? { maxHeight: `${viewportMaxHeight}px` } : undefined}
         className={cn(
-          "relative z-50 w-full rounded-xl border bg-card p-4 sm:p-6 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-lg max-h-[92dvh] sm:max-h-[90vh] overflow-y-auto overscroll-contain animate-in fade-in zoom-in-95 print:static print:p-0 print:border-none print:shadow-none print:max-h-none print:overflow-visible print:bg-transparent print:w-full",
+          "relative z-50 w-full rounded-xl border bg-card p-3 sm:p-6 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-lg max-h-[calc(100dvh-1.5rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] sm:max-h-[90vh] overflow-y-auto overflow-x-hidden overscroll-contain animate-in fade-in zoom-in-95 print:static print:p-0 print:border-none print:shadow-none print:max-h-none print:overflow-visible print:bg-transparent print:w-full",
           sizeClass,
           className,
         )}
       >
-        <div className="flex items-start justify-between mb-4 print:hidden">
-          <div>
-            {title && <h2 className="text-lg font-semibold">{title}</h2>}
+        <div className="flex items-start justify-between gap-2 mb-3 sm:mb-4 print:hidden">
+          <div className="min-w-0 flex-1">
+            {title && <h2 className="text-base sm:text-lg font-semibold leading-snug break-words">{title}</h2>}
             {description && <p className="text-sm text-muted-foreground mt-1">{description}</p>}
           </div>
           <Button variant="ghost" size="icon" onClick={onClose} className="shrink-0">

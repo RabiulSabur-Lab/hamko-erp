@@ -535,7 +535,8 @@ select optgroup {
   opacity: 1 !important;
 }
 
-#print-invoice {
+#print-invoice,
+#print-collection-receipt {
   display: none;
 }
 
@@ -1181,8 +1182,8 @@ select optgroup {
   font-family: 'Yellowtail', 'Dancing Script', 'Caveat', cursive;
 }
 
-/* Strict Desktop vs. Mobile Viewport Isolation Guards */
-@media (min-width: 768px) {
+/* Strict Desktop (>= 1024px) vs. Mobile/Tablet (< 1024px) Viewport Isolation Guards */
+@media (min-width: 1024px) {
   .mobile-only-dashboard-shell,
   nav[aria-label="Mobile quick navigation"] {
     display: none !important;
