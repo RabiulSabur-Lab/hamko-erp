@@ -1419,7 +1419,50 @@ function ChapterScreenMockup({ mockupKey }: { mockupKey: ManualChapter["mockupKe
                 <span>📋 নিবন্ধিত কাস্টমার ও বকেয়া তালিকা (Customer Directory Table)</span>
                 <span className="text-slate-500">১৪২টি দোকান</span>
               </div>
-              <div className="overflow-x-auto w-full">
+              {/* Mobile & Tablet Card View (< 1024px) */}
+              <div data-mobile-card-stack="" className="block lg:hidden print:hidden text-[11px]">
+                <div className="space-y-1.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="font-extrabold text-slate-900 dark:text-white">বিসমিল্লাহ ক্রোকারিজ</p>
+                      <p className="text-[10px] text-slate-500">মো. করিম • 📞 01711-234567</p>
+                    </div>
+                    <span className="rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 px-1.5 py-0.5 text-[10px] font-bold shrink-0">
+                      Dealer
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200/70 dark:border-slate-800">
+                    <div>
+                      <span className="text-[10px] text-slate-500 block">📍 চকবাজার</span>
+                      <span className="font-extrabold text-amber-600 dark:text-amber-400">বকেয়া: ৳৩৪,৫০০</span>
+                    </div>
+                    <span className="inline-flex items-center gap-1 rounded-md border-2 border-emerald-500/50 bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 px-2 py-0.5 text-[10px] font-extrabold shrink-0">
+                      ③ [💬 বাংলা তাগাদা]
+                    </span>
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="font-bold text-slate-900 dark:text-white">মায়ের দোয়া স্টোর</p>
+                      <p className="text-[10px] text-slate-500">হাজী রফিক • 📞 01819-554433</p>
+                    </div>
+                    <span className="rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 px-1.5 py-0.5 text-[10px] font-bold shrink-0">
+                      Retailer
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200/70 dark:border-slate-800">
+                    <div>
+                      <span className="text-[10px] text-slate-500 block">📍 মিরপুর-১০</span>
+                      <span className="font-bold text-amber-600 dark:text-amber-400">বকেয়া: ৳১২,০০০</span>
+                    </div>
+                    <span className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold shrink-0">
+                      [লেজার]
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <div className="hidden lg:block print:block overflow-x-auto w-full">
                 <table className="w-full min-w-[520px] text-left border-collapse text-[11px]">
                   <thead>
                     <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 text-slate-500">
@@ -1550,7 +1593,44 @@ function ChapterScreenMockup({ mockupKey }: { mockupKey: ManualChapter["mockupKe
                 ② কাস্টমারের ধরন অনুযায়ী DP / D10 / B12 রেট যাচাই করুন
               </span>
             </div>
-            <div className="overflow-x-auto w-full">
+            {/* Mobile & Tablet Product Tier Cards (< 1024px) */}
+            <div data-mobile-card-stack="" className="block lg:hidden print:hidden text-[11px]">
+              <div className="space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="font-extrabold text-slate-900 dark:text-white">HAMKO Aluminum Pressure Cooker 5.5L</p>
+                    <p className="text-[10px] text-slate-500 font-mono">SKU: <strong>HPC-550</strong> • Cookware • pcs</p>
+                  </div>
+                  <span className="inline-flex items-center gap-1 rounded-lg border-2 border-emerald-500/50 bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 px-2 py-0.5 font-extrabold text-[10px] shrink-0">
+                    🟢 ১২০ পিস
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5 pt-1.5 border-t border-slate-200/70 dark:border-slate-800">
+                  <div className="rounded-md bg-amber-500/10 px-2 py-1"><span className="text-[9.5px] text-amber-800 dark:text-amber-300 block">② সাধারণ ডিলার (DP)</span><span className="font-extrabold text-amber-700 dark:text-amber-300">৳১,৪৫০</span></div>
+                  <div className="rounded-md bg-sky-500/10 px-2 py-1"><span className="text-[9.5px] text-sky-800 dark:text-sky-300 block">② স্পেশাল (D10)</span><span className="font-extrabold text-sky-700 dark:text-sky-300">৳১,৩৮০</span></div>
+                  <div className="rounded-md bg-purple-500/10 px-2 py-1"><span className="text-[9.5px] text-purple-800 dark:text-purple-300 block">② বাল্ক (B12)</span><span className="font-extrabold text-purple-700 dark:text-purple-300">৳১,৩৫০</span></div>
+                  <div className="rounded-md bg-slate-100 dark:bg-slate-800 px-2 py-1"><span className="text-[9.5px] text-slate-500 block">খুচরা (MRP)</span><span className="font-semibold text-slate-700 dark:text-slate-300">৳১,৮৫০</span></div>
+                </div>
+              </div>
+              <div className="space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="font-bold text-slate-900 dark:text-white">HAMKO Marble Non-Stick Frypan 24cm</p>
+                    <p className="text-[10px] text-slate-500 font-mono">SKU: <strong>HNF-240</strong> • Non-Stick • pcs</p>
+                  </div>
+                  <span className="inline-flex items-center gap-1 rounded-lg border border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300 px-2 py-0.5 font-bold text-[10px] shrink-0">
+                    🟡 Low: ৮ পিস
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5 pt-1.5 border-t border-slate-200/70 dark:border-slate-800">
+                  <div className="rounded-md bg-amber-500/10 px-2 py-1"><span className="text-[9.5px] text-amber-800 dark:text-amber-300 block">② সাধারণ ডিলার (DP)</span><span className="font-bold text-amber-700 dark:text-amber-300">৳৯৮০</span></div>
+                  <div className="rounded-md bg-sky-500/10 px-2 py-1"><span className="text-[9.5px] text-sky-800 dark:text-sky-300 block">② স্পেশাল (D10)</span><span className="font-bold text-sky-700 dark:text-sky-300">৳৯৩০</span></div>
+                  <div className="rounded-md bg-purple-500/10 px-2 py-1"><span className="text-[9.5px] text-purple-800 dark:text-purple-300 block">② বাল্ক (B12)</span><span className="font-bold text-purple-700 dark:text-purple-300">৳৯১০</span></div>
+                  <div className="rounded-md bg-slate-100 dark:bg-slate-800 px-2 py-1"><span className="text-[9.5px] text-slate-500 block">খুচরা (MRP)</span><span className="font-semibold text-slate-700 dark:text-slate-300">৳১,২৫০</span></div>
+                </div>
+              </div>
+            </div>
+            <div className="hidden lg:block print:block overflow-x-auto w-full">
               <table className="w-full min-w-[640px] text-left border-collapse text-[11px]">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 text-slate-600 dark:text-slate-300">
@@ -3561,7 +3641,46 @@ export function UserManualPage() {
                           : "ফিল্ড ও বাটন রেফারেন্স টেবিল (Line-by-Line UI Field & Button Mapping):"}
                       </span>
                     </p>
-                    <div className="w-full overflow-auto max-h-[520px] rounded-xl border border-border/80 bg-card shadow-2xs print:max-h-none print:overflow-visible">
+                    {/* Mobile & Tablet Stacked Reference Cards (< 1024px) */}
+                    <div data-mobile-card-stack="" className="block lg:hidden print:hidden">
+                      {ch.fieldMappings.map((fm) => (
+                        <div key={fm.elementLabel} className="space-y-2">
+                          <div className="flex flex-wrap items-start justify-between gap-2 pb-1.5 border-b border-border/50">
+                            <span className="font-mono text-xs sm:text-sm font-bold text-foreground break-words">
+                              {fm.elementLabel}
+                            </span>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {showBn && (
+                                <span
+                                  className={`inline-block rounded-md ${ch.accentBg} ${ch.accentText} px-2 py-0.5 text-[11px] font-bold`}
+                                >
+                                  {fm.controlTypeBn}
+                                </span>
+                              )}
+                              {showEn && (
+                                <span className="text-[11px] font-semibold text-muted-foreground">
+                                  {fm.controlTypeEn}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <div className="space-y-1">
+                            {showBn && (
+                              <p className="text-xs sm:text-sm text-foreground/90 leading-relaxed break-words">
+                                {fm.systemBehaviorBn}
+                              </p>
+                            )}
+                            {showEn && (
+                              <p className="text-xs text-muted-foreground leading-relaxed break-words">
+                                {fm.systemBehaviorEn}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                    {/* Desktop & Print Reference Table (>= 1024px & print) */}
+                    <div className="hidden lg:block print:block w-full overflow-auto max-h-[520px] rounded-xl border border-border/80 bg-card shadow-2xs print:max-h-none print:overflow-visible">
                       <table className="w-full min-w-[680px] text-left border-collapse text-xs sm:text-sm">
                         <thead className="sticky top-0 z-10 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md print:static">
                           <tr className="border-b border-border text-foreground">

@@ -55,7 +55,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
     return existing?.hasUpdate && existing?.latestVersion ? String(existing.latestVersion) : null;
   });
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
-    typeof window !== "undefined" ? window.innerWidth < 768 : false,
+    typeof window !== "undefined" ? window.innerWidth < 1024 : false,
   );
 
   useEffect(() => {
@@ -74,8 +74,8 @@ export function AppLayout({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const mql = window.matchMedia("(max-width: 767px)");
-    const updateViewport = () => setIsMobileViewport(mql.matches || window.innerWidth < 768);
+    const mql = window.matchMedia("(max-width: 1023px)");
+    const updateViewport = () => setIsMobileViewport(mql.matches || window.innerWidth < 1024);
     updateViewport();
     mql.addEventListener?.("change", updateViewport);
     window.addEventListener("resize", updateViewport);
@@ -323,13 +323,13 @@ export function AppLayout({ children }: { children: ReactNode }) {
       {/* Main content */}
       <div className="relative z-10 lg:pl-56 xl:pl-60 min-w-0">
         {isMobileViewport ? (
-          /* Mobile Top Header (<768px): Synchronized Apple Liquid Glass matching Desktop Web Header with safe-area & 40px+ touch targets */
-          <header data-apk-header="" className="md:hidden sticky top-0 z-20 flex min-h-14 pt-[env(safe-area-inset-top)] items-center gap-1.5 border-b border-white/75 dark:border-white/12 bg-white/65 dark:bg-slate-950/65 text-foreground px-2.5 backdrop-blur-2xl backdrop-saturate-200 shadow-[0_4px_24px_0_rgba(31,38,135,0.05)] dark:shadow-[0_4px_24px_0_rgba(0,0,0,0.3)]">
+          /* Mobile & Tablet Top Header (<1024px): Elevated app bar with safe-area & non-truncating subtitle */
+          <header data-apk-header="" className="lg:hidden sticky top-0 z-20 flex min-h-14 pt-[env(safe-area-inset-top)] items-center gap-0.5 sm:gap-1.5 border-b border-white/75 dark:border-white/12 bg-white/65 dark:bg-slate-950/65 text-foreground px-2 sm:px-3 backdrop-blur-2xl backdrop-saturate-200 shadow-[0_4px_24px_0_rgba(31,38,135,0.05)] dark:shadow-[0_4px_24px_0_rgba(0,0,0,0.3)]">
             {activeRoute !== "dashboard" && (
               <Button
                 variant="ghost"
                 size="icon"
-                className="h-10 w-10 shrink-0"
+                className="h-9 w-9 sm:h-10 sm:w-10 shrink-0"
                 onClick={() => navigate("dashboard")}
                 title={lang === "bn" ? "ড্যাশবোর্ডে ফিরুন" : "Back to Dashboard"}
               >
@@ -339,18 +339,18 @@ export function AppLayout({ children }: { children: ReactNode }) {
             <Button
               variant="ghost"
               size="icon"
-              className="h-10 w-10 shrink-0"
+              className="h-9 w-9 sm:h-10 sm:w-10 shrink-0"
               onClick={() => setSidebarOpen(true)}
             >
               <Menu className="h-5 w-5" />
             </Button>
 
-            <div className="flex-1 min-w-0">
-              <h1 className="text-sm font-semibold truncate text-foreground">
+            <div className="flex-1 min-w-0 px-0.5">
+              <h1 className="text-sm sm:text-base font-bold leading-tight truncate text-foreground">
                 {t(navItems.find((n) => String(n.path) === String(activeRoute))?.key ?? "dashboard")}
               </h1>
-              <p className="text-[10px] text-muted-foreground truncate leading-tight">
-                HAMKO Group • Cookware Sales ERP
+              <p className="text-[10px] sm:text-[11px] font-medium text-muted-foreground leading-tight whitespace-nowrap">
+                {lang === "bn" ? "হামকো কুকওয়্যার ERP" : "HAMKO Cookware ERP"}
               </p>
             </div>
 
@@ -358,7 +358,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
               variant="ghost"
               size="sm"
               onClick={() => setLang(lang === "en" ? "bn" : "en")}
-              className="gap-1 h-10 px-2"
+              className="gap-1 h-9 px-1.5 sm:h-10 sm:px-2 shrink-0"
             >
               <Globe className="h-4 w-4" />
               <span className="text-xs font-semibold">{lang === "en" ? "EN" : "বাং"}</span>
@@ -368,7 +368,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
               variant="ghost"
               size="icon"
               onClick={toggleTheme}
-              className="h-10 w-10"
+              className="h-9 w-9 sm:h-10 sm:w-10 shrink-0"
               aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
             >
               {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
@@ -378,7 +378,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
               variant="ghost"
               size="icon"
               onClick={() => navigate("notifications")}
-              className="relative h-10 w-10"
+              className="relative h-9 w-9 sm:h-10 sm:w-10 shrink-0"
             >
               <Bell className="h-4 w-4" />
               {unreadCount > 0 && (
@@ -527,8 +527,8 @@ export function AppLayout({ children }: { children: ReactNode }) {
             </div>
           </header>
         ) : (
-          /* Desktop-Only Classic Enterprise Web ERP Header (>=768px) */
-          <header className="hidden md:flex sticky top-0 z-20 h-14 items-center border-b border-white/75 dark:border-white/12 bg-white/45 dark:bg-slate-950/45 px-4 sm:px-6 lg:px-8 backdrop-blur-2xl backdrop-saturate-200 shadow-[0_4px_24px_0_rgba(31,38,135,0.05)] dark:shadow-[0_4px_24px_0_rgba(0,0,0,0.3)]">
+          /* Desktop-Only Classic Enterprise Web ERP Header (>=1024px) */
+          <header className="hidden lg:flex sticky top-0 z-20 h-14 items-center border-b border-white/75 dark:border-white/12 bg-white/45 dark:bg-slate-950/45 px-4 sm:px-6 lg:px-8 backdrop-blur-2xl backdrop-saturate-200 shadow-[0_4px_24px_0_rgba(31,38,135,0.05)] dark:shadow-[0_4px_24px_0_rgba(0,0,0,0.3)]">
             <div className="mx-auto flex w-full max-w-[1520px] items-center gap-3">
             <Button variant="ghost" size="icon" className="lg:hidden" onClick={() => setSidebarOpen(true)}>
               <Menu className="h-5 w-5" />
@@ -717,14 +717,14 @@ export function AppLayout({ children }: { children: ReactNode }) {
         </main>
       </div>
 
-      {/* Fixed Mobile Bottom Navigation Bar — STRICTLY mounted on Mobile Viewports (< 768px) only */}
+      {/* Fixed Mobile/Tablet Bottom Navigation Bar — STRICTLY mounted on < 1024px only */}
       {isMobileViewport && (
       <nav
         data-apk-bottom-nav=""
         aria-label="Mobile quick navigation"
-        className="fixed bottom-0 inset-x-0 z-30 md:hidden pb-[env(safe-area-inset-bottom)] border-t border-white/75 dark:border-white/12 bg-white/75 dark:bg-slate-950/75 backdrop-blur-2xl backdrop-saturate-200 shadow-[0_-4px_24px_rgba(31,38,135,0.06)] dark:shadow-[0_-4px_24px_rgba(0,0,0,0.35)] print:hidden"
+        className="fixed bottom-0 inset-x-0 z-30 lg:hidden pb-[env(safe-area-inset-bottom)] border-t border-white/75 dark:border-white/12 bg-white/75 dark:bg-slate-950/75 backdrop-blur-2xl backdrop-saturate-200 shadow-[0_-4px_24px_rgba(31,38,135,0.06)] dark:shadow-[0_-4px_24px_rgba(0,0,0,0.35)] print:hidden"
       >
-        <div className="grid grid-cols-5 items-center h-16 px-2 max-w-md mx-auto">
+        <div className="grid grid-cols-5 items-center h-16 px-2 max-w-lg mx-auto">
           {/* 1. Home / Dashboard */}
           <button
             type="button"
@@ -804,6 +804,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
           {/* 5. Menu / More Drawer */}
           <button
             type="button"
+            data-apk-nav-active={sidebarOpen ? "true" : "false"}
             onClick={() => setSidebarOpen((prev) => !prev)}
             className={cn(
               "flex flex-col items-center justify-center gap-0.5 py-1 rounded-xl transition-colors",

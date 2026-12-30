@@ -627,7 +627,77 @@ export function PurchaseInvoice() {
               </Button>
             </CardHeader>
             <CardContent className="p-0 overflow-visible">
-              <div className="min-h-[350px] pb-10">
+              {/* Mobile & Tablet Stacked Editable Line Item Cards (< 1024px) */}
+              <div data-mobile-card-stack="" className="block lg:hidden">
+                {items.length === 0 ? (
+                  <div className="text-center py-8 text-muted-foreground text-sm">
+                    No items added. Click "Add Line Item" to select products received.
+                  </div>
+                ) : (
+                  items.map((it, idx) => (
+                    <div key={idx} className="space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                          Item #{idx + 1}
+                        </span>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          onClick={() => removeItem(idx)}
+                          className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                          disabled={items.length === 1}
+                          title="Remove item"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </Button>
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs text-muted-foreground">Product</Label>
+                        <SearchableSelect
+                          options={productOptions}
+                          value={it.product_id}
+                          onChange={(val) => updateItem(idx, "product_id", val)}
+                          placeholder="Select received product..."
+                          searchPlaceholder="Search product by name or SKU..."
+                          className="w-full"
+                          maxHeight={300}
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div className="space-y-1">
+                          <Label className="text-xs text-muted-foreground">Qty (Pcs)</Label>
+                          <Input
+                            type="number"
+                            min="1"
+                            value={it.quantity}
+                            onChange={(e) => updateItem(idx, "quantity", e.target.value)}
+                            className="h-9 text-center font-mono font-medium"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <Label className="text-xs text-muted-foreground">Purchase Rate (৳)</Label>
+                          <Input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={it.purchase_rate}
+                            onChange={(e) => updateItem(idx, "purchase_rate", e.target.value)}
+                            className="h-9 font-mono text-right font-medium"
+                            title="Editable purchase rate for this invoice"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between pt-2 border-t border-border/50 text-sm">
+                        <span className="text-xs text-muted-foreground font-medium">Subtotal</span>
+                        <span className="font-mono font-bold text-primary">{formatBDT(it.subtotal || 0)}</span>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {/* Desktop Line Items Table (>= 1024px) */}
+              <div className="hidden lg:block min-h-[350px] pb-10">
                 <Table containerClassName="max-h-[55vh]">
                   <TableHeader>
                     <TableRow className="hover:bg-transparent">

@@ -196,8 +196,62 @@ export function OrderDetailsModal({ open, onClose, order: initialOrder }: OrderD
             </div>
           </div>
 
-          {/* Product Items Table */}
-          <div className="rounded-lg border">
+          {/* Mobile & Tablet Order Items Card View (< 1024px) */}
+          <div data-mobile-card-stack="" className="block lg:hidden max-h-[45vh] overflow-y-auto">
+            {orderItems.length === 0 ? (
+              <div className="text-center py-6 text-xs text-muted-foreground">
+                No item details found for this order.
+              </div>
+            ) : (
+              orderItems.map((it: any) => {
+                const prodInfo = resolveOrderProduct(it.product, it.product_id, cachedProducts, {
+                  product_name: it.product_name,
+                  sku_code: it.sku_code,
+                });
+                return (
+                  <div key={it.id || `${it.product_id}-${it.unit_price}`} className="space-y-1.5 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        {prodInfo.exists || prodInfo.hasPreservedName ? (
+                          <>
+                            <div className="flex items-center gap-1.5 flex-wrap font-semibold text-sm text-foreground">
+                              <span className="break-words">{prodInfo.name}</span>
+                              {!prodInfo.exists && (
+                                <Badge variant="outline" className="text-[9px] px-1 py-0 text-muted-foreground">
+                                  Archived
+                                </Badge>
+                              )}
+                            </div>
+                            {prodInfo.sku_code && (
+                              <div className="text-[10px] text-muted-foreground font-mono mt-0.5">
+                                {prodInfo.sku_code}
+                              </div>
+                            )}
+                          </>
+                        ) : (
+                          <div className="font-medium text-destructive/90 italic">[Deleted Product]</div>
+                        )}
+                      </div>
+                      <Badge variant="secondary" className="text-[10px] shrink-0">
+                        {formatTierLabel(it.price_tier) || "DP"}
+                      </Badge>
+                    </div>
+                    <div className="flex items-center justify-between pt-1.5 border-t border-border/50">
+                      <span className="font-mono text-muted-foreground">
+                        {it.quantity} × {formatBDT(it.unit_price)}
+                      </span>
+                      <span className="font-mono text-sm font-bold text-foreground">
+                        {formatBDT(it.subtotal)}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* Desktop Product Items Table (>= 1024px) */}
+          <div className="hidden lg:block rounded-lg border">
             <Table containerClassName="max-h-[45vh] rounded-lg">
               <TableHeader>
                 <TableRow className="hover:bg-transparent">

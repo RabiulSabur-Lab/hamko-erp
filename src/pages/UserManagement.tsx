@@ -954,8 +954,8 @@ export function UserManagement() {
             />
           ) : (
             <div>
-              {/* Mobile Cards (screens < 768px) */}
-              <div className="block md:hidden divide-y divide-border/60">
+              {/* Mobile & Tablet Cards (< 1024px) */}
+              <div data-mobile-card-stack="" className="block lg:hidden">
                 {filteredUsers.map((u) => {
                   const isSelf =
                     (Boolean(u.email) && currentAuthUser?.email?.toLowerCase() === (u.email || "").toLowerCase()) ||
@@ -1068,8 +1068,8 @@ export function UserManagement() {
                 })}
               </div>
 
-              {/* Desktop Table (screens md+ >= 768px) */}
-              <div className="hidden md:block">
+              {/* Desktop Table (screens lg+ >= 1024px) */}
+              <div className="hidden lg:block">
                 <Table containerClassName="max-h-[calc(100vh-310px)]">
                   <TableHeader>
                     <TableRow className="hover:bg-transparent">
@@ -1269,8 +1269,60 @@ export function UserManagement() {
               No audit trail entries recorded for this filter yet. New database mutations will appear here automatically.
             </div>
           ) : (
-            <div className="overflow-x-auto max-h-80">
-              <Table>
+            <>
+              {/* Mobile & Tablet Stacked Audit Trail Cards (< 1024px) */}
+              <div data-mobile-card-stack="" className="block lg:hidden max-h-96 overflow-y-auto">
+                {auditLogs.map((log) => (
+                  <div key={log.id} className="space-y-2 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <p className="font-semibold text-sm text-foreground break-words">
+                          {log.actor_name || log.actor_email || "System / Trigger"}
+                        </p>
+                        <p className="text-[11px] font-mono text-muted-foreground mt-0.5">
+                          {new Date(log.created_at).toLocaleString()}
+                        </p>
+                      </div>
+                      <Badge
+                        variant={
+                          log.action === "DELETE"
+                            ? "destructive"
+                            : log.action === "INSERT"
+                              ? "default"
+                              : "secondary"
+                        }
+                        className="text-[10px] shrink-0"
+                      >
+                        {log.action}
+                      </Badge>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-border/50">
+                      <Badge variant="outline" className="text-[10px] font-mono">
+                        {log.table_name}
+                      </Badge>
+                      {log.actor_role && (
+                        <Badge variant="secondary" className="text-[10px]">
+                          {log.actor_role}
+                        </Badge>
+                      )}
+                      {log.record_id && (
+                        <span className="text-[10px] font-mono text-muted-foreground ml-auto">
+                          ID: {String(log.record_id).slice(0, 12)}
+                        </span>
+                      )}
+                    </div>
+                    {Array.isArray(log.changed_fields) && log.changed_fields.length > 0 && (
+                      <p className="text-[11px] text-muted-foreground break-words">
+                        <span className="font-semibold text-foreground/80">Fields:</span>{" "}
+                        {log.changed_fields.join(", ")}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+              {/* Desktop Audit Trail Table (>= 1024px) */}
+              <div className="hidden lg:block overflow-x-auto max-h-80">
+                <Table>
                 <TableHeader>
                   <TableRow className="hover:bg-transparent">
                     <TableHead className="text-xs">Timestamp</TableHead>
@@ -1325,7 +1377,8 @@ export function UserManagement() {
                   ))}
                 </TableBody>
               </Table>
-            </div>
+              </div>
+            </>
           )}
         </CardContent>
       </Card>

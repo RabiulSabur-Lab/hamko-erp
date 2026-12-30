@@ -165,13 +165,13 @@ export function DashboardPage() {
   const { navigate } = useRouter();
   const [mobileTab, setMobileTab] = useState<"dashboard" | "timeline">("dashboard");
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
-    typeof window !== "undefined" ? window.innerWidth < 768 : false,
+    typeof window !== "undefined" ? window.innerWidth < 1024 : false,
   );
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const mql = window.matchMedia("(max-width: 767px)");
-    const updateViewport = () => setIsMobileViewport(mql.matches || window.innerWidth < 768);
+    const mql = window.matchMedia("(max-width: 1023px)");
+    const updateViewport = () => setIsMobileViewport(mql.matches || window.innerWidth < 1024);
     updateViewport();
     mql.addEventListener?.("change", updateViewport);
     window.addEventListener("resize", updateViewport);
@@ -533,7 +533,7 @@ export function DashboardPage() {
     [lang],
   );
 
-  // ── 9-Tile Mobile Corporate 3-Column Utility Grid (3x3 — Strictly Mobile < 768px Only) ──
+  // ── 9-Tile Mobile/Tablet Corporate 3-Column Utility Grid (3x3 — Strictly < 1024px Only) ──
   const mobileUtilityModules = useMemo(
     () => [
       {
@@ -554,8 +554,8 @@ export function DashboardPage() {
       },
       {
         key: "products-stock",
-        label: lang === "bn" ? "পণ্য ও স্টক" : "Products & SKU",
-        sub: lang === "bn" ? "দর ও ক্যাটালগ" : "Price Catalog",
+        label: lang === "bn" ? "পণ্য ও স্টক" : "Products",
+        sub: lang === "bn" ? "দর ও ক্যাটালগ" : "SKU & Prices",
         icon: Package,
         iconStyle: "bg-blue-700/10 text-blue-800 dark:bg-blue-500/15 dark:text-blue-300 border-blue-700/20",
         onClick: () => navigate("products"),
@@ -617,11 +617,11 @@ export function DashboardPage() {
   );
 
   // ── Render ─────────────────────────────────────────────────────────────────
-  // Strict Responsive Separation: Mobile (<768px) renders ONLY the native mobile utility shell;
-  // Desktop (>=768px) renders ONLY the wide enterprise dashboard (KPIs, AI Insights, Full Charts & Wide Lists).
+  // Strict Responsive Separation: Mobile/Tablet (<1024px) renders ONLY the cohesive Card-View shell;
+  // Desktop (>=1024px) renders ONLY the wide enterprise dashboard (KPIs, AI Insights, Full Charts & Wide Lists).
   if (isMobileViewport) {
     return (
-      <div className="mobile-only-dashboard-shell md:hidden max-w-md mx-auto space-y-4">
+      <div className="mobile-only-dashboard-shell lg:hidden max-w-2xl mx-auto space-y-4">
         {/* 1. Unified Apple Liquid Glass Overview Card & Segmented Toggle Tabs (matches PC dashboard) */}
         {(connectionIssue || isFallbackData) && (
           <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-300/80 dark:border-amber-700/70 bg-amber-50/90 dark:bg-amber-950/40 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
@@ -765,26 +765,27 @@ export function DashboardPage() {
                 </span>
               </div>
 
-              {/* 3-Column Rounded Icon Grid (grid-cols-3 gap-3) */}
-              <div className="grid grid-cols-3 gap-3">
+              {/* 3-Column Rounded Icon Grid (grid-cols-3 gap-2.5 sm:gap-3) */}
+              <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
                 {mobileUtilityModules.map((mod) => {
                   const ModIcon = mod.icon;
                   return (
                     <button
                       key={mod.key}
                       type="button"
+                      data-apk-module-tile=""
                       onClick={mod.onClick}
-                      className="group flex flex-col items-center justify-center rounded-2xl border border-white/75 dark:border-white/10 bg-white/55 dark:bg-white/[0.04] backdrop-blur-md hover:bg-white/85 dark:hover:bg-white/[0.08] p-3 text-center shadow-xs transition-all active:scale-95 focus:outline-none"
+                      className="group flex flex-col items-center justify-center rounded-2xl border border-slate-200/90 dark:border-slate-700/80 bg-white dark:bg-slate-900/90 hover:border-primary/40 hover:shadow-md px-2 py-3 text-center shadow-sm transition-all active:scale-95 focus:outline-none min-w-0"
                     >
                       <div
-                        className={`flex h-11 w-11 items-center justify-center rounded-2xl border shadow-2xs ${mod.iconStyle}`}
+                        className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border shadow-2xs ${mod.iconStyle}`}
                       >
                         <ModIcon className="h-5 w-5" />
                       </div>
-                      <span className="mt-2 text-xs font-semibold text-foreground leading-tight line-clamp-1">
+                      <span className="mt-2 text-[11.5px] sm:text-xs font-semibold text-foreground leading-tight text-center break-words line-clamp-2 w-full">
                         {mod.label}
                       </span>
-                      <span className="mt-0.5 text-[10px] text-muted-foreground leading-tight line-clamp-1">
+                      <span className="mt-0.5 text-[10px] text-muted-foreground leading-tight text-center break-words line-clamp-2 w-full">
                         {mod.sub}
                       </span>
                     </button>
@@ -842,7 +843,7 @@ export function DashboardPage() {
               {recentOrders.length === 0 ? (
                 <div className="py-8 text-center text-xs text-muted-foreground">{t("noData")}</div>
               ) : (
-                <div className="space-y-2">
+                <div data-mobile-card-stack="">
                   {recentOrders.map((o, idx) => {
                     const statusLabel = String(o?.status || "Pending");
                     const isComplete = statusLabel === "Delivered";
@@ -850,7 +851,7 @@ export function DashboardPage() {
                       <div
                         key={o?.id || o?.order_number || idx}
                         onClick={() => navigate("orders")}
-                        className="flex items-center justify-between rounded-xl border border-white/70 dark:border-white/10 bg-white/35 dark:bg-white/[0.04] hover:bg-white/60 dark:hover:bg-white/[0.08] p-3 cursor-pointer transition-colors"
+                        className="flex items-center justify-between rounded-xl border border-border/80 bg-card hover:border-primary/40 p-3 cursor-pointer transition-colors"
                       >
                         <div className="flex items-start gap-2.5 min-w-0 flex-1">
                           <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary mt-0.5">
