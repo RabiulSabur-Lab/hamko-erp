@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.25",
-  "versionCode": 145,
+  "version": "1.2.26",
+  "versionCode": 146,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• style(apk): apply mobile/Capacitor-only visual skin on feat/apk-ui-ref (0fd86eb)\n• docs(design): add Google Stitch design-reference pipeline and mobile-only guardrails (4679ace)",
+  "releaseNotes": "• feat(ui): apply cohesive mobile/tablet (<1024px) & APK card-view across all pages (6990131)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-30T11:51:18.521Z"
+  "releasedAt": "2026-12-30T12:12:16.355Z"
 }
