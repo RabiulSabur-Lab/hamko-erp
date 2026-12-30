@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.27",
-  "versionCode": 147,
+  "version": "1.2.28",
+  "versionCode": 148,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• fix(ui): remove duplicate top-left menu button from mobile/tablet header (98edeaa)",
+  "releaseNotes": "• fix(apk,ui): resolve mobile/tablet AccountsPage overflow and CollectionDetailsModal receipt layout (6c0043b)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-30T12:45:50.210Z"
+  "releasedAt": "2026-12-30T17:37:14.632Z"
 }
