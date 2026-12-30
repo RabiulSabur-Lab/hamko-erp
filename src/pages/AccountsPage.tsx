@@ -1522,35 +1522,55 @@ export function AccountsPage() {
             <p className="text-[11px] text-muted-foreground mt-1">{t("collectionsMinusOutflows")}</p>
           </CardContent>
         </Card>
-        <Card interactive className="min-w-0 overflow-hidden col-span-2 sm:col-span-1">
-          <CardContent className="p-3 sm:p-4">
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-xs font-medium text-muted-foreground truncate">{t("totalDue")}</p>
-              <div className="flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/12 text-amber-600 dark:bg-amber-500/15 dark:text-amber-400 ring-1 ring-inset ring-amber-500/20">
+        <Card interactive className="min-w-0 overflow-hidden col-span-2 sm:col-span-1 border-amber-500/25 lg:border-white/80 dark:lg:border-white/15">
+          <CardContent className="p-3 sm:p-4 flex sm:block items-center justify-between gap-3">
+            <div className="flex items-center sm:justify-between gap-2.5 min-w-0">
+              <div className="flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/12 text-amber-600 dark:bg-amber-500/15 dark:text-amber-400 ring-1 ring-inset ring-amber-500/20 sm:order-2">
                 <BookOpen className="h-4 w-4" />
               </div>
+              <p className="text-xs font-medium text-muted-foreground truncate sm:order-1">{t("totalDue")}</p>
             </div>
-            <p className="text-base sm:text-xl font-bold tabular-nums tracking-tight mt-2 text-amber-600 dark:text-amber-400 truncate">{formatBDT(totalDue)}</p>
+            <p className="text-base sm:text-xl font-bold tabular-nums tracking-tight sm:mt-2 text-amber-600 dark:text-amber-400 shrink-0 truncate">{formatBDT(totalDue)}</p>
           </CardContent>
         </Card>
       </div>
 
-      <div className="flex flex-wrap items-center justify-end gap-2">
+      <div className="flex flex-wrap items-center justify-start lg:justify-end gap-2">
         {isOfflineMode && (
           <Badge variant="outline" className="gap-1 border-amber-500/40 bg-amber-50 text-amber-700 dark:bg-amber-950/30 dark:text-amber-400">
             <span className="h-1.5 w-1.5 rounded-full bg-amber-500 animate-pulse" />
             Offline Mode
           </Badge>
         )}
-        <Button variant="outline" size="sm" onClick={() => loadAccountsData(true)} disabled={loading} title="Live cloud sync" className="gap-1.5">
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => loadAccountsData(true)}
+          disabled={loading}
+          title="Live cloud sync"
+          className="gap-1.5 rounded-full lg:rounded-md min-h-[42px] lg:min-h-0 px-3.5 lg:px-3"
+        >
           <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin text-primary' : ''}`} />
           <span className="sm:hidden">{loading ? "..." : "Sync"}</span>
           <span className="hidden sm:inline">{loading ? "Syncing..." : "Live Sync"}</span>
         </Button>
         {isManagerOrAdmin && (
-          <Button size="sm" variant="outline" onClick={openExpense}><Plus className="h-4 w-4" /> {t("expenseEntry")}</Button>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={openExpense}
+            className="rounded-full lg:rounded-md min-h-[42px] lg:min-h-0 px-3.5 lg:px-3 border-rose-500/25 bg-rose-50/70 text-rose-700 hover:bg-rose-100/80 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-500/30 lg:border-input lg:bg-background lg:text-foreground lg:hover:bg-accent"
+          >
+            <Plus className="h-4 w-4" /> {t("expenseEntry")}
+          </Button>
         )}
-        <Button size="sm" onClick={openCollection}><Plus className="h-4 w-4" /> {t("cashCollection")}</Button>
+        <Button
+          size="sm"
+          onClick={openCollection}
+          className="rounded-full lg:rounded-md min-h-[42px] lg:min-h-0 px-4 lg:px-3"
+        >
+          <Plus className="h-4 w-4" /> {t("cashCollection")}
+        </Button>
       </div>
 
       <Tabs value={tab} onValueChange={setTab} className="min-w-0 max-w-full">
