@@ -324,7 +324,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
       <div className="relative z-10 lg:pl-56 xl:pl-60 min-w-0">
         {isMobileViewport ? (
           /* Mobile Top Header (<768px): Synchronized Apple Liquid Glass matching Desktop Web Header with safe-area & 40px+ touch targets */
-          <header className="md:hidden sticky top-0 z-20 flex min-h-14 pt-[env(safe-area-inset-top)] items-center gap-1.5 border-b border-white/75 dark:border-white/12 bg-white/65 dark:bg-slate-950/65 text-foreground px-2.5 backdrop-blur-2xl backdrop-saturate-200 shadow-[0_4px_24px_0_rgba(31,38,135,0.05)] dark:shadow-[0_4px_24px_0_rgba(0,0,0,0.3)]">
+          <header data-apk-header="" className="md:hidden sticky top-0 z-20 flex min-h-14 pt-[env(safe-area-inset-top)] items-center gap-1.5 border-b border-white/75 dark:border-white/12 bg-white/65 dark:bg-slate-950/65 text-foreground px-2.5 backdrop-blur-2xl backdrop-saturate-200 shadow-[0_4px_24px_0_rgba(31,38,135,0.05)] dark:shadow-[0_4px_24px_0_rgba(0,0,0,0.3)]">
             {activeRoute !== "dashboard" && (
               <Button
                 variant="ghost"
@@ -707,7 +707,10 @@ export function AppLayout({ children }: { children: ReactNode }) {
         )}
 
         {/* Page content */}
-        <main className={isMobileViewport ? "p-3.5 pb-[calc(6rem+env(safe-area-inset-bottom))]" : "px-4 py-4 sm:px-6 lg:px-8 lg:py-5"}>
+        <main
+          data-apk-main={isMobileViewport ? "" : undefined}
+          className={isMobileViewport ? "p-3.5 pb-[calc(6rem+env(safe-area-inset-bottom))]" : "px-4 py-4 sm:px-6 lg:px-8 lg:py-5"}
+        >
           <div className={isMobileViewport ? "w-full min-w-0" : "mx-auto w-full max-w-[1520px] min-w-0"}>
             {children}
           </div>
@@ -717,6 +720,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
       {/* Fixed Mobile Bottom Navigation Bar — STRICTLY mounted on Mobile Viewports (< 768px) only */}
       {isMobileViewport && (
       <nav
+        data-apk-bottom-nav=""
         aria-label="Mobile quick navigation"
         className="fixed bottom-0 inset-x-0 z-30 md:hidden pb-[env(safe-area-inset-bottom)] border-t border-white/75 dark:border-white/12 bg-white/75 dark:bg-slate-950/75 backdrop-blur-2xl backdrop-saturate-200 shadow-[0_-4px_24px_rgba(31,38,135,0.06)] dark:shadow-[0_-4px_24px_rgba(0,0,0,0.35)] print:hidden"
       >
@@ -724,6 +728,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
           {/* 1. Home / Dashboard */}
           <button
             type="button"
+            data-apk-nav-active={activeRoute === "dashboard" ? "true" : "false"}
             onClick={() => {
               setSidebarOpen(false);
               navigate("dashboard");
@@ -742,6 +747,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
           {/* 2. Orders */}
           <button
             type="button"
+            data-apk-nav-active={activeRoute === "orders" && path !== "/orders/create" ? "true" : "false"}
             onClick={() => {
               setSidebarOpen(false);
               navigate("orders");
@@ -761,6 +767,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
           <div className="flex flex-col items-center justify-center">
             <button
               type="button"
+              data-apk-fab=""
               onClick={() => {
                 setSidebarOpen(false);
                 navigate("orders/create");
@@ -778,6 +785,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
           {/* 4. Customers (CRM) */}
           <button
             type="button"
+            data-apk-nav-active={activeRoute === "customers" ? "true" : "false"}
             onClick={() => {
               setSidebarOpen(false);
               navigate("customers");

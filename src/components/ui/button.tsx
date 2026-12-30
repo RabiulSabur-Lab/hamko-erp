@@ -32,7 +32,14 @@ export interface ButtonProps
 
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
   ({ className, variant, size, ...props }, ref) => (
-    <button ref={ref} className={cn(buttonVariants({ variant, size, className }))} {...props} />
+    <button
+      ref={ref}
+      data-apk-button=""
+      data-apk-button-variant={variant ?? "default"}
+      data-apk-button-size={size ?? "default"}
+      className={cn(buttonVariants({ variant, size, className }))}
+      {...props}
+    />
   ),
 );
 Button.displayName = "Button";

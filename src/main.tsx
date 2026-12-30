@@ -5,6 +5,7 @@ import { Capacitor } from "@capacitor/core";
 import { CapacitorUpdater } from "@capgo/capacitor-updater";
 import { Toaster } from "sonner";
 import "./styles.css";
+import "./styles/apk-skin.css";
 import { AuthProvider } from "./lib/auth";
 import { UsersProvider } from "./context/UsersContext";
 import { ThemeProvider, useTheme } from "./lib/theme";
@@ -64,6 +65,15 @@ if (typeof window !== "undefined") {
     registerServiceWorker();
   } catch (e) {
     console.warn("[app] Auto cleanup error:", e);
+  }
+
+  // Scope mobile APK-only visual skin strictly to native Capacitor builds (desktop/web untouched)
+  try {
+    if (Capacitor.isNativePlatform()) {
+      document.documentElement.classList.add("apk-native-ui");
+    }
+  } catch {
+    // Ignore platform check error
   }
 
   // Notify Capgo updater that the app initialized successfully
