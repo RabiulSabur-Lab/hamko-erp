@@ -336,16 +336,8 @@ export function AppLayout({ children }: { children: ReactNode }) {
                 <ArrowLeft className="h-5 w-5" />
               </Button>
             )}
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-9 w-9 sm:h-10 sm:w-10 shrink-0"
-              onClick={() => setSidebarOpen(true)}
-            >
-              <Menu className="h-5 w-5" />
-            </Button>
 
-            <div className="flex-1 min-w-0 px-0.5">
+            <div className="flex-1 min-w-0 px-1">
               <h1 className="text-sm sm:text-base font-bold leading-tight truncate text-foreground">
                 {t(navItems.find((n) => String(n.path) === String(activeRoute))?.key ?? "dashboard")}
               </h1>
