@@ -99,6 +99,7 @@ export function Dialog({ open, onClose, title, description, children, className,
       <div
         role="dialog"
         aria-modal="true"
+        data-apk-dialog=""
         style={viewportMaxHeight ? { maxHeight: `${viewportMaxHeight}px` } : undefined}
         className={cn(
           "relative z-50 w-full rounded-xl border bg-card p-4 sm:p-6 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-lg max-h-[92dvh] sm:max-h-[90vh] overflow-y-auto overscroll-contain animate-in fade-in zoom-in-95 print:static print:p-0 print:border-none print:shadow-none print:max-h-none print:overflow-visible print:bg-transparent print:w-full",

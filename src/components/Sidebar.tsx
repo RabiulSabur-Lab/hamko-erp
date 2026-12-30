@@ -66,6 +66,7 @@ export const Sidebar: FC<SidebarProps> = ({ open, onClose, unreadCount = 0 }) =>
 
   return (
     <aside
+      data-apk-sidebar=""
       className={cn(
         "fixed inset-y-0 left-0 z-40 w-56 xl:w-60 transform border-r border-white/75 dark:border-white/12 bg-white/45 dark:bg-slate-950/50 backdrop-blur-2xl backdrop-saturate-200 text-sidebar-foreground transition-transform duration-300 ease-in-out lg:translate-x-0 shadow-[4px_0_32px_0_rgba(31,38,135,0.06)] dark:shadow-[4px_0_32px_0_rgba(0,0,0,0.35)]",
         open ? "translate-x-0" : "-translate-x-full",
@@ -90,6 +91,7 @@ export const Sidebar: FC<SidebarProps> = ({ open, onClose, unreadCount = 0 }) =>
           return (
             <button
               key={item.key}
+              data-apk-sidebar-item=""
               onClick={() => {
                 navigate(item.path);
                 onClose();

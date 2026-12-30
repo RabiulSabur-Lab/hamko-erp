@@ -12,7 +12,7 @@ export function Tabs({ value, onValueChange, children, className }: { value: str
 }
 
 export function TabsList({ children, className }: { children: ReactNode; className?: string }) {
-  return <div className={cn("inline-flex h-10 items-center justify-center rounded-lg bg-muted p-1 text-muted-foreground", className)}>{children}</div>;
+  return <div data-apk-tabs-list="" className={cn("inline-flex h-10 items-center justify-center rounded-lg bg-muted p-1 text-muted-foreground", className)}>{children}</div>;
 }
 
 export function TabsTrigger({ value, children, className }: { value: string; children: ReactNode; className?: string }) {
@@ -20,6 +20,8 @@ export function TabsTrigger({ value, children, className }: { value: string; chi
   const active = ctx.value === value;
   return (
     <button
+      data-apk-tabs-trigger=""
+      data-apk-active={active ? "true" : "false"}
       onClick={() => ctx.onValueChange(value)}
       className={cn(
         "inline-flex items-center justify-center whitespace-nowrap rounded-md px-3 py-1.5 text-sm font-medium ring-offset-background transition-all",
