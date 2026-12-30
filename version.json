@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.24",
-  "versionCode": 144,
+  "version": "1.2.25",
+  "versionCode": 145,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• fix(android,ui): eliminate WebView select theme leak, unify splash assets, and standardize opaque portal dropdowns (12a26b1)",
+  "releaseNotes": "• style(apk): apply mobile/Capacitor-only visual skin on feat/apk-ui-ref (0fd86eb)\n• docs(design): add Google Stitch design-reference pipeline and mobile-only guardrails (4679ace)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-30T11:12:39.314Z"
+  "releasedAt": "2026-12-30T11:51:18.521Z"
 }
