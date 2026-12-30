@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="colorPrimary">#0EA5E9</color>
+    <color name="colorPrimaryDark">#0284C7</color>
+    <color name="colorAccent">#0EA5E9</color>
+
+    <!-- Consistent light-mode window, splash, and native dialog/popup tokens -->
+    <color name="splashBackground">#F3F7FC</color>
+    <color name="appWindowBackground">#F3F7FC</color>
+    <color name="dialogBackground">#FFFFFF</color>
+    <color name="dialogTextPrimary">#0F172A</color>
+    <color name="dialogTextSecondary">#475569</color>
+    <color name="dialogDivider">#E2E8F0</color>
+    <color name="dialogHighlight">#1F0EA5E9</color>
+</resources>

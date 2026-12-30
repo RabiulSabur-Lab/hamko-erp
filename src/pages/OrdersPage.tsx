@@ -24,7 +24,6 @@ import {
   Eye,
   Printer,
   ExternalLink,
-  ChevronDown,
   Clock,
   CheckCircle2,
   Truck,
@@ -2293,23 +2292,20 @@ export function OrdersPage() {
                       </div>
 
                       {canModifyOrder(o) ? (
-                        <div className="relative inline-flex items-center">
-                          <select
-                            value={o.status}
-                            onChange={(e) => updateStatus(o, e.target.value)}
-                            className={cn(
-                              "h-7 text-xs font-semibold rounded-full border px-2.5 py-0.5 appearance-none pr-6 cursor-pointer focus:outline-none focus:ring-2 focus:ring-offset-1 transition-all shadow-2xs",
-                              getOrderStatusBadgeClass(o.status)
-                            )}
-                          >
-                            {statuses.map((s) => (
-                              <option key={s} value={s} className="bg-background text-foreground font-normal">
-                                {t(s.toLowerCase()) || s}
-                              </option>
-                            ))}
-                          </select>
-                          <ChevronDown className="w-3 h-3 absolute right-2 pointer-events-none opacity-60" />
-                        </div>
+                        <Select
+                          value={o.status}
+                          onChange={(e) => updateStatus(o, e.target.value)}
+                          className={cn(
+                            "h-7 w-auto min-w-[96px] text-xs font-semibold rounded-full border px-2.5 py-0.5 shadow-2xs",
+                            getOrderStatusBadgeClass(o.status)
+                          )}
+                        >
+                          {statuses.map((s) => (
+                            <option key={s} value={s}>
+                              {t(s.toLowerCase()) || s}
+                            </option>
+                          ))}
+                        </Select>
                       ) : (
                         <span
                           className={cn(
@@ -2485,24 +2481,21 @@ export function OrdersPage() {
                         <TableCell className="text-sm">{formatDate(o.order_date)}</TableCell>
                         <TableCell>
                           {canModifyOrder(o) ? (
-                            <div className="relative inline-flex items-center">
-                              <select
-                                value={o.status}
-                                onChange={(e) => updateStatus(o, e.target.value)}
-                                className={cn(
-                                  "h-7 text-xs font-semibold rounded-full border px-2.5 py-0.5 appearance-none pr-6 cursor-pointer focus:outline-none focus:ring-2 focus:ring-offset-1 transition-all shadow-2xs",
-                                  getOrderStatusBadgeClass(o.status)
-                                )}
-                                title={`Current status: ${o.status}. Click to change.`}
-                              >
-                                {statuses.map((s) => (
-                                  <option key={s} value={s} className="bg-background text-foreground font-normal">
-                                    {t(s.toLowerCase()) || s}
-                                  </option>
-                                ))}
-                              </select>
-                              <ChevronDown className="w-3 h-3 absolute right-2 pointer-events-none opacity-60" />
-                            </div>
+                            <Select
+                              value={o.status}
+                              onChange={(e) => updateStatus(o, e.target.value)}
+                              className={cn(
+                                "h-7 w-auto min-w-[96px] text-xs font-semibold rounded-full border px-2.5 py-0.5 shadow-2xs",
+                                getOrderStatusBadgeClass(o.status)
+                              )}
+                              title={`Current status: ${o.status}. Click to change.`}
+                            >
+                              {statuses.map((s) => (
+                                <option key={s} value={s}>
+                                  {t(s.toLowerCase()) || s}
+                                </option>
+                              ))}
+                            </Select>
                           ) : (
                             <span
                               className={cn(

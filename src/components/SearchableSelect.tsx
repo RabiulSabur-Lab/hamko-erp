@@ -2,6 +2,7 @@ import { useState, useRef, useEffect, useMemo, useDeferredValue } from "react";
 import { createPortal } from "react-dom";
 import { Search, ChevronDown, X, Check } from "lucide-react";
 import { toBnDigit, isBengaliMode } from "@/lib/utils";
+import { pushBackButtonModalHandler } from "@/components/ui/dialog";
 
 export interface SearchableOption {
   value: string;
@@ -62,20 +63,35 @@ export function SearchableSelect({
     left: number;
     width: number;
     showAbove: boolean;
-  }>({ top: 0, left: 0, width: 0, showAbove: false });
+    computedMaxHeight: number;
+  }>({ top: 0, left: 0, width: 0, showAbove: false, computedMaxHeight: 320 });
 
   const updatePosition = () => {
     if (!containerRef.current) return;
     const rect = containerRef.current.getBoundingClientRect();
-    const spaceBelow = window.innerHeight - rect.bottom;
+    const vv = window.visualViewport;
+    const viewportHeight = vv ? vv.height : window.innerHeight;
+    const viewportTop = vv ? vv.offsetTop : 0;
+    const viewportWidth = window.innerWidth;
+    const margin = 8;
+
+    const spaceBelow = Math.max(0, viewportTop + viewportHeight - rect.bottom - margin);
+    const spaceAbove = Math.max(0, rect.top - viewportTop - margin);
     const numericHeight = typeof maxHeight === "number" ? maxHeight : 350;
-    const showAbove = spaceBelow < numericHeight && rect.top > numericHeight;
-    const computedWidth = Math.max(rect.width, minWidth || 350);
+    const showAbove = spaceBelow < Math.min(numericHeight, 220) && spaceAbove > spaceBelow;
+    const availableSpace = showAbove ? spaceAbove : spaceBelow;
+    const computedMaxHeight = Math.max(140, Math.min(numericHeight, Math.floor(availableSpace - 56)));
+
+    const computedWidth = Math.min(
+      Math.max(rect.width, minWidth || 350),
+      Math.max(220, viewportWidth - margin * 2),
+    );
 
     let left = rect.left;
-    if (left + computedWidth > window.innerWidth - 12) {
-      left = Math.max(12, window.innerWidth - computedWidth - 12);
+    if (left + computedWidth > viewportWidth - margin) {
+      left = Math.max(margin, viewportWidth - computedWidth - margin);
     }
+    if (left < margin) left = margin;
 
     const newTop = showAbove ? rect.top - 4 : rect.bottom + 4;
 
@@ -84,7 +100,8 @@ export function SearchableSelect({
         prev.top === newTop &&
         prev.left === left &&
         prev.width === computedWidth &&
-        prev.showAbove === showAbove
+        prev.showAbove === showAbove &&
+        prev.computedMaxHeight === computedMaxHeight
       ) {
         return prev;
       }
@@ -93,16 +110,19 @@ export function SearchableSelect({
         left,
         width: computedWidth,
         showAbove,
+        computedMaxHeight,
       };
     });
   };
 
-  // Close dropdown when clicking outside
+  // Close dropdown when clicking/tapping outside or pressing Android Back
   useEffect(() => {
     if (!isOpen) return;
-    function handleClickOutside(event: MouseEvent) {
-      const target = event.target as Node;
+    const unregisterBack = pushBackButtonModalHandler(() => setIsOpen(false));
+    function handleClickOutside(event: MouseEvent | TouchEvent) {
+      const target = event.target as Node | null;
       if (
+        target &&
         containerRef.current &&
         !containerRef.current.contains(target) &&
         (!menuRef.current || !menuRef.current.contains(target))
@@ -110,9 +130,22 @@ export function SearchableSelect({
         setIsOpen(false);
       }
     }
-    document.addEventListener("mousedown", handleClickOutside);
+    function handleEscapeCapture(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        setIsOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", handleClickOutside, true);
+    document.addEventListener("touchstart", handleClickOutside, true);
+    window.addEventListener("keydown", handleEscapeCapture, true);
     return () => {
-      document.removeEventListener("mousedown", handleClickOutside);
+      unregisterBack();
+      document.removeEventListener("mousedown", handleClickOutside, true);
+      document.removeEventListener("touchstart", handleClickOutside, true);
+      window.removeEventListener("keydown", handleEscapeCapture, true);
     };
   }, [isOpen]);
 
@@ -126,13 +159,23 @@ export function SearchableSelect({
         updatePosition();
       }, 20);
 
-      window.addEventListener("scroll", updatePosition, true);
+      const handleScroll = (event: Event) => {
+        const target = event.target;
+        if (target instanceof Node && menuRef.current?.contains(target)) {
+          return;
+        }
+        updatePosition();
+      };
+
+      window.addEventListener("scroll", handleScroll, true);
       window.addEventListener("resize", updatePosition);
+      window.visualViewport?.addEventListener("resize", updatePosition);
 
       return () => {
         clearTimeout(timer);
-        window.removeEventListener("scroll", updatePosition, true);
+        window.removeEventListener("scroll", handleScroll, true);
         window.removeEventListener("resize", updatePosition);
+        window.visualViewport?.removeEventListener("resize", updatePosition);
       };
     }
   }, [isOpen]);
@@ -219,13 +262,21 @@ export function SearchableSelect({
               bottom: dropdownPos.showAbove ? `${window.innerHeight - dropdownPos.top}px` : undefined,
               left: `${dropdownPos.left}px`,
               width: `${dropdownPos.width}px`,
+              maxWidth: "calc(100vw - 16px)",
               zIndex: 9999,
+              isolation: "isolate",
+              backgroundColor: "hsl(var(--popover))",
+              color: "hsl(var(--popover-foreground))",
             }
-          : undefined
+          : {
+              isolation: "isolate",
+              backgroundColor: "hsl(var(--popover))",
+              color: "hsl(var(--popover-foreground))",
+            }
       }
       className={`${
         usePortal ? "" : "absolute left-0 top-full z-[100] mt-1 w-full"
-      } min-w-[350px] rounded-lg border border-border bg-popover text-popover-foreground shadow-2xl animate-in fade-in-0 zoom-in-95 ${menuClassName}`}
+      } max-w-[calc(100vw-16px)] rounded-lg border border-border bg-popover text-popover-foreground shadow-2xl animate-in fade-in-0 zoom-in-95 ${menuClassName}`}
     >
       {/* Search Input Header */}
       <div className="flex items-center border-b px-3 py-2 gap-2 bg-muted/40 rounded-t-lg">
@@ -237,7 +288,7 @@ export function SearchableSelect({
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={handleKeyDown}
           placeholder={searchPlaceholder}
-          className="w-full bg-transparent text-xs outline-none placeholder:text-muted-foreground font-medium"
+          className="w-full bg-transparent text-xs text-popover-foreground outline-none placeholder:text-muted-foreground font-medium"
         />
         {query && (
           <button
@@ -253,8 +304,13 @@ export function SearchableSelect({
       {/* Options List */}
       <div
         ref={listRef}
-        style={{ maxHeight: typeof maxHeight === "number" ? `${maxHeight}px` : maxHeight }}
-        className="overflow-y-auto p-1.5 text-xs divide-y divide-border/20 scrollbar-thin"
+        style={{
+          maxHeight:
+            typeof maxHeight === "number"
+              ? `${usePortal ? dropdownPos.computedMaxHeight : maxHeight}px`
+              : maxHeight,
+        }}
+        className="overflow-y-auto overscroll-contain p-1.5 text-xs divide-y divide-border/20 scrollbar-thin"
       >
         {visibleOptions.length === 0 ? (
           <p className="py-6 text-center text-muted-foreground">No matching options</p>
@@ -266,7 +322,8 @@ export function SearchableSelect({
               <div
                 key={opt.value}
                 onMouseEnter={() => setHighlightedIndex(idx)}
-                onClick={() => {
+                onClick={(e) => {
+                  e.stopPropagation();
                   onChange(opt.value);
                   setIsOpen(false);
                   setQuery("");

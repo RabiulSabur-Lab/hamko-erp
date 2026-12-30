@@ -8,6 +8,7 @@ import android.os.Bundle;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.core.content.pm.PackageInfoCompat;
+import androidx.core.splashscreen.SplashScreen;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
@@ -16,6 +17,7 @@ public class MainActivity extends BridgeActivity {
 
   @Override
   public void onCreate(Bundle savedInstanceState) {
+    SplashScreen.installSplashScreen(this);
     registerPlugin(ApkInstallerPlugin.class);
     registerPlugin(NativePrintPlugin.class);
     registerPlugin(BiometricAuthPlugin.class);

@@ -21,6 +21,11 @@ function applyDocumentTheme(theme: Theme) {
   root.dataset.theme = theme;
   root.style.colorScheme = theme;
 
+  const metaColorScheme = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+  if (metaColorScheme) {
+    metaColorScheme.setAttribute("content", theme);
+  }
+
   const metaThemeColor = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
   if (metaThemeColor) {
     metaThemeColor.setAttribute("content", isDark ? DARK_THEME_COLOR : LIGHT_THEME_COLOR);

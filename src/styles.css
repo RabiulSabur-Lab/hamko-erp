@@ -119,6 +119,18 @@ html {
   color: hsl(var(--foreground));
 }
 
+/* Defensive opaque contrast for any native select/option fallback across OEM WebViews */
+select {
+  color: hsl(var(--foreground));
+  background-color: hsl(var(--background));
+}
+
+select option,
+select optgroup {
+  background-color: hsl(var(--popover));
+  color: hsl(var(--popover-foreground));
+}
+
 /* Ergonomic Enterprise Desktop Scaling (prevents zoomed-in feel on 125%/150% DPI laptops & large monitors) */
 @media (min-width: 1024px) {
   html {

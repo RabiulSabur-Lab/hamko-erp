@@ -801,11 +801,11 @@ export function CustomersPage() {
                           </p>
                         </div>
 
-                        <select
+                        <Select
                           value={c.status === "Inactive" || c.is_active === false ? "Inactive" : "Active"}
                           onChange={(e) => handleStatusChange(c, e.target.value as "Active" | "Inactive")}
                           disabled={!canModifyCustomer(c)}
-                          className={`text-xs font-semibold rounded-md border px-2 py-1 outline-none transition-colors ${
+                          className={`h-7 w-auto min-w-[84px] text-xs font-semibold rounded-md border px-2 py-1 ${
                             (c.status === "Inactive" || c.is_active === false)
                               ? "bg-amber-50 text-amber-700 border-amber-300 dark:bg-amber-950/40 dark:text-amber-400 dark:border-amber-800"
                               : "bg-emerald-50 text-emerald-700 border-emerald-300 dark:bg-emerald-950/40 dark:text-emerald-400 dark:border-emerald-800"
@@ -813,7 +813,7 @@ export function CustomersPage() {
                         >
                           <option value="Active">Active</option>
                           <option value="Inactive">Inactive</option>
-                        </select>
+                        </Select>
                       </div>
 
                       {/* Meta Tags: Type, Area, Assigned Officer */}
@@ -990,11 +990,11 @@ export function CustomersPage() {
                             </div>
                           </TableCell>
                           <TableCell className="py-2.5 whitespace-nowrap">
-                            <select
+                            <Select
                               value={c.status === "Inactive" || c.is_active === false ? "Inactive" : "Active"}
                               onChange={(e) => handleStatusChange(c, e.target.value as "Active" | "Inactive")}
                               disabled={!canModifyCustomer(c)}
-                              className={`text-xs font-semibold rounded-md border px-2 py-0.5 outline-none transition-colors ${
+                              className={`h-7 w-auto min-w-[84px] text-xs font-semibold rounded-md border px-2 py-0.5 ${
                                 (c.status === "Inactive" || c.is_active === false)
                                   ? "bg-amber-50 text-amber-700 border-amber-300 dark:bg-amber-950/40 dark:text-amber-400 dark:border-amber-800"
                                   : "bg-emerald-50 text-emerald-700 border-emerald-300 dark:bg-emerald-950/40 dark:text-emerald-400 dark:border-emerald-800"
@@ -1003,7 +1003,7 @@ export function CustomersPage() {
                             >
                               <option value="Active">Active</option>
                               <option value="Inactive">Inactive</option>
-                            </select>
+                            </Select>
                           </TableCell>
                           <TableCell className="py-2.5 whitespace-nowrap"><Badge variant="secondary" className="text-[10px]">{t(c.customer_type.toLowerCase())}</Badge></TableCell>
                           <TableCell className="text-sm font-medium py-2.5 whitespace-nowrap">

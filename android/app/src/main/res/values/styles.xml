@@ -3,21 +3,85 @@
 
     <!-- Base application theme aligned with the web ERP light aesthetic. -->
     <style name="AppTheme" parent="Theme.AppCompat.Light.DarkActionBar">
-        <!-- Customize your theme here. -->
         <item name="colorPrimary">@color/colorPrimary</item>
         <item name="colorPrimaryDark">@color/colorPrimaryDark</item>
         <item name="colorAccent">@color/colorAccent</item>
+        <item name="colorControlHighlight">@color/dialogHighlight</item>
+        <item name="alertDialogTheme">@style/AppTheme.Dialog.Alert</item>
+        <item name="android:alertDialogTheme">@style/AppTheme.Framework.Dialog.Alert</item>
     </style>
 
+    <!-- Active runtime theme: explicitly configures opaque dialog/popup surfaces,
+         dividers, and readable text so OEM AlertDialog / SelectPopupDialog never
+         inherits splash or mismatched foreground colors. -->
     <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.Light.NoActionBar">
         <item name="windowActionBar">false</item>
         <item name="windowNoTitle">true</item>
-        <item name="android:windowBackground">#F3F7FC</item>
-        <item name="android:statusBarColor">#F3F7FC</item>
+        <item name="colorPrimary">@color/colorPrimary</item>
+        <item name="colorPrimaryDark">@color/colorPrimaryDark</item>
+        <item name="colorAccent">@color/colorAccent</item>
+        <item name="android:windowBackground">@color/appWindowBackground</item>
+        <item name="android:colorBackground">@color/appWindowBackground</item>
+        <item name="android:colorBackgroundFloating">@color/dialogBackground</item>
+        <item name="android:statusBarColor">@color/appWindowBackground</item>
         <item name="android:windowLightStatusBar">true</item>
+        <item name="android:textColorPrimary">@color/dialogTextPrimary</item>
+        <item name="android:textColorSecondary">@color/dialogTextSecondary</item>
+        <item name="textColorAlertDialogListItem">@color/dialogTextPrimary</item>
+        <item name="colorControlHighlight">@color/dialogHighlight</item>
+        <item name="android:colorControlHighlight">@color/dialogHighlight</item>
+        <item name="android:listDivider">@drawable/dialog_list_divider</item>
+        <item name="alertDialogTheme">@style/AppTheme.Dialog.Alert</item>
+        <item name="android:alertDialogTheme">@style/AppTheme.Framework.Dialog.Alert</item>
+        <item name="dialogTheme">@style/AppTheme.Dialog.Alert</item>
+        <item name="android:dialogTheme">@style/AppTheme.Framework.Dialog.Alert</item>
+        <item name="popupMenuStyle">@style/AppTheme.PopupMenu</item>
+        <item name="android:popupMenuStyle">@style/AppTheme.Framework.PopupMenu</item>
     </style>
 
+    <!-- AppCompat AlertDialog / Dialog style -->
+    <style name="AppTheme.Dialog.Alert" parent="Theme.AppCompat.Light.Dialog.Alert">
+        <item name="colorPrimary">@color/colorPrimary</item>
+        <item name="colorAccent">@color/colorAccent</item>
+        <item name="android:windowBackground">@drawable/dialog_surface_bg</item>
+        <item name="android:colorBackground">@color/dialogBackground</item>
+        <item name="android:colorBackgroundFloating">@color/dialogBackground</item>
+        <item name="android:textColorPrimary">@color/dialogTextPrimary</item>
+        <item name="android:textColorSecondary">@color/dialogTextSecondary</item>
+        <item name="textColorAlertDialogListItem">@color/dialogTextPrimary</item>
+        <item name="colorControlHighlight">@color/dialogHighlight</item>
+        <item name="android:colorControlHighlight">@color/dialogHighlight</item>
+        <item name="android:listDivider">@drawable/dialog_list_divider</item>
+    </style>
+
+    <!-- Android Framework AlertDialog style used by System WebView SelectPopupDialog / pickers -->
+    <style name="AppTheme.Framework.Dialog.Alert" parent="android:Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorPrimary">@color/colorPrimary</item>
+        <item name="android:colorAccent">@color/colorAccent</item>
+        <item name="android:windowBackground">@drawable/dialog_surface_bg</item>
+        <item name="android:colorBackground">@color/dialogBackground</item>
+        <item name="android:colorBackgroundFloating">@color/dialogBackground</item>
+        <item name="android:textColorPrimary">@color/dialogTextPrimary</item>
+        <item name="android:textColorSecondary">@color/dialogTextSecondary</item>
+        <item name="android:colorControlHighlight">@color/dialogHighlight</item>
+        <item name="android:listDivider">@drawable/dialog_list_divider</item>
+    </style>
+
+    <style name="AppTheme.PopupMenu" parent="Widget.AppCompat.Light.PopupMenu">
+        <item name="android:popupBackground">@drawable/dialog_surface_bg</item>
+    </style>
+
+    <style name="AppTheme.Framework.PopupMenu" parent="android:Widget.Material.Light.PopupMenu">
+        <item name="android:popupBackground">@drawable/dialog_surface_bg</item>
+    </style>
+
+    <!-- Launch theme: NEVER sets View-level android:background (which leaks across
+         Activity.setTheme onto AlertDialog / ListView popups). Uses AndroidX SplashScreen
+         and window-only windowBackground which AppTheme.NoActionBar cleanly replaces. -->
     <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
-        <item name="android:background">@drawable/splash</item>
+        <item name="windowSplashScreenBackground">@color/splashBackground</item>
+        <item name="windowSplashScreenAnimatedIcon">@mipmap/ic_launcher_foreground</item>
+        <item name="postSplashScreenTheme">@style/AppTheme.NoActionBar</item>
+        <item name="android:windowBackground">@drawable/splash</item>
     </style>
 </resources>

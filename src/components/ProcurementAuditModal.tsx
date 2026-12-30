@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo } from "react";
 import { Dialog } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { formatBDT } from "@/lib/utils";
@@ -171,10 +172,10 @@ export function ProcurementAuditModal({ open, onClose, supplierId }: Procurement
           </div>
 
           <div className="flex items-center gap-2">
-            <select
+            <Select
               value={actionFilter}
               onChange={(e) => setActionFilter(e.target.value)}
-              className="h-9 text-xs rounded-md border border-input bg-background px-3 py-1 text-foreground shadow-sm focus:outline-none focus:ring-1 focus:ring-ring"
+              className="h-9 w-auto min-w-[150px] text-xs px-3 py-1 shadow-sm"
             >
               <option value="ALL">All Actions</option>
               <option value="CREATE_INVOICE">Invoices (Chalans)</option>
@@ -182,7 +183,7 @@ export function ProcurementAuditModal({ open, onClose, supplierId }: Procurement
               <option value="RECORD_DEBIT_NOTE">Debit Notes / Returns</option>
               <option value="UPDATE_SUPPLIER">Supplier Updates</option>
               <option value="RESTORE_BACKUP">Data Restorations</option>
-            </select>
+            </Select>
 
             <Button
               variant="outline"

@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
+import { SearchableSelect, type SearchableOption } from "@/components/SearchableSelect";
 import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
 import { Dialog } from "@/components/ui/dialog";
@@ -1237,14 +1238,21 @@ export function InventoryPage() {
           </div>
           <div className="space-y-1.5">
             <Label>{t("product")}</Label>
-            <Select value={form.product_id} onChange={(e) => setForm({ ...form, product_id: e.target.value })}>
-              <option value="">—</option>
-              {products.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.sku_code}) — Current Stock: {p.stock_quantity}
-                </option>
-              ))}
-            </Select>
+            <SearchableSelect
+              value={form.product_id || ""}
+              onChange={(val) => setForm({ ...form, product_id: val })}
+              placeholder="Select product..."
+              searchPlaceholder="Search product by name or SKU..."
+              options={products.map(
+                (p): SearchableOption => ({
+                  value: p.id,
+                  label: p.name,
+                  sublabel: p.sku_code ? `SKU: ${p.sku_code}` : undefined,
+                  badge: `Stock: ${p.stock_quantity}`,
+                  keywords: [p.name, p.sku_code || "", p.brand || ""],
+                }),
+              )}
+            />
           </div>
           <div className="space-y-1.5">
             <Label>{form.transaction_type === "Adjustment" ? "Target Stock Quantity (Set Exact)" : t("quantity")}</Label>
