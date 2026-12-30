@@ -439,12 +439,13 @@ export function NotificationsPage() {
           ) : notifications.length === 0 ? (
             <EmptyState icon={<Bell className="h-10 w-10" />} title={t("noNotifications")} />
           ) : (
-            <div className="divide-y">
+            <div data-mobile-card-stack="" className="divide-y">
               {notifications.map((n) => {
                 const Icon = typeIcons[n.type] ?? Bell;
                 return (
                   <div
                     key={n.id}
+                    data-mobile-card-unread={!n.is_read ? "true" : "false"}
                     onClick={() => markAsRead(n)}
                     className={cn(
                       "flex w-full items-start gap-3 p-4 text-left transition-colors cursor-pointer hover:bg-muted/50",
@@ -455,14 +456,14 @@ export function NotificationsPage() {
                       <Icon className="h-4 w-4" />
                     </div>
                     <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-2">
-                        <p className="text-sm font-medium">{n.titleKey ? t(n.titleKey, n.params || undefined) : getNotificationTitle(n)}</p>
-                        {!n.is_read && <span className="h-2 w-2 rounded-full bg-primary" />}
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <p className="text-sm font-medium break-words">{n.titleKey ? t(n.titleKey, n.params || undefined) : getNotificationTitle(n)}</p>
+                        {!n.is_read && <span className="h-2 w-2 rounded-full bg-primary shrink-0" />}
                       </div>
-                      <p className="text-xs text-muted-foreground mt-0.5">{n.messageKey ? t(n.messageKey, n.params || undefined) : getNotificationMessage(n)}</p>
+                      <p className="text-xs text-muted-foreground mt-0.5 break-words">{n.messageKey ? t(n.messageKey, n.params || undefined) : getNotificationMessage(n)}</p>
                       <p className="text-[10px] text-muted-foreground mt-1">{timeAgo(n.created_at)}</p>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-col sm:flex-row items-end sm:items-center gap-1.5 sm:gap-2 shrink-0">
                       <Badge variant="secondary" className="text-[10px]">{t(n.type.toLowerCase().replace(" ", "") as string) || n.type}</Badge>
                       <Button
                         variant="ghost"

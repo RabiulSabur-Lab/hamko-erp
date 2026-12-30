@@ -911,8 +911,8 @@ export function SupplierLedger() {
                 </div>
               ) : (
                 <div>
-                  {/* Mobile Cards (screens < 768px) */}
-                  <div className="block md:hidden divide-y divide-border/60">
+                  {/* Mobile & Tablet Cards (< 1024px) */}
+                  <div data-mobile-card-stack="" className="block lg:hidden">
                     {procurementLedger.entries.map((item) => {
                       if (item.type === "opening") {
                         return (
@@ -1207,8 +1207,8 @@ export function SupplierLedger() {
                     </div>
                   </div>
 
-                  {/* Desktop Table (screens md+ >= 768px) */}
-                  <div className="hidden md:block border-t">
+                  {/* Desktop Table (screens lg+ >= 1024px) */}
+                  <div className="hidden lg:block border-t">
                     <Table containerClassName="max-h-[540px] xl:max-h-[calc(100vh-340px)]">
                       <TableHeader className="sticky top-0 z-20 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md">
                         <TableRow className="border-b hover:bg-transparent">
@@ -1627,8 +1627,27 @@ export function SupplierLedger() {
                 </p>
               )}
 
-              {/* Preserved line items */}
-              <div className="border rounded-md">
+              {/* Mobile & Tablet Preserved Line Item Cards (< 1024px) */}
+              <div data-mobile-card-stack="" className="block lg:hidden max-h-[45vh] overflow-y-auto">
+                {viewInvoice.items?.map((it, idx) => (
+                  <div key={idx} className="space-y-1.5 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="font-semibold text-sm text-foreground break-words">{it.product_name}</span>
+                      <span className="font-mono text-[11px] text-muted-foreground shrink-0">{it.sku_code}</span>
+                    </div>
+                    <div className="flex items-center justify-between pt-1.5 border-t border-border/50">
+                      <span className="font-mono text-muted-foreground">
+                        {it.quantity} pcs × {formatBDT(it.purchase_rate)}
+                      </span>
+                      <span className="font-mono text-sm font-bold text-foreground">
+                        {formatBDT(it.subtotal)}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {/* Desktop Preserved Line Items Table (>= 1024px) */}
+              <div className="hidden lg:block border rounded-md">
                 <Table containerClassName="max-h-[45vh] rounded-md">
                   <TableHeader>
                     <TableRow className="hover:bg-transparent">

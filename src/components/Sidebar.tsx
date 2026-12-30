@@ -72,7 +72,7 @@ export const Sidebar: FC<SidebarProps> = ({ open, onClose, unreadCount = 0 }) =>
         open ? "translate-x-0" : "-translate-x-full",
       )}
     >
-      <div className="flex h-14 items-center justify-between px-5 border-b select-none">
+      <div data-apk-sidebar-header="" className="flex h-14 items-center justify-between px-5 border-b select-none">
         <img src="/Hamko.png" alt="Hamko Cookware" className="h-9 w-auto object-contain shrink-0" />
         <button
           type="button"
@@ -84,7 +84,7 @@ export const Sidebar: FC<SidebarProps> = ({ open, onClose, unreadCount = 0 }) =>
         </button>
       </div>
 
-      <nav className="flex flex-col gap-1 p-2.5 overflow-y-auto h-[calc(100vh-3.5rem)]">
+      <nav data-apk-sidebar-nav="" className="flex flex-col gap-1 p-2.5 overflow-y-auto h-[calc(100vh-3.5rem)]">
         {visibleNavItems.map((item) => {
           const Icon = item.icon;
           const active = String(activeRoute) === String(item.path);
@@ -92,6 +92,7 @@ export const Sidebar: FC<SidebarProps> = ({ open, onClose, unreadCount = 0 }) =>
             <button
               key={item.key}
               data-apk-sidebar-item=""
+              data-apk-sidebar-active={active ? "true" : "false"}
               onClick={() => {
                 navigate(item.path);
                 onClose();
@@ -103,7 +104,9 @@ export const Sidebar: FC<SidebarProps> = ({ open, onClose, unreadCount = 0 }) =>
                   : "text-sidebar-foreground hover:bg-sidebar-accent",
               )}
             >
-              <Icon className="h-4 w-4 shrink-0" />
+              <span data-apk-sidebar-icon="" className="contents">
+                <Icon className="h-4 w-4 shrink-0" />
+              </span>
               <span className="truncate flex-1 text-left">{t(item.key)}</span>
               {item.key === "notifications" && unreadCount > 0 && (
                 <Badge variant="destructive" className="ml-auto text-[10px] px-1.5 py-0 h-4">

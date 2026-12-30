@@ -197,8 +197,60 @@ export function ProcurementAuditModal({ open, onClose, supplierId }: Procurement
           </div>
         </div>
 
-        {/* Audit Log Table */}
-        <div className="border rounded-lg">
+        {/* Mobile & Tablet Stacked Audit Log Cards (< 1024px) */}
+        <div data-mobile-card-stack="" className="block lg:hidden max-h-[380px] overflow-y-auto">
+          {filteredLogs.length > 0 ? (
+            filteredLogs.map((log) => {
+              const dateObj = new Date(log.timestamp);
+              const formattedDate = !isNaN(dateObj.getTime())
+                ? `${dateObj.toLocaleDateString("en-BD", {
+                    day: "2-digit",
+                    month: "short",
+                    year: "numeric",
+                  })} ${dateObj.toLocaleTimeString("en-BD", {
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  })}`
+                : log.timestamp;
+
+              return (
+                <div key={log.id} className="space-y-2 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <span className="font-mono text-xs font-bold text-foreground block">
+                        {log.reference || "—"}
+                      </span>
+                      <span className="font-mono text-[10.5px] text-muted-foreground block mt-0.5">
+                        {formattedDate}
+                      </span>
+                    </div>
+                    <div className="shrink-0">{getActionBadge(log.action)}</div>
+                  </div>
+                  <p className="text-xs text-foreground font-medium break-words">{log.details}</p>
+                  {log.supplier_name && (
+                    <p className="text-[11px] text-muted-foreground">Supplier: {log.supplier_name}</p>
+                  )}
+                  <div className="flex items-center justify-between pt-1.5 border-t border-border/50">
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      By: {getUserName(log.user_id, log.user || "Admin")}
+                    </span>
+                    <span className="font-mono text-sm font-bold text-foreground">
+                      {log.amount !== undefined ? formatBDT(log.amount) : "—"}
+                    </span>
+                  </div>
+                </div>
+              );
+            })
+          ) : (
+            <div className="text-center py-8 text-muted-foreground text-xs">
+              <History className="h-8 w-8 mx-auto mb-2 opacity-40" />
+              No audit records found matching your filters.
+            </div>
+          )}
+        </div>
+
+        {/* Desktop Audit Log Table (>= 1024px) */}
+        <div className="hidden lg:block border rounded-lg">
           <Table containerClassName="max-h-[380px] rounded-lg">
             <TableHeader className="sticky top-0 z-20 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md">
               <TableRow>

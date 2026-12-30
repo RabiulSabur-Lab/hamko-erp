@@ -1594,8 +1594,8 @@ export function AccountsPage() {
                 <EmptyState icon={<DollarSign className="h-10 w-10" />} title={t("noData")} description={colStartDate || colEndDate ? "No collections found in selected date range" : undefined} />
               ) : (
                 <div>
-                  {/* Mobile Collections Cards (screens < 768px) */}
-                  <div className="block md:hidden divide-y divide-border/60">
+                  {/* Mobile & Tablet Collections Cards (< 1024px) */}
+                  <div data-mobile-card-stack="" className="block lg:hidden">
                     {filteredCollections.map((c) => {
                       const displayColNo = c.collection_number || `COL-${String(c.id).slice(0, 8)}`;
                       return (
@@ -1673,8 +1673,8 @@ export function AccountsPage() {
                     })}
                   </div>
 
-                  {/* Desktop Table (screens md+ >= 768px) */}
-                  <div className="hidden md:block">
+                  {/* Desktop Table (screens lg+ >= 1024px) */}
+                  <div className="hidden lg:block">
                     <Table className="min-w-[740px]" containerClassName="max-h-[calc(100vh-310px)]">
                       <TableHeader>
                         <TableRow className="hover:bg-transparent">
@@ -1793,8 +1793,8 @@ export function AccountsPage() {
                   <EmptyState icon={<TrendingDown className="h-10 w-10" />} title={t("noData")} description={expStartDate || expEndDate ? "No expenses found in selected date range" : undefined} />
                 ) : (
                   <div>
-                    {/* Mobile Cards (screens < 768px) */}
-                    <div className="block md:hidden divide-y divide-border/60">
+                    {/* Mobile & Tablet Cards (< 1024px) */}
+                    <div data-mobile-card-stack="" className="block lg:hidden">
                       {filteredExpenses.map((e) => (
                         <div key={e.id} className="p-3.5 space-y-2 bg-card/50 hover:bg-muted/30 transition-colors">
                           <div className="flex items-start justify-between gap-2">
@@ -1829,8 +1829,8 @@ export function AccountsPage() {
                       ))}
                     </div>
 
-                    {/* Desktop Table (screens md+ >= 768px) */}
-                    <div className="hidden md:block">
+                    {/* Desktop Table (screens lg+ >= 1024px) */}
+                    <div className="hidden lg:block">
                       <Table className="min-w-[740px]" containerClassName="max-h-[calc(100vh-310px)]">
                         <TableHeader>
                           <TableRow className="hover:bg-transparent">
@@ -1894,8 +1894,8 @@ export function AccountsPage() {
                 <EmptyState icon={<BookOpen className="h-10 w-10" />} title={t("noData")} description={cashbookStartDate || cashbookEndDate ? "No cash book entries found in selected date range" : undefined} />
               ) : (
                 <div>
-                  {/* Mobile Cards (screens < 768px) */}
-                  <div className="block md:hidden divide-y divide-border/60">
+                  {/* Mobile & Tablet Cards (< 1024px) */}
+                  <div data-mobile-card-stack="" className="block lg:hidden">
                     {filteredCashbookEntries.map((e, i) => (
                       <div key={i} className="p-3.5 space-y-2 bg-card/50 hover:bg-muted/30 transition-colors">
                         <div className="flex items-start justify-between gap-2">
@@ -1940,8 +1940,8 @@ export function AccountsPage() {
                     ))}
                   </div>
 
-                  {/* Desktop Table (screens md+ >= 768px) */}
-                  <div className="hidden md:block">
+                  {/* Desktop Table (screens lg+ >= 1024px) */}
+                  <div className="hidden lg:block">
                     <Table className="min-w-[740px]" containerClassName="max-h-[calc(100vh-310px)]">
                       <TableHeader>
                         <TableRow className="hover:bg-transparent">
@@ -2009,8 +2009,8 @@ export function AccountsPage() {
                 <EmptyState icon={<Wallet className="h-10 w-10" />} title={t("noData")} description={dueStartDate || dueEndDate ? "No customer dues found in selected date range" : "No outstanding dues"} />
               ) : (
                 <div>
-                  {/* Mobile Cards (screens < 768px) */}
-                  <div className="block md:hidden divide-y divide-border/60">
+                  {/* Mobile & Tablet Cards (< 1024px) */}
+                  <div data-mobile-card-stack="" className="block lg:hidden">
                     {filteredCustomersWithDue.map(({ customer: c, due, status, opening }) => (
                       <div key={c.id} className="p-3.5 space-y-2.5 bg-card/50 hover:bg-muted/30 transition-colors">
                         <div className="flex items-start justify-between gap-2">
@@ -2061,8 +2061,8 @@ export function AccountsPage() {
                     ))}
                   </div>
 
-                  {/* Desktop Table (screens md+ >= 768px) */}
-                  <div className="hidden md:block">
+                  {/* Desktop Table (screens lg+ >= 1024px) */}
+                  <div className="hidden lg:block">
                     <Table className="min-w-[740px]" containerClassName="max-h-[calc(100vh-310px)]">
                       <TableHeader>
                         <TableRow className="hover:bg-transparent">

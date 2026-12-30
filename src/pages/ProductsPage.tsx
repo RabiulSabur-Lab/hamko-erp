@@ -1424,8 +1424,8 @@ export function ProductsPage() {
                 </Badge>
               </div>
 
-              {/* Mobile Product Cards (screens < 768px) */}
-              <div className="block md:hidden divide-y divide-border/60">
+              {/* Mobile & Tablet Product Cards (< 1024px) */}
+              <div data-mobile-card-stack="" className="block lg:hidden">
                 {filtered.map((p: Product) => {
                   const dpPrice = p.unit_price ?? (p as any).dp_price ?? (p as any).selling_price ?? (p as any).price ?? (p as any).dealer_price ?? 0;
                   return (
@@ -1490,8 +1490,8 @@ export function ProductsPage() {
                 })}
               </div>
 
-              {/* Desktop Table (screens md+ >= 768px) */}
-              <div className="hidden md:block border rounded-lg max-w-full">
+              {/* Desktop Table (screens lg+ >= 1024px) */}
+              <div className="hidden lg:block border rounded-lg max-w-full">
                 <Table containerClassName="max-h-[calc(100vh-280px)] rounded-lg">
                   <TableHeader className="sticky top-0 z-20 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md shadow-xs">
                     <TableRow className="border-b hover:bg-transparent">

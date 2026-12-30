@@ -2275,7 +2275,7 @@ export function OrdersPage() {
           ) : (
             <div>
               {/* Mobile Order Cards (screens < 768px) */}
-              <div className="block md:hidden divide-y divide-border/60">
+              <div data-mobile-card-stack="" className="block lg:hidden">
                 {filtered.map((o) => (
                   <div key={o.id} className="p-4 space-y-3 bg-transparent hover:bg-white/40 dark:hover:bg-white/[0.04] transition-colors">
                     {/* Header: Order Number + Status Dropdown */}
@@ -2407,7 +2407,7 @@ export function OrdersPage() {
               </div>
 
               {/* Desktop & Tablet Table (screens md+ >= 768px) */}
-              <div className="hidden md:block max-w-full overflow-hidden">
+              <div className="hidden lg:block max-w-full overflow-hidden">
                 <Table className="min-w-[820px]" containerClassName="max-h-[calc(100vh-300px)]">
                   <TableHeader>
                     <TableRow className="hover:bg-transparent">
@@ -2598,7 +2598,55 @@ export function OrdersPage() {
               <div><p className="text-xs text-muted-foreground">{t("status")}</p><span className={cn("inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold border", getOrderStatusBadgeClass(viewing.status))}>{t(viewing.status.toLowerCase()) || viewing.status}</span></div>
               <div><p className="text-xs text-muted-foreground">{t("paymentStatus")}</p><Badge variant="secondary" className="text-[10px]">{t(viewing.payment_status.toLowerCase())}</Badge></div>
             </div>
-            <div className="rounded-lg border">
+            {/* Mobile & Tablet Order Line Item Cards (< 1024px) */}
+            <div data-mobile-card-stack="" className="block lg:hidden max-h-[45vh] overflow-y-auto">
+              {deduplicateOrderItems(viewing.order_items || (viewing as any).items || []).map((it: any) => {
+                const prodInfo = resolveOrderProduct(it.product, it.product_id, products, {
+                  product_name: it.product_name,
+                  sku_code: it.sku_code,
+                });
+                return (
+                  <div key={it.id || `${it.product_id}-${it.unit_price}`} className="space-y-2 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        {prodInfo.exists ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setViewOpen(false);
+                              navigate(`/products?search=${encodeURIComponent(prodInfo.name || prodInfo.sku_code || "")}`);
+                            }}
+                            className="font-semibold text-sm text-left text-primary hover:underline break-words"
+                          >
+                            {prodInfo.name}
+                          </button>
+                        ) : prodInfo.hasPreservedName ? (
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-semibold text-sm text-foreground break-words">{prodInfo.name}</span>
+                            <Badge variant="outline" className="text-[9px] px-1 py-0 text-muted-foreground">Archived</Badge>
+                          </div>
+                        ) : (
+                          <span className="font-medium text-destructive/90 italic">[Deleted Product]</span>
+                        )}
+                      </div>
+                      <Badge variant="secondary" className="text-[10px] shrink-0">
+                        {formatTierLabel(it.price_tier) || "DP"}
+                      </Badge>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-border/50">
+                      <span className="text-muted-foreground font-mono">
+                        {it.quantity} × {formatBDT(it.unit_price)}
+                      </span>
+                      <span className="font-bold font-mono text-sm text-foreground">
+                        {formatBDT(it.subtotal)}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            {/* Desktop Order Line Item Table (>= 1024px) */}
+            <div className="hidden lg:block rounded-lg border">
               <Table containerClassName="max-h-[45vh]">
                 <TableHeader><TableRow className="hover:bg-transparent"><TableHead>{t("product")}</TableHead><TableHead className="text-right">{t("quantity")}</TableHead><TableHead>{t("priceTier")}</TableHead><TableHead className="text-right">{t("unitPrice")}</TableHead><TableHead className="text-right">{t("subtotal")}</TableHead></TableRow></TableHeader>
                 <TableBody>

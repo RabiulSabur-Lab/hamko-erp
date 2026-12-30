@@ -978,8 +978,8 @@ export function InventoryPage() {
             />
           ) : (
             <div>
-              {/* Mobile Inventory Cards (screens < 768px) */}
-              <div className="block md:hidden divide-y divide-border/60">
+              {/* Mobile & Tablet Inventory Cards (< 1024px) */}
+              <div data-mobile-card-stack="" className="block lg:hidden">
                 {filteredProducts.map((p) => {
                   const stockStatus = classifyProductStock(p);
                   const pending = stockStatus === "pending_stock";
@@ -1083,8 +1083,8 @@ export function InventoryPage() {
                 })}
               </div>
 
-              {/* Desktop Table (screens md+ >= 768px) */}
-              <div className="hidden md:block border rounded-lg">
+              {/* Desktop Table (screens lg+ >= 1024px) */}
+              <div className="hidden lg:block border rounded-lg">
                 <Table containerClassName="max-h-[calc(100vh-280px)] rounded-lg">
                   <TableHeader className="sticky top-0 z-20 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md shadow-xs">
                     <TableRow className="border-b hover:bg-transparent">

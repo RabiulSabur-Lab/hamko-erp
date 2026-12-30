@@ -1114,8 +1114,8 @@ export function SfaPage() {
                 <EmptyState icon={<MapPin className="h-10 w-10" />} title={t("noData")} />
               ) : (
                 <div>
-                  {/* Mobile Cards (screens < 768px) */}
-                  <div className="block md:hidden divide-y divide-border/60">
+                  {/* Mobile & Tablet Cards (< 1024px) */}
+                  <div data-mobile-card-stack="" className="block lg:hidden">
                     {visits.map((v: Visit) => (
                       <div key={v.id} className="p-3.5 space-y-2.5 bg-card/50 hover:bg-muted/30 transition-colors">
                         <div className="flex items-start justify-between gap-2">
@@ -1172,8 +1172,8 @@ export function SfaPage() {
                     ))}
                   </div>
 
-                  {/* Desktop Table (screens md+ >= 768px) */}
-                  <div className="hidden md:block rounded-md border">
+                  {/* Desktop Table (screens lg+ >= 1024px) */}
+                  <div className="hidden lg:block rounded-md border">
                     <Table containerClassName="max-h-[calc(100vh-310px)] rounded-md">
                       <TableHeader>
                         <TableRow className="hover:bg-transparent">
@@ -1254,8 +1254,8 @@ export function SfaPage() {
                 />
               ) : (
                 <div>
-                  {/* Mobile Cards (screens < 768px) */}
-                  <div className="block md:hidden divide-y divide-border/60">
+                  {/* Mobile & Tablet Cards (< 1024px) */}
+                  <div data-mobile-card-stack="" className="block lg:hidden">
                     {targets.map((tg: SalesTarget) => {
                       const { achieved, targetPercentage } = computeTargetMetrics(tg);
                       return (
@@ -1316,8 +1316,8 @@ export function SfaPage() {
                     })}
                   </div>
 
-                  {/* Desktop Table (screens md+ >= 768px) */}
-                  <div className="hidden md:block rounded-md border">
+                  {/* Desktop Table (screens lg+ >= 1024px) */}
+                  <div className="hidden lg:block rounded-md border">
                     <Table containerClassName="max-h-[calc(100vh-310px)] rounded-md">
                       <TableHeader>
                         <TableRow className="hover:bg-transparent">
@@ -1543,8 +1543,8 @@ export function SfaPage() {
                 />
               ) : (
                 <div>
-                  {/* Mobile Cards (screens < 768px) */}
-                  <div className="block md:hidden divide-y divide-border/60">
+                  {/* Mobile & Tablet Cards (< 1024px) */}
+                  <div data-mobile-card-stack="" className="block lg:hidden">
                     {filteredRoutes.map((r: RouteItem) => {
                       const originalIndex = routes.findIndex((item: RouteItem) => item.id === r.id);
                       return (
@@ -1650,8 +1650,8 @@ export function SfaPage() {
                     })}
                   </div>
 
-                  {/* Desktop Table (screens md+ >= 768px) */}
-                  <div className="hidden md:block rounded-md border">
+                  {/* Desktop Table (screens lg+ >= 1024px) */}
+                  <div className="hidden lg:block rounded-md border">
                     <Table containerClassName="max-h-[calc(100vh-310px)] rounded-md">
                       <TableHeader>
                         <TableRow className="hover:bg-transparent">

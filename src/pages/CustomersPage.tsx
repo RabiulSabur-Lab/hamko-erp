@@ -758,8 +758,8 @@ export function CustomersPage() {
             <EmptyState icon={<Users className="h-10 w-10" />} title={t("noData")} description={t("noResults")} />
           ) : (
             <div>
-              {/* Mobile Card List (shown on small screens < 768px) */}
-              <div className="block md:hidden divide-y divide-border/60">
+              {/* Mobile & Tablet Card View (< 1024px) */}
+              <div data-mobile-card-stack="" className="block lg:hidden">
                 {filtered.map((c) => {
                   const dueInfo = customerDueMap.get(c.id);
                   const currentDue = dueInfo ? dueInfo.due : Number(c.current_due || 0);
@@ -926,8 +926,8 @@ export function CustomersPage() {
                 })}
               </div>
 
-              {/* Desktop Table (shown on screens md+ >= 768px) */}
-              <div className="hidden md:block">
+              {/* Desktop Table (shown on screens lg+ >= 1024px) */}
+              <div className="hidden lg:block">
                 <Table containerClassName="max-h-[calc(100vh-300px)]">
                   <TableHeader>
                     <TableRow className="hover:bg-transparent">

@@ -1585,8 +1585,8 @@ export function OrderCreate() {
         </CardHeader>
         <CardContent className="p-0">
           <div>
-            {/* Mobile / Android APK (< 768px): Spacious stacked item cards with Category above Product */}
-            <div className="block md:hidden divide-y divide-border/60">
+            {/* Mobile / Tablet / Android APK (< 1024px): Spacious stacked item cards with Category above Product */}
+            <div data-mobile-card-stack="" className="block lg:hidden">
               {items.length === 0 ? (
                 <div className="text-center py-8 px-4 text-muted-foreground text-sm">
                   No items added. Click "+ Add Item" below to select products.
@@ -1803,8 +1803,8 @@ export function OrderCreate() {
               )}
             </div>
 
-            {/* Desktop / Web (>= 768px): Compact Category column to the left of Product */}
-            <div className="hidden md:block">
+            {/* Desktop / Web (>= 1024px): Compact Category column to the left of Product */}
+            <div className="hidden lg:block">
               <Table className="table-fixed" containerClassName="max-h-[55vh]">
                 <TableHeader>
                   <TableRow className="hover:bg-transparent">

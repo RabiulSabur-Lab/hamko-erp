@@ -1,15 +1,20 @@
 /*
- * Hamko ERP — Mobile Capacitor APK Visual Skin
- * Strictly scoped to native Capacitor builds (`html.apk-native-ui`) under `@media screen`.
- * Desktop/web (`hamko-erp.vercel.app`), `@media print`, all PDF templates (`OrderPrintInvoice`,
- * `BillPdfTemplate`, `CollectionPdfTemplate`, `LedgerPdfTemplate`, `SupplierLedgerPdfTemplate`),
- * and opaque `<Select>` / `<SearchableSelect>` popovers remain 100% untouched.
+ * Hamko ERP — Mobile/Tablet (< 1024px) Card-View & Capacitor APK Visual Skin
+ * Strictly scoped to:
+ *   1) Native Capacitor APK (`html.apk-native-ui`) under `@media screen`
+ *   2) Mobile & Tablet viewports (`@media screen and (max-width: 1023px)`)
+ *
+ * Hard no-touch guarantees:
+ *   - Desktop layout (`>= 1024px` on `hamko-erp.vercel.app`) is 100% untouched.
+ *   - `@media print` and all PDF/print templates (`OrderPrintInvoice`, `*PdfTemplate`)
+ *     are 100% untouched.
+ *   - Opaque `<Select>` / `<SearchableSelect>` popovers (`[role="listbox"]`) are untouched.
  */
 
 @media screen {
-  /* -------------------------------------------------------------------------
-   * 1. Surface & Color Tokens (Light & Dark Native Android Elevation System)
-   * ------------------------------------------------------------------------- */
+  /* =========================================================================
+   * PART A: Native Capacitor APK Skin (`html.apk-native-ui`)
+   * ========================================================================= */
   html.apk-native-ui {
     --background: 214 38% 95%;
     --foreground: 222 47% 11%;
@@ -56,7 +61,6 @@
     --sidebar-accent: 218 36% 16%;
   }
 
-  /* Crisp native canvas (replaces heavy multi-radial desktop glass mesh on APK) */
   html.apk-native-ui .erp-glass-canvas {
     background-color: #eef3f9;
     background-image: linear-gradient(180deg, #e7f0fb 0%, #eef3f9 220px, #edf2f8 100%);
@@ -69,9 +73,6 @@
     background-attachment: scroll;
   }
 
-  /* -------------------------------------------------------------------------
-   * 2. Mobile Top App Header (Elevated Native App Bar)
-   * ------------------------------------------------------------------------- */
   html.apk-native-ui [data-apk-header] {
     min-height: calc(3.75rem + env(safe-area-inset-top));
     padding-inline: 0.75rem;
@@ -99,16 +100,10 @@
     border-radius: 9999px;
   }
 
-  /* -------------------------------------------------------------------------
-   * 3. Mobile Main Content Rhythm & Spacing
-   * ------------------------------------------------------------------------- */
   html.apk-native-ui [data-apk-main] {
     padding: 0.875rem 0.875rem calc(6.5rem + env(safe-area-inset-bottom));
   }
 
-  /* -------------------------------------------------------------------------
-   * 4. Elevated Native Cards (Radius, Opaque Surfaces & Mobile Padding)
-   * ------------------------------------------------------------------------- */
   html.apk-native-ui [data-apk-card],
   html.apk-native-ui .apple-glass-card {
     border-radius: 1.25rem;
@@ -123,7 +118,7 @@
   html.apk-native-ui [data-apk-card]:not([class*="bg-gradient"]):not([class*="bg-emerald"]):not([class*="bg-amber"]):not([class*="bg-rose"]):not([class*="bg-red"]):not([class*="bg-sky"]):not([class*="bg-blue"]):not([class*="bg-indigo"]):not([class*="bg-violet"]):not([class*="bg-primary"]),
   html.apk-native-ui .apple-glass-card:not([class*="bg-gradient"]) {
     background-color: #ffffff;
-    border: 1px solid rgba(15, 23, 42, 0.08);
+    border: 1px solid rgba(15, 23, 42, 0.09);
     --tw-ring-shadow: 0 0 #0000;
   }
 
@@ -137,7 +132,7 @@
   html.apk-native-ui.dark [data-apk-card]:not([class*="bg-gradient"]):not([class*="bg-emerald"]):not([class*="bg-amber"]):not([class*="bg-rose"]):not([class*="bg-red"]):not([class*="bg-sky"]):not([class*="bg-blue"]):not([class*="bg-indigo"]):not([class*="bg-violet"]):not([class*="bg-primary"]),
   html.apk-native-ui.dark .apple-glass-card:not([class*="bg-gradient"]) {
     background-color: #0f1829;
-    border: 1px solid rgba(148, 163, 184, 0.14);
+    border: 1px solid rgba(148, 163, 184, 0.16);
     --tw-ring-shadow: 0 0 #0000;
   }
 
@@ -146,7 +141,6 @@
     display: none;
   }
 
-  /* Ergonomic mobile padding only for default oversized p-6 card slots */
   html.apk-native-ui [data-apk-card-header].p-6 {
     padding: 1rem 1.125rem;
   }
@@ -167,9 +161,6 @@
     padding: 0 1.125rem 1.125rem;
   }
 
-  /* -------------------------------------------------------------------------
-   * 5. Tactile Mobile Buttons, Inputs, Tabs & Modal Surfaces
-   * ------------------------------------------------------------------------- */
   html.apk-native-ui [data-apk-button] {
     font-weight: 600;
     letter-spacing: -0.005em;
@@ -269,9 +260,6 @@
     box-shadow: 0 22px 48px -10px rgba(0, 0, 0, 0.65);
   }
 
-  /* -------------------------------------------------------------------------
-   * 6. Mobile Bottom Navigation Bar & Slide-Over Navigation Drawer
-   * ------------------------------------------------------------------------- */
   html.apk-native-ui [data-apk-bottom-nav] {
     border-top-left-radius: 1.25rem;
     border-top-right-radius: 1.25rem;
@@ -302,30 +290,219 @@
     box-shadow: 0 8px 20px -4px hsl(var(--primary) / 0.52);
   }
 
-  html.apk-native-ui [data-apk-sidebar] {
-    background-color: #ffffff;
-    border-right: 1px solid rgba(15, 23, 42, 0.08);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-    box-shadow: 8px 0 32px -6px rgba(15, 23, 42, 0.18);
-  }
+  /* =========================================================================
+   * PART B: Cohesive Mobile & Tablet (< 1024px) Card-View Design System
+   * Applies on mobile/tablet viewports (< 1024px) AND inside Capacitor APK.
+   * Desktop (`>= 1024px` web) NEVER matches any rule in this section.
+   * ========================================================================= */
 
+  /* 1. Stacked High-Contrast Data Card Lists (zero horizontal scroll) */
   @media (max-width: 1023px) {
-    html.apk-native-ui [data-apk-sidebar] {
+    [data-mobile-card-stack] {
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+      padding: 0.75rem;
+      background-color: rgba(241, 245, 249, 0.65);
+      border-radius: 0.875rem;
+      max-width: 100%;
+      overflow-x: hidden;
+    }
+
+    .dark [data-mobile-card-stack] {
+      background-color: rgba(6, 12, 26, 0.48);
+    }
+
+    [data-mobile-card-stack] > * {
+      position: relative;
+      border-radius: 1rem !important;
+      border: 1px solid rgba(15, 23, 42, 0.11) !important;
+      border-top-width: 1px !important;
+      background-color: #ffffff;
+      padding: 0.9rem !important;
+      box-shadow:
+        0 2px 8px -2px rgba(15, 23, 42, 0.07),
+        0 1px 2px 0 rgba(15, 23, 42, 0.04);
+      min-width: 0;
+      max-width: 100%;
+      overflow-wrap: anywhere;
+      transition: transform 140ms ease, box-shadow 150ms ease, border-color 150ms ease;
+    }
+
+    .dark [data-mobile-card-stack] > * {
+      background-color: #0f1829;
+      border-color: rgba(148, 163, 184, 0.2) !important;
+      box-shadow:
+        0 4px 14px -4px rgba(0, 0, 0, 0.5),
+        0 1px 2px 0 rgba(0, 0, 0, 0.35);
+    }
+
+    /* Preserve unread/highlight tint on notification & alert cards while keeping crisp card edges */
+    [data-mobile-card-stack] > [data-mobile-card-unread="true"] {
+      background-color: #f0f9ff;
+      border-color: rgba(14, 165, 233, 0.34) !important;
+    }
+
+    .dark [data-mobile-card-stack] > [data-mobile-card-unread="true"] {
+      background-color: #0c2238;
+      border-color: rgba(56, 189, 248, 0.36) !important;
+    }
+
+    /* Neutralize Tailwind divide-y border bleed between stacked cards */
+    [data-mobile-card-stack] > :not([hidden]) ~ :not([hidden]) {
+      --tw-divide-y-reverse: 0;
+      border-top-width: 1px !important;
+      border-bottom-width: 1px !important;
+    }
+
+    /* 2. Slide-Out Drawer Pill/Card Navigation Rows (< 1024px ONLY) */
+    [data-apk-sidebar] {
+      width: min(19rem, 84vw);
+      background-color: #f3f7fc !important;
+      border-right: 1px solid rgba(15, 23, 42, 0.1) !important;
       border-top-right-radius: 1.5rem;
       border-bottom-right-radius: 1.5rem;
+      backdrop-filter: none !important;
+      -webkit-backdrop-filter: none !important;
+      box-shadow: 10px 0 36px -6px rgba(15, 23, 42, 0.22) !important;
     }
-  }
 
-  html.apk-native-ui.dark [data-apk-sidebar] {
-    background-color: #0b1220;
-    border-right-color: rgba(148, 163, 184, 0.14);
-    box-shadow: 8px 0 36px -6px rgba(0, 0, 0, 0.65);
-  }
+    .dark [data-apk-sidebar] {
+      background-color: #080f1d !important;
+      border-right-color: rgba(148, 163, 184, 0.16) !important;
+      box-shadow: 10px 0 40px -6px rgba(0, 0, 0, 0.72) !important;
+    }
 
-  html.apk-native-ui [data-apk-sidebar-item] {
-    border-radius: 0.875rem;
-    padding-block: 0.7rem;
-    padding-inline: 0.875rem;
+    [data-apk-sidebar-header] {
+      background-color: #ffffff;
+      border-top-right-radius: 1.5rem;
+      border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+      padding-inline: 1rem;
+    }
+
+    .dark [data-apk-sidebar-header] {
+      background-color: #0f1829;
+      border-bottom-color: rgba(148, 163, 184, 0.14);
+    }
+
+    [data-apk-sidebar-nav] {
+      gap: 0.5rem;
+      padding: 0.75rem;
+      padding-bottom: calc(1.5rem + env(safe-area-inset-bottom));
+    }
+
+    [data-apk-sidebar-item] {
+      border-radius: 0.95rem !important;
+      padding: 0.6rem 0.75rem !important;
+      border: 1px solid rgba(15, 23, 42, 0.09);
+      background-color: #ffffff;
+      color: #0f172a;
+      font-weight: 600;
+      box-shadow: 0 1px 4px -1px rgba(15, 23, 42, 0.07);
+      transition: transform 140ms ease, background-color 150ms ease, box-shadow 150ms ease, border-color 150ms ease;
+    }
+
+    [data-apk-sidebar-item]:active {
+      transform: scale(0.98);
+    }
+
+    .dark [data-apk-sidebar-item] {
+      background-color: #0f1829;
+      border-color: rgba(148, 163, 184, 0.16);
+      color: #f1f5f9;
+      box-shadow: 0 2px 8px -2px rgba(0, 0, 0, 0.4);
+    }
+
+    [data-apk-sidebar-item][data-apk-sidebar-active="true"] {
+      background-color: hsl(var(--primary));
+      background-image: linear-gradient(135deg, hsl(var(--primary)) 0%, #0284c7 100%);
+      border-color: transparent;
+      color: #ffffff;
+      box-shadow: 0 4px 12px -2px hsl(var(--primary) / 0.45);
+    }
+
+    [data-apk-sidebar-icon] {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 2rem;
+      height: 2rem;
+      border-radius: 0.75rem;
+      background-color: rgba(14, 165, 233, 0.1);
+      color: #0284c7;
+      border: 1px solid rgba(14, 165, 233, 0.18);
+      flex-shrink: 0;
+    }
+
+    .dark [data-apk-sidebar-icon] {
+      background-color: rgba(56, 189, 248, 0.14);
+      color: #38bdf8;
+      border-color: rgba(56, 189, 248, 0.22);
+    }
+
+    [data-apk-sidebar-item][data-apk-sidebar-active="true"] [data-apk-sidebar-icon] {
+      background-color: rgba(255, 255, 255, 0.2);
+      color: #ffffff;
+      border-color: rgba(255, 255, 255, 0.28);
+    }
+
+    /* 3. Refined 3x3 Dashboard Module Tiles (< 1024px) */
+    [data-apk-module-tile] {
+      border-radius: 1.125rem;
+      border: 1px solid rgba(15, 23, 42, 0.1);
+      background-color: #ffffff;
+      box-shadow:
+        0 3px 10px -2px rgba(15, 23, 42, 0.08),
+        0 1px 2px 0 rgba(15, 23, 42, 0.04);
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+      min-height: 6.75rem;
+      padding: 0.75rem 0.5rem;
+      transition: transform 140ms ease, box-shadow 150ms ease, border-color 150ms ease;
+    }
+
+    [data-apk-module-tile]:active {
+      transform: scale(0.97);
+    }
+
+    .dark [data-apk-module-tile] {
+      background-color: #101b30;
+      border-color: rgba(148, 163, 184, 0.2);
+      box-shadow:
+        0 5px 14px -4px rgba(0, 0, 0, 0.52),
+        0 1px 2px 0 rgba(0, 0, 0, 0.35);
+    }
+
+    /* 4. Tablet & Mobile Header / Bottom Nav Visual Polish (< 1024px) */
+    [data-apk-header] {
+      background-color: rgba(255, 255, 255, 0.96);
+      border-bottom: 1px solid rgba(15, 23, 42, 0.09);
+      box-shadow: 0 2px 10px -2px rgba(15, 23, 42, 0.06);
+    }
+
+    .dark [data-apk-header] {
+      background-color: rgba(11, 18, 32, 0.96);
+      border-bottom-color: rgba(148, 163, 184, 0.14);
+      box-shadow: 0 2px 12px -2px rgba(0, 0, 0, 0.42);
+    }
+
+    [data-apk-bottom-nav] {
+      border-top-left-radius: 1.25rem;
+      border-top-right-radius: 1.25rem;
+      background-color: rgba(255, 255, 255, 0.98);
+      border-top: 1px solid rgba(15, 23, 42, 0.09);
+      box-shadow: 0 -6px 22px -4px rgba(15, 23, 42, 0.09);
+    }
+
+    .dark [data-apk-bottom-nav] {
+      background-color: rgba(13, 21, 38, 0.98);
+      border-top-color: rgba(148, 163, 184, 0.14);
+      box-shadow: 0 -6px 24px -4px rgba(0, 0, 0, 0.55);
+    }
+
+    [data-apk-bottom-nav] [data-apk-nav-active="true"] {
+      background-color: hsl(var(--primary) / 0.12);
+      border-radius: 0.875rem;
+    }
   }
 }

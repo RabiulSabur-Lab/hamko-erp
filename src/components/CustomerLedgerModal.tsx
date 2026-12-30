@@ -623,8 +623,80 @@ export function CustomerLedgerModal({ open, onClose, customer }: CustomerLedgerM
                   description="No transactions found for this customer."
                 />
               ) : (
-                <div className="rounded-lg border shadow-xs">
-                  <Table containerClassName="max-h-[55vh] rounded-lg">
+                <>
+                  {/* Mobile & Tablet Stacked Ledger Cards (< 1024px) */}
+                  <div data-mobile-card-stack="" className="block lg:hidden max-h-[55vh] overflow-y-auto">
+                    {displayEntries.map((row: RecalculatedLedgerEntry) => (
+                      <div key={row.id} className="space-y-2 text-xs">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <span className="font-mono text-[10.5px] text-muted-foreground block">
+                              {row.formattedDate}
+                            </span>
+                            {row.type === "Order" ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onClose();
+                                  navigate(
+                                    `/orders?search=${encodeURIComponent(row.ref)}&order=${encodeURIComponent(row.ref)}`
+                                  );
+                                }}
+                                className="inline-flex items-center gap-1 text-left text-sm font-semibold text-primary hover:underline mt-0.5"
+                              >
+                                <span>{row.ref}</span>
+                                <ExternalLink className="h-3 w-3 shrink-0" />
+                              </button>
+                            ) : row.type === "Collection" ? (
+                              <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+                                <span className="text-sm font-semibold text-emerald-700 dark:text-emerald-400">
+                                  {row.ref}
+                                </span>
+                                {row.isCheque && (
+                                  <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-primary bg-primary/10 border border-primary/20 rounded px-1.5 py-0">
+                                    <CreditCard className="h-2.5 w-2.5" />
+                                    <span>Cheque</span>
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-sm font-medium italic text-muted-foreground block mt-0.5">
+                                {row.note}
+                              </span>
+                            )}
+                          </div>
+                          <div className="shrink-0">
+                            <LedgerStatusBadge balance={row.runningBalance} lang={lang} size="sm" />
+                          </div>
+                        </div>
+
+                        {row.type !== "Opening" && (row.chequeInfo || row.note) && (
+                          <p className="text-[11px] text-muted-foreground break-words">
+                            {row.chequeInfo || row.note}
+                          </p>
+                        )}
+
+                        <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-border/50">
+                          <div>
+                            <span className="text-[10px] text-muted-foreground block">Invoice (+৳)</span>
+                            <span className="font-mono font-semibold text-foreground">
+                              {row.invoiceAmount !== null && row.invoiceAmount > 0 ? `+${formatBDT(row.invoiceAmount)}` : "—"}
+                            </span>
+                          </div>
+                          <div className="text-right">
+                            <span className="text-[10px] text-muted-foreground block">Payment (-৳)</span>
+                            <span className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">
+                              {row.paymentAmount !== null && row.paymentAmount > 0 ? `-${formatBDT(row.paymentAmount)}` : "—"}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Desktop Ledger Table (>= 1024px) */}
+                  <div className="hidden lg:block rounded-lg border shadow-xs">
+                    <Table containerClassName="max-h-[55vh] rounded-lg">
                     {/* Simplified 5 Column Headers: Date | Particulars/Note | Invoice (+৳) | Payment (-৳) | Current Status */}
                     <TableHeader className="sticky top-0 z-20 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b">
                       <TableRow className="text-xs hover:bg-transparent">
@@ -729,6 +801,7 @@ export function CustomerLedgerModal({ open, onClose, customer }: CustomerLedgerM
                     </TableBody>
                   </Table>
                 </div>
+                </>
               )}
             </div>
           </div>

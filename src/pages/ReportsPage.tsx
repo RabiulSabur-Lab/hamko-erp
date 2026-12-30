@@ -1460,85 +1460,152 @@ export function ReportsPage() {
           </Card>
         )}
 
-        {/* Dynamic Table Display ([WEB-01] horizontal scroll & non-clipping sticky headers on mobile/tablet) */}
+        {/* Dynamic Table / Mobile-Tablet Card Display */}
         <Card className="max-w-full overflow-hidden">
           <CardContent className="p-0 max-w-full overflow-hidden">
             {data.length === 0 ? (
               <EmptyState icon={<FileText className="h-10 w-10" />} title={t("noData")} description={t("noResults")} />
             ) : (
-              <Table className="min-w-[640px]" containerClassName="max-h-[calc(100vh-300px)]">
-                <TableHeader>
-                  <TableRow className="hover:bg-transparent">
-                    {Object.keys(data[0]).map((k, colIdx) => {
-                      const prettyLabels: Record<string, string> = {
-                        age0_30: "0–30 Days",
-                        age31_60: "31–60 Days",
-                        age61_90: "61–90 Days",
-                        age90Plus: "90+ Days",
-                        collected: "Collected",
-                        currentDue: "Current Due",
-                      };
-                      return (
-                        <TableHead
-                          key={k}
-                          className={`capitalize whitespace-nowrap ${
-                            colIdx === 0
-                              ? "sticky left-0 top-0 z-30 bg-card/95 dark:bg-slate-900/95 shadow-[4px_0_8px_-3px_rgba(15,23,42,0.08)]"
-                              : ""
-                          }`}
-                        >
-                          {prettyLabels[k] || k.replace(/([A-Z])/g, " $1")}
-                        </TableHead>
-                      );
-                    })}
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {data.map((row, i) => (
-                    <TableRow key={i}>
-                      {Object.entries(row).map(([k, v]: any, colIdx) => (
-                        <TableCell
-                          key={k}
-                          className={`text-sm whitespace-nowrap ${
-                            colIdx === 0
-                              ? "sticky left-0 z-10 bg-card/95 dark:bg-slate-900/95 font-medium shadow-[4px_0_8px_-3px_rgba(15,23,42,0.06)]"
-                              : ""
-                          }`}
-                        >
-                          {typeof v === "number" &&
-                          (k === "sales" ||
-                            k === "revenue" ||
-                            k === "amount" ||
-                            k === "due" ||
-                            k === "currentDue" ||
-                            k === "collected" ||
-                            k === "age0_30" ||
-                            k === "age31_60" ||
-                            k === "age61_90" ||
-                            k === "age90Plus" ||
-                            k === "value" ||
-                            k === "totalValue" ||
-                            k === "unitPrice" ||
-                            k === "openingBalance" ||
-                            k === "totalBilled" ||
-                            k === "totalCollected" ||
-                            k === "avgOrder" ||
-                            k === "avgTicket" ||
-                            k === "avgPrice" ||
-                            k === "balance" ||
-                            k === "grossDelivered" ||
-                            k === "returned" ||
-                            k === "cancelledSales" ||
-                            k === "netSales" ||
-                            k === "commissionAmount")
-                            ? formatBDT(v)
-                            : String(v ?? "—")}
-                        </TableCell>
+              <>
+                {/* Mobile & Tablet Stacked High-Contrast Report Cards (< 1024px) */}
+                <div data-mobile-card-stack="" className="block lg:hidden print:hidden">
+                  {data.map((row, i) => {
+                    const prettyLabels: Record<string, string> = {
+                      age0_30: "0–30 Days",
+                      age31_60: "31–60 Days",
+                      age61_90: "61–90 Days",
+                      age90Plus: "90+ Days",
+                      collected: "Collected",
+                      currentDue: "Current Due",
+                    };
+                    const currencyKeys = new Set([
+                      "sales", "revenue", "amount", "due", "currentDue", "collected",
+                      "age0_30", "age31_60", "age61_90", "age90Plus", "value", "totalValue",
+                      "unitPrice", "openingBalance", "totalBilled", "totalCollected",
+                      "avgOrder", "avgTicket", "avgPrice", "balance", "grossDelivered",
+                      "returned", "cancelledSales", "netSales", "commissionAmount",
+                    ]);
+                    const entries = Object.entries(row);
+                    const [primaryKey, primaryVal] = entries[0] ?? ["item", "—"];
+                    const restEntries = entries.slice(1);
+                    const formatCell = (k: string, v: any) =>
+                      typeof v === "number" && currencyKeys.has(k) ? formatBDT(v) : String(v ?? "—");
+                    return (
+                      <div key={i} className="space-y-2.5">
+                        <div className="flex items-start justify-between gap-2 pb-2 border-b border-border/50">
+                          <div className="min-w-0 flex-1">
+                            <span className="text-[10px] uppercase tracking-wide text-muted-foreground block">
+                              {prettyLabels[primaryKey] || primaryKey.replace(/([A-Z])/g, " $1")}
+                            </span>
+                            <p className="text-sm font-bold text-foreground break-words">
+                              {formatCell(primaryKey, primaryVal)}
+                            </p>
+                          </div>
+                          <span className="text-[10px] font-mono text-muted-foreground bg-muted/70 px-2 py-0.5 rounded-md shrink-0">
+                            #{i + 1}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-x-3 gap-y-2 text-xs">
+                          {restEntries.map(([k, v]: any) => {
+                            const isMoney = typeof v === "number" && currencyKeys.has(k);
+                            return (
+                              <div key={k} className="min-w-0">
+                                <span className="text-[10px] capitalize text-muted-foreground block truncate">
+                                  {prettyLabels[k] || k.replace(/([A-Z])/g, " $1")}
+                                </span>
+                                <span
+                                  className={`block break-words mt-0.5 ${
+                                    isMoney ? "font-mono font-bold text-foreground" : "font-medium text-foreground"
+                                  }`}
+                                >
+                                  {formatCell(k, v)}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Desktop Table (>= 1024px & print) */}
+                <div className="hidden lg:block print:block">
+                  <Table className="min-w-[640px]" containerClassName="max-h-[calc(100vh-300px)]">
+                    <TableHeader>
+                      <TableRow className="hover:bg-transparent">
+                        {Object.keys(data[0]).map((k, colIdx) => {
+                          const prettyLabels: Record<string, string> = {
+                            age0_30: "0–30 Days",
+                            age31_60: "31–60 Days",
+                            age61_90: "61–90 Days",
+                            age90Plus: "90+ Days",
+                            collected: "Collected",
+                            currentDue: "Current Due",
+                          };
+                          return (
+                            <TableHead
+                              key={k}
+                              className={`capitalize whitespace-nowrap ${
+                                colIdx === 0
+                                  ? "sticky left-0 top-0 z-30 bg-card/95 dark:bg-slate-900/95 shadow-[4px_0_8px_-3px_rgba(15,23,42,0.08)]"
+                                  : ""
+                              }`}
+                            >
+                              {prettyLabels[k] || k.replace(/([A-Z])/g, " $1")}
+                            </TableHead>
+                          );
+                        })}
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {data.map((row, i) => (
+                        <TableRow key={i}>
+                          {Object.entries(row).map(([k, v]: any, colIdx) => (
+                            <TableCell
+                              key={k}
+                              className={`text-sm whitespace-nowrap ${
+                                colIdx === 0
+                                  ? "sticky left-0 z-10 bg-card/95 dark:bg-slate-900/95 font-medium shadow-[4px_0_8px_-3px_rgba(15,23,42,0.06)]"
+                                  : ""
+                              }`}
+                            >
+                              {typeof v === "number" &&
+                              (k === "sales" ||
+                                k === "revenue" ||
+                                k === "amount" ||
+                                k === "due" ||
+                                k === "currentDue" ||
+                                k === "collected" ||
+                                k === "age0_30" ||
+                                k === "age31_60" ||
+                                k === "age61_90" ||
+                                k === "age90Plus" ||
+                                k === "value" ||
+                                k === "totalValue" ||
+                                k === "unitPrice" ||
+                                k === "openingBalance" ||
+                                k === "totalBilled" ||
+                                k === "totalCollected" ||
+                                k === "avgOrder" ||
+                                k === "avgTicket" ||
+                                k === "avgPrice" ||
+                                k === "balance" ||
+                                k === "grossDelivered" ||
+                                k === "returned" ||
+                                k === "cancelledSales" ||
+                                k === "netSales" ||
+                                k === "commissionAmount")
+                                ? formatBDT(v)
+                                : String(v ?? "—")}
+                            </TableCell>
+                          ))}
+                        </TableRow>
                       ))}
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
+                    </TableBody>
+                  </Table>
+                </div>
+              </>
             )}
           </CardContent>
         </Card>
