@@ -361,17 +361,17 @@ export function CollectionDetailsModal({
         }
         size="md"
       >
-        <div className="space-y-4">
+        <div className="space-y-3 sm:space-y-4 min-w-0">
           {/* Top Actions */}
-          <div className="flex items-center justify-between">
-            <span className="font-mono text-xs text-muted-foreground">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-mono text-xs text-muted-foreground min-w-0 break-all">
               {isBn ? "ভাউচার রেফারেন্স:" : "Voucher Ref:"} {receiptNo}
             </span>
             <Button
               variant="outline"
               size="sm"
               onClick={handlePrint}
-              className="gap-1.5"
+              className="gap-1.5 shrink-0"
             >
               <Printer className="h-4 w-4" />
               <span>{isBn ? "প্রিন্ট রসিদ" : "Print Receipt"}</span>
@@ -379,18 +379,18 @@ export function CollectionDetailsModal({
           </div>
 
           {/* Receipt Card */}
-          <div className="rounded-xl border border-border/70 bg-card overflow-hidden shadow-sm print:hidden">
+          <div className="rounded-xl border border-border/70 bg-card overflow-hidden shadow-sm print:hidden min-w-0">
             {/* Header banner */}
-            <div className="bg-gradient-to-r from-emerald-600 to-teal-700 text-white px-4 py-3 flex items-center justify-between">
-              <div>
+            <div className="bg-gradient-to-r from-emerald-600 to-teal-700 text-white px-3 sm:px-4 py-2.5 sm:py-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0 flex-1">
                 <p className="text-[10px] tracking-wider uppercase text-emerald-100 font-semibold">
                   {isBn ? "অফিসিয়াল মানি রসিদ" : "OFFICIAL MONEY RECEIPT"}
                 </p>
-                <h3 className="text-base font-bold tracking-tight">
+                <h3 className="text-sm sm:text-base font-bold tracking-tight break-words">
                   {isBn ? "মেসার্স স্বর্ণা এন্টারপ্রাইজ" : "M/S Swarna Enterprise"}
                 </h3>
               </div>
-              <div className="text-right">
+              <div className="text-right shrink-0">
                 <span className="text-[11px] font-mono bg-white/20 px-2 py-0.5 rounded backdrop-blur-sm">
                   {receiptNo}
                 </span>
@@ -398,24 +398,24 @@ export function CollectionDetailsModal({
             </div>
 
             {/* Content Details */}
-            <div className="p-4 space-y-3 text-sm">
+            <div className="p-3 sm:p-4 space-y-3 text-sm min-w-0">
               {/* Amount & Balance Breakdown Section */}
-              <div className="space-y-2.5">
+              <div className="space-y-2.5 min-w-0">
                 {/* Amount Received Box */}
-                <div className="flex items-center justify-between bg-emerald-500/10 border border-emerald-500/20 rounded-lg p-3">
-                  <div>
-                    <p className="text-xs text-muted-foreground font-semibold uppercase tracking-wide">
+                <div className="flex flex-wrap items-center justify-between gap-2 bg-emerald-500/10 border border-emerald-500/20 rounded-lg p-2.5 sm:p-3">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[11px] sm:text-xs text-muted-foreground font-semibold uppercase tracking-wide">
                       {isBn ? "আদায়কৃত টাকার পরিমাণ" : "AMOUNT RECEIVED"}
                     </p>
-                    <p className="text-2xl font-black text-emerald-600 dark:text-emerald-400 tracking-tight mt-0.5">
+                    <p className="text-xl sm:text-2xl font-black text-emerald-600 dark:text-emerald-400 tracking-tight tabular-nums break-words mt-0.5">
                       {formatBDT(collection.amount)}
                     </p>
                   </div>
                   <Badge
                     variant="outline"
-                    className="bg-emerald-600 text-white font-semibold text-xs border-transparent flex items-center gap-1 shadow-sm"
+                    className="bg-emerald-600 text-white font-semibold text-xs border-transparent flex items-center gap-1 shadow-sm shrink-0"
                   >
-                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
                     <span>{isBn ? "পরিশোধিত" : "Payment Received"}</span>
                   </Badge>
                 </div>
@@ -425,21 +425,21 @@ export function CollectionDetailsModal({
                   <span className="font-semibold text-foreground">
                     {isBn ? "কথায়:" : "In Words:"}
                   </span>
-                  <span className="font-medium text-emerald-700 dark:text-emerald-400 italic">
+                  <span className="font-medium text-emerald-700 dark:text-emerald-400 italic break-words">
                     {inWords}
                   </span>
                 </div>
 
-                {/* Balance Breakdown Section - Prominent Cards */}
-                <div className="grid grid-cols-3 gap-2 bg-muted/40 p-2.5 rounded-lg border border-border/60 text-center">
-                  <div className="px-1">
-                    <p className="text-[11px] text-muted-foreground font-medium">
+                {/* Balance Breakdown Section - Responsive stack on narrow phones, 3-col on sm+ */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 sm:gap-2 bg-muted/40 p-2.5 rounded-lg border border-border/60 text-left sm:text-center">
+                  <div className="min-w-0 flex sm:block items-center justify-between gap-2 px-1 py-0.5 sm:py-0">
+                    <p className="text-[11px] text-muted-foreground font-medium break-words">
                       {previousDue < 0
                         ? (isBn ? "পূর্বের অগ্রিম" : "Previous Advance")
                         : (isBn ? "পূর্বের বকেয়া" : "Previous Due")}
                     </p>
                     <p
-                      className={`text-sm font-bold mt-0.5 ${
+                      className={`text-sm font-bold tabular-nums shrink-0 sm:mt-0.5 ${
                         previousDue < 0
                           ? "text-emerald-600 dark:text-emerald-400"
                           : "text-foreground"
@@ -448,16 +448,16 @@ export function CollectionDetailsModal({
                       {formatBDT(Math.abs(previousDue))}
                     </p>
                   </div>
-                  <div className="border-x border-border/60 px-1">
-                    <p className="text-[11px] text-muted-foreground font-medium">
+                  <div className="min-w-0 flex sm:block items-center justify-between gap-2 border-y sm:border-y-0 sm:border-x border-border/60 px-1 py-1.5 sm:py-0">
+                    <p className="text-[11px] text-muted-foreground font-medium break-words">
                       {isBn ? "আদায়কৃত অর্থ" : "Amount Paid"}
                     </p>
-                    <p className="text-sm font-black text-emerald-600 dark:text-emerald-400 mt-0.5">
+                    <p className="text-sm font-black tabular-nums text-emerald-600 dark:text-emerald-400 shrink-0 sm:mt-0.5">
                       {formatBDT(amountPaid)}
                     </p>
                   </div>
-                  <div className="px-1">
-                    <p className="text-[11px] text-muted-foreground font-medium">
+                  <div className="min-w-0 flex sm:block items-center justify-between gap-2 px-1 py-0.5 sm:py-0">
+                    <p className="text-[11px] text-muted-foreground font-medium break-words">
                       {remainingDue < 0
                         ? (isBn ? "অগ্রিম জমা" : "Advance Deposit")
                         : remainingDue > 0
@@ -465,7 +465,7 @@ export function CollectionDetailsModal({
                         : (isBn ? "পরিশোধিত" : "Balance Clear")}
                     </p>
                     <p
-                      className={`text-sm font-black mt-0.5 ${
+                      className={`text-sm font-black tabular-nums shrink-0 sm:mt-0.5 ${
                         remainingDue > 0
                           ? "text-amber-600 dark:text-amber-400"
                           : "text-emerald-600 dark:text-emerald-400"
@@ -478,12 +478,12 @@ export function CollectionDetailsModal({
               </div>
 
               {/* Grid Customer & Transaction Metadata */}
-              <div className="grid grid-cols-2 gap-2.5 text-xs">
-                <div className="bg-muted/40 p-2.5 rounded-md border border-border/60">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                <div className="min-w-0 bg-muted/40 p-2.5 rounded-md border border-border/60 break-words">
                   <p className="text-muted-foreground font-medium">
                     {isBn ? "কাস্টমার / আউটলেট" : "Customer / Outlet"}
                   </p>
-                  <p className="font-semibold text-foreground text-sm mt-0.5">
+                  <p className="font-semibold text-foreground text-sm mt-0.5 break-words">
                     {custName}
                   </p>
                   <div className="mt-1 flex items-center gap-1.5 flex-wrap">
@@ -502,18 +502,18 @@ export function CollectionDetailsModal({
                     )}
                   </div>
                   {cust?.phone && (
-                    <p className="text-muted-foreground text-[11px] mt-1">
+                    <p className="text-muted-foreground text-[11px] mt-1 break-words">
                       {isBn ? "ফোন:" : "Phone:"} {cust.phone}
                     </p>
                   )}
                   {cust?.area && (
-                    <p className="text-muted-foreground text-[11px]">
+                    <p className="text-muted-foreground text-[11px] break-words">
                       {isBn ? "এলাকা:" : "Area:"} {cust.area}
                     </p>
                   )}
                 </div>
 
-                <div className="bg-muted/40 p-2.5 rounded-md border border-border/60">
+                <div className="min-w-0 bg-muted/40 p-2.5 rounded-md border border-border/60 break-words">
                   <p className="text-muted-foreground font-medium">
                     {isBn ? "তারিখ ও সময়" : "Date & Time"}
                   </p>
@@ -535,7 +535,7 @@ export function CollectionDetailsModal({
                       {isBn ? "সংযুক্ত অর্ডার / বিবরণ" : "Linked Order / Purpose"}
                     </p>
                     <span
-                      className={`font-mono text-xs font-semibold ${
+                      className={`font-mono text-xs font-semibold break-all ${
                         resolvedOrderNo ? "text-blue-600" : "text-amber-600"
                       }`}
                     >
@@ -547,7 +547,7 @@ export function CollectionDetailsModal({
                     <p className="text-muted-foreground font-medium">
                       {isBn ? "আদায়কারী কর্মকর্তা" : "Collected By"}
                     </p>
-                    <p className="font-semibold text-foreground text-xs mt-0.5">
+                    <p className="font-semibold text-foreground text-xs mt-0.5 break-words">
                       {collectorName}
                     </p>
                   </div>
@@ -556,11 +556,11 @@ export function CollectionDetailsModal({
 
               {/* Bank / Cheque details if applicable */}
               {(collection.bank_name || collection.cheque_number || collection.branch_name) && (
-                <div className="bg-muted/30 p-2.5 rounded-md border border-border/60 text-xs space-y-1">
+                <div className="bg-muted/30 p-2.5 rounded-md border border-border/60 text-xs space-y-1 min-w-0">
                   <p className="font-semibold text-foreground">
                     {isBn ? "ব্যাংক / চেক বিবরণ:" : "Bank / Cheque Information:"}
                   </p>
-                  <div className="grid grid-cols-2 gap-2 text-muted-foreground">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 sm:gap-2 text-muted-foreground">
                     {collection.bank_name && (
                       <p>
                         <span className="font-medium text-foreground">
@@ -611,10 +611,11 @@ export function CollectionDetailsModal({
         </div>
       </Dialog>
 
-      {/* Printable Receipt Layout for window.print() */}
+      {/* Printable Receipt Layout for window.print() — hidden on screen, untouched for print/PDF */}
       {open && collection && typeof document !== "undefined" &&
         createPortal(
-          <div id="print-collection-receipt" className="pdf-container print-container" style={{ fontFamily: "Arial, Helvetica, sans-serif" }}>
+          <div className="hidden print:block">
+            <div id="print-collection-receipt" className="pdf-container print-container" style={{ fontFamily: "Arial, Helvetica, sans-serif" }}>
             <div
               style={{
                 width: "100%",
@@ -1089,6 +1090,7 @@ export function CollectionDetailsModal({
             </div>
           </div>
         </div>
+      </div>
       </div>,
       document.body
     )}
