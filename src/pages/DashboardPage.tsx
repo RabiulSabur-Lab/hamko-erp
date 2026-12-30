@@ -8,7 +8,7 @@ import {
   TrendingUp, TrendingDown, DollarSign, AlertTriangle,
   Users, ArrowUpRight, RefreshCw, ShoppingCart, Wallet,
   Truck, Warehouse, MapPin, BookOpen,
-  Package, Calendar, Clock, CheckCircle2,
+  Package, Calendar, Clock, CheckCircle2, Eye, EyeOff, Plus,
 } from "lucide-react";
 import {
   AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip,
@@ -164,6 +164,7 @@ export function DashboardPage() {
   const { isFinancialAuditor } = resolveVerifiedRole(profile, user);
   const { navigate } = useRouter();
   const [mobileTab, setMobileTab] = useState<"dashboard" | "timeline">("dashboard");
+  const [hideBalances, setHideBalances] = useState<boolean>(false);
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.innerWidth < 1024 : false,
   );
@@ -649,24 +650,21 @@ export function DashboardPage() {
             </Button>
           </div>
         )}
-        <Card className="bg-gradient-to-br from-white/65 via-white/45 to-sky-100/45 dark:from-slate-900/60 dark:via-slate-900/45 dark:to-sky-950/40 p-4 space-y-3.5">
-          <div className="flex items-start justify-between gap-2">
+        {/* 1. Fintech Hero Balance & Operations Summary Card (Stitch MobileDashboard + bKash/Nagad F-pattern) */}
+        <Card className="p-4 space-y-3.5 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm">
+          {/* Top Row: Live Status Pill + Privacy Eye Toggle + Sync Pill */}
+          <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <Badge
-                  variant="outline"
-                  className="text-[10px] font-semibold border-emerald-500/40 text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 px-2 py-0.5"
-                >
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 mr-1.5 animate-pulse" />
-                  {lang === "bn" ? "লাইভ ইআরপি" : "Enterprise Live"}
-                </Badge>
-              </div>
-              <h2 className="text-base font-bold tracking-tight text-foreground mt-1.5 truncate">
-                {lang === "bn" ? "সেলস ও অপারেশনস সারসংক্ষেপ" : "Sales & Operations Overview"}
-              </h2>
+              <Badge
+                variant="outline"
+                className="text-[11px] font-semibold border-emerald-500/25 text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 rounded-full px-2.5 py-1"
+              >
+                <span className="h-2 w-2 rounded-full bg-emerald-500 mr-1.5 animate-pulse" />
+                {lang === "bn" ? "লাইভ ইআরপি" : "Enterprise Live"}
+              </Badge>
               {lastSynced && (
-                <p className="text-[11px] text-muted-foreground mt-0.5">
-                  {lang === "bn" ? "সর্বশেষ আপডেট: " : "Last synced: "}
+                <p className="text-[11px] text-muted-foreground mt-1">
+                  {lang === "bn" ? "আপডেট: " : "Synced: "}
                   {lastSynced.toLocaleTimeString(lang === "bn" ? "bn-BD" : "en", {
                     hour: "2-digit",
                     minute: "2-digit",
@@ -675,92 +673,126 @@ export function DashboardPage() {
               )}
             </div>
 
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => void refresh(true)}
-              disabled={refreshing}
-              className="gap-1.5 h-8 rounded-lg text-xs shrink-0 bg-white/60 dark:bg-slate-900/60"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
-              <span>{refreshing ? (lang === "bn" ? "সিঙ্ক..." : "Sync...") : (lang === "bn" ? "রিফ্রেশ" : "Sync")}</span>
-            </Button>
-          </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setHideBalances((prev) => !prev)}
+                aria-label={hideBalances ? "Show balances" : "Hide balances"}
+                title={hideBalances ? (lang === "bn" ? "টাকার পরিমাণ দেখুন" : "Show amounts") : (lang === "bn" ? "টাকার পরিমাণ লুকান" : "Hide amounts")}
+                className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-full bg-slate-50 dark:bg-slate-800/90 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-sky-50 hover:text-sky-700 dark:hover:bg-sky-950/60 dark:hover:text-sky-300 active:scale-95 transition-all"
+              >
+                {hideBalances ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
 
-          {/* Compact KPI Summary Strip matching PC Liquid Glass tokens */}
-          <div className="grid grid-cols-3 gap-2 pt-0.5">
-            <div
-              onClick={() => navigate("orders")}
-              className="rounded-xl border border-white/75 dark:border-white/10 bg-white/55 dark:bg-white/[0.04] px-2.5 py-2 cursor-pointer hover:bg-white/80 dark:hover:bg-white/[0.08] transition-colors"
-            >
-              <p className="text-[10px] font-medium text-muted-foreground truncate">
-                {lang === "bn" ? "আজকের বিক্রি" : "Today's Sales"}
-              </p>
-              <p className="text-xs font-bold tabular-nums text-foreground mt-0.5 truncate">
-                {formatBDT(kpi.todaySales, lang)}
-              </p>
-            </div>
-            <div
-              onClick={() => navigate("accounts")}
-              className="rounded-xl border border-white/75 dark:border-white/10 bg-white/55 dark:bg-white/[0.04] px-2.5 py-2 cursor-pointer hover:bg-white/80 dark:hover:bg-white/[0.08] transition-colors"
-            >
-              <p className="text-[10px] font-medium text-muted-foreground truncate">
-                {lang === "bn" ? "মাসের আদায়" : "Collection"}
-              </p>
-              <p className="text-xs font-bold tabular-nums text-emerald-600 dark:text-emerald-400 mt-0.5 truncate">
-                {formatBDT(kpi.collection, lang)}
-              </p>
-            </div>
-            <div
-              onClick={() => navigate("customers")}
-              className="rounded-xl border border-white/75 dark:border-white/10 bg-white/55 dark:bg-white/[0.04] px-2.5 py-2 cursor-pointer hover:bg-white/80 dark:hover:bg-white/[0.08] transition-colors"
-            >
-              <p className="text-[10px] font-medium text-muted-foreground truncate">
-                {lang === "bn" ? "মার্কেট বকেয়া" : "Market Due"}
-              </p>
-              <p className="text-xs font-bold tabular-nums text-amber-600 dark:text-amber-400 mt-0.5 truncate">
-                {formatBDT(kpi.outstandingDue, lang)}
-              </p>
+              <button
+                type="button"
+                onClick={() => void refresh(true)}
+                disabled={refreshing}
+                className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 rounded-full bg-sky-50 dark:bg-sky-950/60 text-sky-800 dark:text-sky-200 border border-sky-200/80 dark:border-sky-800/70 text-xs font-semibold active:scale-95 transition-all disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
+                <span>{refreshing ? (lang === "bn" ? "সিঙ্ক..." : "Sync...") : (lang === "bn" ? "সিঙ্ক" : "Sync")}</span>
+              </button>
             </div>
           </div>
 
-          {/* Segmented Toggle Tabs matching shared Tabs styling */}
-          <div className="grid grid-cols-2 rounded-xl bg-muted/70 dark:bg-slate-900/60 p-1 border border-border/60">
+          {/* 3-Column Tabular BDT KPI Strip with Hairline Dividers */}
+          <div className="grid grid-cols-3 py-2.5 border-y border-slate-200/90 dark:border-slate-800">
             <button
               type="button"
-              onClick={() => setMobileTab("dashboard")}
-              className={`py-1.5 rounded-lg text-xs font-semibold transition-all ${
-                mobileTab === "dashboard"
-                  ? "bg-background text-primary shadow-xs"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
+              onClick={() => navigate("orders")}
+              className="flex flex-col text-left pr-2 min-w-0 active:opacity-80 transition-opacity"
             >
-              {lang === "bn" ? "মডিউলসমূহ" : "Modules"}
+              <span className="text-[11px] font-medium text-muted-foreground truncate">
+                {lang === "bn" ? "আজকের বিক্রি" : "Today's Sales"}
+              </span>
+              <span className="text-[13px] sm:text-sm font-bold tabular-nums text-foreground mt-1 truncate">
+                {hideBalances ? "৳ ••••••" : formatBDT(kpi.todaySales, lang)}
+              </span>
             </button>
             <button
               type="button"
-              onClick={() => setMobileTab("timeline")}
-              className={`py-1.5 rounded-lg text-xs font-semibold transition-all ${
-                mobileTab === "timeline"
-                  ? "bg-background text-primary shadow-xs"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
+              onClick={() => navigate("accounts")}
+              className="flex flex-col text-left border-x border-slate-200/90 dark:border-slate-800 px-2.5 min-w-0 active:opacity-80 transition-opacity"
             >
-              {lang === "bn" ? "টাইমলাইন" : "Timeline"}
+              <span className="text-[11px] font-medium text-muted-foreground truncate">
+                {lang === "bn" ? "মাসের আদায়" : "Collection"}
+              </span>
+              <span className="text-[13px] sm:text-sm font-bold tabular-nums text-emerald-700 dark:text-emerald-400 mt-1 truncate">
+                {hideBalances ? "৳ ••••••" : formatBDT(kpi.collection, lang)}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate("customers")}
+              className="flex flex-col text-left pl-2.5 min-w-0 active:opacity-80 transition-opacity"
+            >
+              <span className="text-[11px] font-medium text-muted-foreground truncate">
+                {lang === "bn" ? "মার্কেট বকেয়া" : "Market Due"}
+              </span>
+              <span className="text-[13px] sm:text-sm font-bold tabular-nums text-amber-700 dark:text-amber-400 mt-1 truncate">
+                {hideBalances ? "৳ ••••••" : formatBDT(kpi.outstandingDue, lang)}
+              </span>
+            </button>
+          </div>
+
+          {/* 2 Thumb-Friendly 48dp Primary Action CTA Pills (bKash/Nagad Core Flow Pattern) */}
+          <div className="grid grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={() => navigate("orders/create")}
+              className="min-h-12 inline-flex items-center justify-center gap-1.5 px-3 rounded-full bg-sky-600 hover:bg-sky-700 dark:bg-sky-500 dark:hover:bg-sky-400 text-white dark:text-slate-950 text-xs sm:text-sm font-semibold shadow-sm shadow-sky-600/25 active:scale-[0.98] transition-all"
+            >
+              <Plus className="h-4 w-4 shrink-0" />
+              <span className="truncate">{lang === "bn" ? "নতুন অর্ডার" : "New Order"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => navigate("accounts")}
+              className="min-h-12 inline-flex items-center justify-center gap-1.5 px-3 rounded-full bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/50 dark:hover:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30 text-xs sm:text-sm font-semibold active:scale-[0.98] transition-all"
+            >
+              <Wallet className="h-4 w-4 shrink-0" />
+              <span className="truncate">{lang === "bn" ? "নগদ কালেকশন" : "Cash Collection"}</span>
             </button>
           </div>
         </Card>
 
-        {/* 2A. Mobile Tab 1: 3-Column Rounded Icon Card Grid + Summary KPI Cards */}
+        {/* Segmented Modules / Timeline Pill Switch (44dp touch targets) */}
+        <div className="grid grid-cols-2 rounded-full bg-slate-200/75 dark:bg-slate-900/90 p-1 border border-slate-200 dark:border-slate-800">
+          <button
+            type="button"
+            onClick={() => setMobileTab("dashboard")}
+            className={`min-h-[40px] rounded-full text-xs font-semibold transition-all ${
+              mobileTab === "dashboard"
+                ? "bg-sky-600 text-white dark:bg-sky-400 dark:text-slate-950 shadow-xs"
+                : "text-slate-600 dark:text-slate-400 hover:text-foreground"
+            }`}
+          >
+            {lang === "bn" ? "মডিউলসমূহ" : "Modules"}
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobileTab("timeline")}
+            className={`min-h-[40px] rounded-full text-xs font-semibold transition-all ${
+              mobileTab === "timeline"
+                ? "bg-sky-600 text-white dark:bg-sky-400 dark:text-slate-950 shadow-xs"
+                : "text-slate-600 dark:text-slate-400 hover:text-foreground"
+            }`}
+          >
+            {lang === "bn" ? "টাইমলাইন" : "Timeline"}
+          </button>
+        </div>
+
+        {/* 2A. Mobile Tab 1: 3-Column Rounded Icon Card Grid + Balanced 2-Col KPI Cards */}
         {mobileTab === "dashboard" ? (
           <>
-            <Card className="p-3.5 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-foreground uppercase tracking-wide">
-                  {lang === "bn" ? "কর্পোরেট মডিউল ও সেবা (Quick Modules)" : "Enterprise Modules"}
+            <Card className="p-3.5 space-y-3 border border-slate-200 dark:border-slate-800">
+              <div className="flex items-center justify-between px-0.5">
+                <span className="text-xs font-bold text-foreground tracking-wide">
+                  {lang === "bn" ? "কর্পোরেট মডিউলসমূহ" : "Enterprise Modules"}
                 </span>
-                <span className="text-[10px] font-medium text-muted-foreground">
+                <span className="text-[11px] font-medium text-muted-foreground">
                   {lang === "bn" ? "ট্যাপ করে খুলুন" : "Tap to open"}
                 </span>
               </div>
@@ -775,7 +807,7 @@ export function DashboardPage() {
                       type="button"
                       data-apk-module-tile=""
                       onClick={mod.onClick}
-                      className="group flex flex-col items-center justify-center rounded-2xl border border-slate-200/90 dark:border-slate-700/80 bg-white dark:bg-slate-900/90 hover:border-primary/40 hover:shadow-md px-2 py-3 text-center shadow-sm transition-all active:scale-95 focus:outline-none min-w-0"
+                      className="group flex flex-col items-center justify-center rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-sky-400/50 px-2 py-3 text-center shadow-xs transition-all active:scale-95 focus:outline-none min-w-0"
                     >
                       <div
                         className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border shadow-2xs ${mod.iconStyle}`}
@@ -794,27 +826,30 @@ export function DashboardPage() {
               </div>
             </Card>
 
-            {/* Secondary 2-Column Mobile KPI Status Cards (identical <Card> primitive as PC) */}
+            {/* Secondary Balanced 2-Column Mobile KPI Cards */}
             <div className="grid grid-cols-2 gap-2.5">
-              {kpiCards.map((card: any) => {
+              {kpiCards.map((card: any, idx: number) => {
                 const Icon = card.icon;
+                const isLastOdd = kpiCards.length % 2 === 1 && idx === kpiCards.length - 1;
                 return (
                   <Card
                     key={card.label}
                     interactive
                     onClick={() => navigate(card.route)}
-                    className="p-3.5 cursor-pointer active:scale-[0.99]"
+                    className={`p-3.5 cursor-pointer active:scale-[0.98] min-w-0 overflow-hidden ${isLastOdd ? "col-span-2" : ""}`}
                   >
-                    <div className="flex items-center justify-between">
-                      <div className={`flex h-8 w-8 items-center justify-center rounded-xl ${card.bg} ring-1 ring-inset ring-black/[0.04] dark:ring-white/[0.08]`}>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${card.bg} ring-1 ring-inset ring-black/[0.04] dark:ring-white/[0.08]`}>
                         <Icon className={`h-4 w-4 ${card.color}`} />
                       </div>
-                      <Badge variant={card.up ? "success" : "secondary"} className="text-[9.5px] px-1.5 py-0">
+                      <Badge variant={card.up ? "success" : "secondary"} className="text-[10px] px-2 py-0.5 rounded-full">
                         {card.trend}
                       </Badge>
                     </div>
-                    <p className="text-[11px] font-medium text-muted-foreground mt-2 truncate">{card.label}</p>
-                    <p className="text-sm font-bold tabular-nums text-foreground mt-0.5 truncate">{card.value}</p>
+                    <p className="text-[11px] font-medium text-muted-foreground mt-2.5 truncate">{card.label}</p>
+                    <p className="text-sm sm:text-base font-bold tabular-nums text-foreground mt-0.5 truncate">
+                      {hideBalances && String(card.value).includes("৳") ? "৳ ••••••" : card.value}
+                    </p>
                   </Card>
                 );
               })}

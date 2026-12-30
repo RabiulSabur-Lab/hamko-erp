@@ -1,0 +1,63 @@
+{
+  "source": "https://stitch.google.com/projects/3381992543419085602",
+  "nodes": {
+    "designSystem": "node_8275866553608749570",
+    "mobileDashboard": "node_12378297870977317437",
+    "accountsFinance": "node_42959869177564514"
+  },
+  "colors": {
+    "brandSky": "#0284C7",
+    "brandAccent": "#0EA5E9",
+    "brandSoft": "#E0F2FE",
+    "success": "#059669",
+    "successSoft": "#ECFDF5",
+    "onSuccessSoft": "#065F46",
+    "warning": "#D97706",
+    "warningSoft": "#FFFBEB",
+    "onWarningSoft": "#92400E",
+    "danger": "#E11D48",
+    "dangerSoft": "#FFF1F2",
+    "onDangerSoft": "#9F1239",
+    "light": {
+      "background": "#F4F6FA",
+      "surface": "#FFFFFF",
+      "surfaceSubtle": "#F8FAFC",
+      "primary": "#0284C7",
+      "onPrimary": "#FFFFFF",
+      "primarySoft": "#E0F2FE",
+      "onPrimarySoft": "#075985",
+      "textPrimary": "#0F172A",
+      "textSecondary": "#475569",
+      "textMuted": "#64748B",
+      "border": "#E2E8F0",
+      "borderStrong": "#CBD5E1"
+    },
+    "dark": {
+      "background": "#070D19",
+      "surface": "#0F1829",
+      "surfaceSubtle": "#1E293B",
+      "primary": "#38BDF8",
+      "onPrimary": "#070D19",
+      "primarySoft": "#0C4A6E",
+      "onPrimarySoft": "#E0F2FE",
+      "textPrimary": "#F8FAFC",
+      "textSecondary": "#94A3B8",
+      "textMuted": "#64748B",
+      "border": "#1E293B",
+      "borderStrong": "#334155"
+    }
+  },
+  "radius": {
+    "sm": "8px",
+    "md": "12px",
+    "lg": "16px",
+    "xl": "20px",
+    "2xl": "24px",
+    "pill": "9999px"
+  },
+  "touchTargets": {
+    "minimumDp": 44,
+    "primaryCtaDp": 48,
+    "bottomNavItemDp": 48
+  }
+}

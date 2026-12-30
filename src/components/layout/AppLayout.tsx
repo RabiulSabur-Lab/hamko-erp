@@ -323,25 +323,25 @@ export function AppLayout({ children }: { children: ReactNode }) {
       {/* Main content */}
       <div className="relative z-10 lg:pl-56 xl:pl-60 min-w-0">
         {isMobileViewport ? (
-          /* Mobile & Tablet Top Header (<1024px): Elevated app bar with safe-area & non-truncating subtitle */
-          <header data-apk-header="" className="lg:hidden sticky top-0 z-20 flex min-h-14 pt-[env(safe-area-inset-top)] items-center gap-0.5 sm:gap-1.5 border-b border-white/75 dark:border-white/12 bg-white/65 dark:bg-slate-950/65 text-foreground px-2 sm:px-3 backdrop-blur-2xl backdrop-saturate-200 shadow-[0_4px_24px_0_rgba(31,38,135,0.05)] dark:shadow-[0_4px_24px_0_rgba(0,0,0,0.3)]">
+          /* Mobile & Tablet Top Header (<1024px): Uncluttered Stitch Fintech App Bar with 44dp touch targets */
+          <header data-apk-header="" className="lg:hidden sticky top-0 z-20 flex min-h-14 pt-[env(safe-area-inset-top)] items-center gap-1 sm:gap-1.5 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-950/95 text-foreground px-2.5 sm:px-3.5 backdrop-blur-md shadow-2xs">
             {activeRoute !== "dashboard" && (
               <Button
                 variant="ghost"
                 size="icon"
-                className="h-9 w-9 sm:h-10 sm:w-10 shrink-0"
+                className="h-10 w-10 rounded-full bg-slate-50 dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shrink-0"
                 onClick={() => navigate("dashboard")}
                 title={lang === "bn" ? "ড্যাশবোর্ডে ফিরুন" : "Back to Dashboard"}
               >
-                <ArrowLeft className="h-5 w-5" />
+                <ArrowLeft className="h-4 w-4" />
               </Button>
             )}
 
-            <div className="flex-1 min-w-0 px-1">
-              <h1 className="text-sm sm:text-base font-bold leading-tight truncate text-foreground">
+            <div className="flex-1 min-w-0 px-0.5">
+              <h1 className="text-[15px] sm:text-base font-bold leading-tight truncate text-foreground">
                 {t(navItems.find((n) => String(n.path) === String(activeRoute))?.key ?? "dashboard")}
               </h1>
-              <p className="text-[10px] sm:text-[11px] font-medium text-muted-foreground leading-tight whitespace-nowrap">
+              <p className="text-[10.5px] sm:text-[11px] font-medium text-muted-foreground leading-tight whitespace-nowrap">
                 {lang === "bn" ? "হামকো কুকওয়্যার ERP" : "HAMKO Cookware ERP"}
               </p>
             </div>
@@ -350,9 +350,9 @@ export function AppLayout({ children }: { children: ReactNode }) {
               variant="ghost"
               size="sm"
               onClick={() => setLang(lang === "en" ? "bn" : "en")}
-              className="gap-1 h-9 px-1.5 sm:h-10 sm:px-2 shrink-0"
+              className="gap-1 h-10 px-2.5 rounded-full bg-slate-50 dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shrink-0"
             >
-              <Globe className="h-4 w-4" />
+              <Globe className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
               <span className="text-xs font-semibold">{lang === "en" ? "EN" : "বাং"}</span>
             </Button>
 
@@ -360,7 +360,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
               variant="ghost"
               size="icon"
               onClick={toggleTheme}
-              className="h-9 w-9 sm:h-10 sm:w-10 shrink-0"
+              className="h-10 w-10 rounded-full bg-slate-50 dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shrink-0"
               aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
             >
               {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
@@ -370,7 +370,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
               variant="ghost"
               size="icon"
               onClick={() => navigate("notifications")}
-              className="relative h-9 w-9 sm:h-10 sm:w-10 shrink-0"
+              className="relative h-10 w-10 rounded-full bg-slate-50 dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shrink-0"
             >
               <Bell className="h-4 w-4" />
               {unreadCount > 0 && (
@@ -381,9 +381,9 @@ export function AppLayout({ children }: { children: ReactNode }) {
             <div className="relative">
               <button
                 onClick={() => setUserMenuOpen(!userMenuOpen)}
-                className="relative flex items-center gap-1.5 rounded-lg p-1 hover:bg-accent transition-colors"
+                className="relative flex items-center rounded-full p-0.5 hover:bg-accent transition-colors"
               >
-                <div className="flex h-8 w-8 items-center justify-center rounded-full bg-primary text-xs font-semibold text-primary-foreground shadow-xs">
+                <div className="flex h-9 w-9 items-center justify-center rounded-full bg-sky-100 dark:bg-sky-950/70 text-sky-800 dark:text-sky-200 border border-sky-200 dark:border-sky-800/70 text-xs font-bold shadow-2xs">
                   {initials(displayFullName)}
                 </div>
                 {availableUpdateVersion && (
