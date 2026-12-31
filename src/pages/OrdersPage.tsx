@@ -1,4 +1,5 @@
 import { useEffect, useState, useMemo, useRef } from "react";
+import { createPortal } from "react-dom";
 import { supabase, type Order, type OrderItem, type Customer, type Product, type StockTransaction, type Collection } from "@/lib/supabase";
 import { fetchAllPaginated } from "@/lib/supabaseQuery";
 import { useI18n } from "@/lib/i18n";
@@ -311,14 +312,22 @@ export function OrdersPage() {
   // Globally accessible User Lookup Map in state, populated synchronously on mount
   const [usersMap, setUsersMap] = useState<Record<string, UserLookupInfo>>(() => buildUserLookupMap(profile));
 
-  // Android hardware back button closes mobile Orders Filters sheet cleanly (< 1024px)
+  // Android hardware back button, Escape key & body scroll lock for mobile Orders Filters sheet (< 1024px)
   useEffect(() => {
     if (!mobileFiltersOpen) return;
     const unregister = pushBackButtonModalHandler(() => setMobileFiltersOpen(false));
+    const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMobileFiltersOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
     return () => {
       unregister();
-      document.body.style.overflow = "";
+      window.removeEventListener("keydown", handleKeyDown);
+      document.body.style.overflow = prevOverflow;
     };
   }, [mobileFiltersOpen]);
 
@@ -2480,108 +2489,119 @@ export function OrdersPage() {
         })}
       </div>
 
-      {/* Mobile Filters Bottom Sheet (< 1024px ONLY — full-width labeled selectors with zero truncation) */}
-      {mobileFiltersOpen && (
-        <div
-          className="fixed inset-0 z-50 lg:hidden flex flex-col justify-end bg-slate-950/55 backdrop-blur-xs animate-in fade-in duration-150 print:hidden"
-          onClick={() => setMobileFiltersOpen(false)}
-        >
+      {/* Mobile Filters Bottom Sheet (< 1024px ONLY — portaled to document.body above bottom nav & + New FAB) */}
+      {mobileFiltersOpen &&
+        typeof document !== "undefined" &&
+        createPortal(
           <div
-            role="dialog"
-            aria-modal="true"
-            aria-label={lang === "bn" ? "অর্ডার ফিল্টার" : "Filter Orders"}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-h-[82dvh] overflow-y-auto overscroll-contain rounded-t-3xl bg-[#F4F6FA] dark:bg-[#070D19] border-t border-slate-200 dark:border-slate-800 shadow-[0_-12px_40px_rgba(15,23,42,0.22)] dark:shadow-[0_-14px_44px_rgba(0,0,0,0.68)] pb-[max(1.25rem,calc(env(safe-area-inset-bottom)+0.75rem))] animate-in slide-in-from-bottom-4 duration-200"
+            className="fixed inset-0 z-[80] lg:hidden flex flex-col justify-end pt-[max(1.5rem,calc(env(safe-area-inset-top)+0.75rem))] bg-slate-950/60 backdrop-blur-xs animate-in fade-in duration-150 print:hidden"
+            onClick={() => setMobileFiltersOpen(false)}
           >
-            <div className="flex items-center justify-between gap-3 px-4 pt-3.5 pb-3 border-b border-slate-200/80 dark:border-slate-800/80 bg-white/95 dark:bg-[#0F1829]/95 rounded-t-3xl">
-              <div>
-                <h2 className="text-sm font-bold text-foreground leading-tight">
-                  {lang === "bn" ? "অর্ডার ফিল্টার" : "Filter Orders"}
-                </h2>
-                <p className="text-[11px] text-muted-foreground leading-tight mt-0.5">
-                  {lang === "bn" ? "স্ট্যাটাস, এরিয়া ও অফিসার নির্বাচন করুন" : "Filter by status, area, or sales officer"}
-                </p>
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={lang === "bn" ? "অর্ডার ফিল্টার" : "Filter Orders"}
+              onClick={(e) => e.stopPropagation()}
+              className="relative z-[81] flex w-full max-h-[min(85dvh,calc(100dvh-2rem-env(safe-area-inset-top)))] flex-col overflow-hidden rounded-t-3xl bg-[#F4F6FA] dark:bg-[#070D19] border-t border-slate-200 dark:border-slate-800 shadow-[0_-16px_48px_rgba(15,23,42,0.28)] dark:shadow-[0_-16px_52px_rgba(0,0,0,0.75)] animate-in slide-in-from-bottom-4 duration-200"
+            >
+              {/* Pinned Sheet Header */}
+              <div className="shrink-0 px-4 pt-2.5 pb-3 border-b border-slate-200/80 dark:border-slate-800/80 bg-white/95 dark:bg-[#0F1829]/95 rounded-t-3xl">
+                <div className="mx-auto mb-2 h-1 w-10 rounded-full bg-slate-300/90 dark:bg-slate-700" aria-hidden="true" />
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-sm font-bold text-foreground leading-tight">
+                      {lang === "bn" ? "অর্ডার ফিল্টার" : "Filter Orders"}
+                    </h2>
+                    <p className="text-[11px] text-muted-foreground leading-tight mt-0.5">
+                      {lang === "bn" ? "স্ট্যাটাস, এরিয়া ও অফিসার নির্বাচন করুন" : "Filter by status, area, or sales officer"}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMobileFiltersOpen(false)}
+                    aria-label="Close filters"
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 text-muted-foreground hover:text-foreground active:scale-95 transition-transform"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setMobileFiltersOpen(false)}
-                aria-label="Close filters"
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 text-muted-foreground hover:text-foreground"
-              >
-                <X className="h-4 w-4" />
-              </button>
+
+              {/* Bounded Scrollable Filter Fields Body */}
+              <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 py-3">
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1829] p-3 space-y-2.5">
+                  <div className="space-y-1">
+                    <label className="text-xs font-semibold text-foreground block">
+                      {lang === "bn" ? "অর্ডার স্ট্যাটাস" : "Order Status"}
+                    </label>
+                    <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="w-full h-10">
+                      <option value="">{lang === "bn" ? "সকল স্ট্যাটাস" : "All Statuses"}</option>
+                      {statuses.map((s) => (
+                        <option key={s} value={s}>
+                          {t(s.toLowerCase()) || s} ({statusCounts[s] ?? 0})
+                        </option>
+                      ))}
+                    </Select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-xs font-semibold text-foreground block">
+                      {lang === "bn" ? "এরিয়া / এলাকা" : "Area / Territory"}
+                    </label>
+                    <Select value={areaFilter} onChange={(e) => setAreaFilter(e.target.value)} className="w-full h-10">
+                      <option value="">{lang === "bn" ? "সকল এরিয়া" : "All Areas"}</option>
+                      {areas.map((ar) => (
+                        <option key={ar.id} value={ar.name}>
+                          {ar.name}
+                        </option>
+                      ))}
+                    </Select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-xs font-semibold text-foreground block">
+                      {lang === "bn" ? "সেলস অফিসার" : "Sales Officer"}
+                    </label>
+                    <Select value={officerFilter} onChange={(e) => setOfficerFilter(e.target.value)} className="w-full h-10">
+                      <option value="">{lang === "bn" ? "সকল অফিসার" : "All Officers"}</option>
+                      {officerOptions.map((so) => (
+                        <option key={so.id} value={so.id}>
+                          {so.full_name || so.email}
+                        </option>
+                      ))}
+                    </Select>
+                  </div>
+                </div>
+              </div>
+
+              {/* Pinned Safe-Area Footer Actions */}
+              <div className="shrink-0 border-t border-slate-200/80 dark:border-slate-800/80 bg-white/95 dark:bg-[#0F1829]/95 px-4 pt-2.5 pb-[max(1rem,calc(env(safe-area-inset-bottom)+0.75rem))]">
+                <div className="grid grid-cols-2 gap-2.5">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => {
+                      setStatusFilter("");
+                      setAreaFilter("");
+                      setOfficerFilter("");
+                    }}
+                    className="h-11 rounded-xl font-semibold"
+                  >
+                    {lang === "bn" ? "রিসেট করুন" : "Reset All"}
+                  </Button>
+                  <Button
+                    type="button"
+                    onClick={() => setMobileFiltersOpen(false)}
+                    className="h-11 rounded-xl font-semibold"
+                  >
+                    {lang === "bn" ? `ফলাফল দেখুন (${filtered.length})` : `Show Results (${filtered.length})`}
+                  </Button>
+                </div>
+              </div>
             </div>
-
-            <div className="p-4 space-y-4">
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1829] p-3.5 space-y-3.5">
-                <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-foreground block">
-                    {lang === "bn" ? "অর্ডার স্ট্যাটাস" : "Order Status"}
-                  </label>
-                  <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="w-full h-11">
-                    <option value="">{lang === "bn" ? "সকল স্ট্যাটাস" : "All Statuses"}</option>
-                    {statuses.map((s) => (
-                      <option key={s} value={s}>
-                        {t(s.toLowerCase()) || s} ({statusCounts[s] ?? 0})
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-foreground block">
-                    {lang === "bn" ? "এরিয়া / এলাকা" : "Area / Territory"}
-                  </label>
-                  <Select value={areaFilter} onChange={(e) => setAreaFilter(e.target.value)} className="w-full h-11">
-                    <option value="">{lang === "bn" ? "সকল এরিয়া" : "All Areas"}</option>
-                    {areas.map((ar) => (
-                      <option key={ar.id} value={ar.name}>
-                        {ar.name}
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-foreground block">
-                    {lang === "bn" ? "সেলস অফিসার" : "Sales Officer"}
-                  </label>
-                  <Select value={officerFilter} onChange={(e) => setOfficerFilter(e.target.value)} className="w-full h-11">
-                    <option value="">{lang === "bn" ? "সকল অফিসার" : "All Officers"}</option>
-                    {officerOptions.map((so) => (
-                      <option key={so.id} value={so.id}>
-                        {so.full_name || so.email}
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2.5">
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={() => {
-                    setStatusFilter("");
-                    setAreaFilter("");
-                    setOfficerFilter("");
-                  }}
-                  className="h-11 rounded-xl font-semibold"
-                >
-                  {lang === "bn" ? "রিসেট করুন" : "Reset All"}
-                </Button>
-                <Button
-                  type="button"
-                  onClick={() => setMobileFiltersOpen(false)}
-                  className="h-11 rounded-xl font-semibold"
-                >
-                  {lang === "bn" ? `ফলাফল দেখুন (${filtered.length})` : `Show Results (${filtered.length})`}
-                </Button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
 
       {/* Orders List: Mobile Cards + Desktop Table */}
       <Card>
