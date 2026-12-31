@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.36",
-  "versionCode": 156,
+  "version": "1.2.37",
+  "versionCode": 157,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• feat(mobile): separate Home daily shortcuts and fintech Menu card-grid for <1024px (b9fd9c5)",
+  "releaseNotes": "• fix(mobile): remove duplicate Create Order back arrow and add + New quick-action sheet (5c57e29)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-31T08:18:20.802Z"
+  "releasedAt": "2026-12-31T09:27:50.026Z"
 }
