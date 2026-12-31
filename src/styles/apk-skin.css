@@ -334,7 +334,15 @@
   }
 
   html.apk-native-ui [data-apk-fab] {
-    box-shadow: 0 8px 20px -4px rgba(2, 132, 199, 0.48);
+    box-shadow: 0 10px 24px -4px rgba(2, 132, 199, 0.52);
+  }
+
+  html.apk-native-ui [data-apk-balance-pill] {
+    box-shadow: 0 4px 14px -4px rgba(15, 23, 42, 0.16);
+  }
+
+  html.apk-native-ui.dark [data-apk-balance-pill] {
+    box-shadow: 0 6px 18px -4px rgba(0, 0, 0, 0.55);
   }
 
   /* Auth / Biometric screen safe-area & thumb-friendly Home button (Capacitor APK only) */
@@ -566,31 +574,56 @@
       border-color: rgba(255, 255, 255, 0.3);
     }
 
-    /* 3. Refined 3x3 Dashboard Module Tiles (< 1024px) */
+    /* 3. Refined 4-Column Dashboard Service Tiles (< 1024px) */
     [data-apk-module-tile] {
       border-radius: 1rem;
       border: 1px solid #e2e8f0;
       background-color: #ffffff;
       box-shadow:
-        0 1px 3px 0 rgba(15, 23, 42, 0.06),
-        0 3px 8px -3px rgba(15, 23, 42, 0.05);
+        0 1px 2px 0 rgba(15, 23, 42, 0.05),
+        0 3px 8px -3px rgba(15, 23, 42, 0.04);
       backdrop-filter: none;
       -webkit-backdrop-filter: none;
-      min-height: 6.85rem;
-      padding: 0.75rem 0.5rem;
+      min-height: 5.5rem;
+      padding: 0.625rem 0.35rem;
       transition: transform 120ms ease-out, box-shadow 140ms ease, border-color 140ms ease;
     }
 
+    [data-apk-tile-grid-4] [data-apk-module-tile] {
+      min-height: 5.6rem;
+      padding: 0.625rem 0.3rem;
+    }
+
     [data-apk-module-tile]:active {
-      transform: scale(0.97);
+      transform: scale(0.96);
     }
 
     .dark [data-apk-module-tile] {
       background-color: #0f1829;
       border-color: #1e293b;
       box-shadow:
-        0 4px 14px -4px rgba(0, 0, 0, 0.52),
+        0 4px 14px -4px rgba(0, 0, 0, 0.5),
         0 1px 2px 0 rgba(0, 0, 0, 0.35);
+    }
+
+    /* Grouped Account/Settings cards & Nagad-style segmented pills (< 1024px) */
+    [data-apk-settings-group] {
+      border-radius: 1rem;
+    }
+
+    [data-apk-segmented-filter] button {
+      min-height: 2.5rem;
+      touch-action: manipulation;
+    }
+
+    [data-apk-tx-row] {
+      font-variant-numeric: tabular-nums;
+    }
+
+    [data-apk-sidebar-header] {
+      padding-top: max(0.75rem, env(safe-area-inset-top));
+      min-height: calc(3.5rem + env(safe-area-inset-top));
+      height: auto;
     }
 
     /* 4. Uncluttered Fintech Header & Docked Bottom Bar (< 1024px) */

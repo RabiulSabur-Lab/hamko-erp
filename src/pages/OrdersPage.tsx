@@ -2358,11 +2358,11 @@ export function OrdersPage() {
                     <div className="flex items-center justify-between pt-2 border-t border-border/40 text-xs">
                       <div>
                         <span className="text-muted-foreground block text-[10px] uppercase tracking-wide">Total Amount</span>
-                        <span className="font-mono text-sm font-bold text-foreground">{formatBDT(o.total_amount)}</span>
+                        <span className="font-mono text-sm font-bold tabular-nums text-foreground">{formatBDT(o.total_amount)}</span>
                       </div>
                       <div className="text-right">
                         <span className="text-muted-foreground block text-[10px] uppercase tracking-wide">Due Amount</span>
-                        <span className={`font-mono text-sm font-bold ${o.due_amount > 0 ? "text-amber-600" : "text-emerald-600"}`}>
+                        <span className={`font-mono text-sm font-bold tabular-nums ${o.due_amount > 0 ? "text-amber-600 dark:text-amber-400" : "text-emerald-600 dark:text-emerald-400"}`}>
                           {o.due_amount > 0 ? formatBDT(o.due_amount) : "Paid in Full"}
                         </span>
                       </div>

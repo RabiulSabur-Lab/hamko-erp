@@ -18,7 +18,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { EmptyState } from "@/components/ui/empty";
 import { formatBDT, formatDate, cn, toBnDigit, getDhakaDateKey, getDhakaTodayDateKey, getDhakaNowDateTimeLocal, parseDhakaDateTimeToIso } from "@/lib/utils";
 import { exportToExcel } from "@/lib/export";
-import { Plus, Download, Wallet, Loader2, DollarSign, TrendingDown, BookOpen, CreditCard, Trash2, Calendar, X, User, AlertCircle, Phone, RefreshCw } from "lucide-react";
+import { Plus, Download, Wallet, Loader2, DollarSign, TrendingDown, BookOpen, CreditCard, Trash2, Calendar, X, User, AlertCircle, Phone, RefreshCw, ArrowDownLeft, ArrowUpRight } from "lucide-react";
 import { toast } from "sonner";
 import {
   fetchActiveSalesOfficers,
@@ -266,6 +266,7 @@ export function AccountsPage() {
   const [expEndDate, setExpEndDate] = useState("");
   const [cashbookStartDate, setCashbookStartDate] = useState("");
   const [cashbookEndDate, setCashbookEndDate] = useState("");
+  const [cashbookFlowFilter, setCashbookFlowFilter] = useState<"all" | "in" | "out">("all");
   const [dueStartDate, setDueStartDate] = useState("");
   const [dueEndDate, setDueEndDate] = useState("");
 
@@ -768,6 +769,13 @@ export function AccountsPage() {
       return true;
     });
   }, [cashbookEntries, cashbookStartDate, cashbookEndDate]);
+
+  // Mobile-only (< 1024px) Nagad-style ALL / IN / OUT segmented Cash Book filter (desktop table unaffected)
+  const mobileCashbookEntries = useMemo(() => {
+    if (cashbookFlowFilter === "in") return filteredCashbookEntries.filter((e) => e.in > 0);
+    if (cashbookFlowFilter === "out") return filteredCashbookEntries.filter((e) => e.out > 0);
+    return filteredCashbookEntries;
+  }, [filteredCashbookEntries, cashbookFlowFilter]);
 
   const filteredCustomersWithDue = useMemo(() => {
     const effStart = (dueStartDate && dueEndDate && dueStartDate > dueEndDate) ? dueEndDate : dueStartDate;
@@ -1615,35 +1623,45 @@ export function AccountsPage() {
                 <EmptyState icon={<DollarSign className="h-10 w-10" />} title={t("noData")} description={colStartDate || colEndDate ? "No collections found in selected date range" : undefined} />
               ) : (
                 <div>
-                  {/* Mobile & Tablet Collections Cards (< 1024px) */}
+                  {/* Mobile & Tablet Collections Cards (< 1024px) — Nagad-style stacked transaction rows */}
                   <div data-mobile-card-stack="" className="block lg:hidden">
                     {filteredCollections.map((c) => {
                       const displayColNo = c.collection_number || `COL-${String(c.id).slice(0, 8)}`;
                       return (
-                        <div key={c.id} className="p-4 space-y-2.5 bg-transparent hover:bg-white/40 dark:hover:bg-white/[0.04] transition-colors">
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="min-w-0 flex-1">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setSelectedCollection(c);
-                                  setCollectionDetailsOpen(true);
-                                }}
-                                className="font-mono text-sm font-bold text-primary hover:underline transition-colors text-left break-all"
-                              >
-                                {displayColNo}
-                              </button>
-                              <p className="text-xs font-semibold text-foreground mt-0.5 break-words">
-                                {(c.customer?.outlet_name || c.customer?.name) ?? "—"}
-                              </p>
+                        <div key={c.id} data-apk-tx-row="" className="p-3.5 space-y-2.5 bg-transparent hover:bg-white/40 dark:hover:bg-white/[0.04] transition-colors">
+                          <div className="flex items-start justify-between gap-2.5">
+                            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-400 border border-emerald-200/70 dark:border-emerald-800/60 mt-0.5">
+                                <ArrowDownLeft className="h-4 w-4" />
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <p className="text-[13.5px] font-semibold text-foreground leading-snug break-words">
+                                  {(c.customer?.outlet_name || c.customer?.name) ?? "—"}
+                                </p>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedCollection(c);
+                                    setCollectionDetailsOpen(true);
+                                  }}
+                                  className="font-mono text-xs font-bold text-sky-700 dark:text-sky-300 hover:underline transition-colors text-left break-all mt-0.5"
+                                >
+                                  {displayColNo}
+                                </button>
+                              </div>
                             </div>
-                            <span className="font-mono text-base font-bold text-emerald-600 shrink-0 tabular-nums">
-                              {formatBDT(c.amount)}
-                            </span>
+                            <div className="text-right shrink-0">
+                              <span className="text-[15px] font-bold text-emerald-600 dark:text-emerald-400 tabular-nums block">
+                                + {formatBDT(c.amount, lang)}
+                              </span>
+                              <span className="text-[11px] text-muted-foreground block mt-0.5">
+                                {formatDate(c.collection_date)}
+                              </span>
+                            </div>
                           </div>
 
                           <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs text-muted-foreground pt-1">
-                            <span className="inline-flex items-center gap-1 bg-muted/60 px-2 py-0.5 rounded text-[11px] max-w-full truncate">
+                            <span className="inline-flex items-center gap-1 bg-muted/60 px-2 py-0.5 rounded-full text-[11px] max-w-full truncate">
                               <User className="h-3 w-3 shrink-0" />
                               <span className="truncate">
                                 {getUserName(
@@ -1652,44 +1670,40 @@ export function AccountsPage() {
                                 )}
                               </span>
                             </span>
-                            <span className="shrink-0">{formatDate(c.collection_date)}</span>
-                          </div>
-
-                          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/40 text-xs">
-                            <div className="flex items-center gap-1.5 flex-wrap min-w-0 flex-1">
-                              <Badge variant="secondary" className="text-[10px] shrink-0">{c.payment_method}</Badge>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <Badge variant="secondary" className="text-[10px] shrink-0 rounded-full">{c.payment_method}</Badge>
                               {(c.cheque_number || c.bank_name) && (
                                 <span className="text-[10px] text-muted-foreground font-mono break-all">
                                   {c.bank_name ? `${c.bank_name}` : ""}{c.cheque_number ? ` #${c.cheque_number}` : ""}
                                 </span>
                               )}
                             </div>
+                          </div>
 
-                            <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+                          <div className="flex flex-wrap items-center justify-end gap-1.5 pt-2 border-t border-border/40 text-xs">
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-8 px-3 text-xs gap-1 shrink-0 rounded-full"
+                              onClick={() => {
+                                setSelectedCollection(c);
+                                setCollectionDetailsOpen(true);
+                              }}
+                            >
+                              <BookOpen className="h-3.5 w-3.5 text-primary" />
+                              <span>{lang === "bn" ? "রিসিট" : "Receipt"}</span>
+                            </Button>
+                            {canModifyCollection(c) && (
                               <Button
-                                variant="outline"
-                                size="sm"
-                                className="h-7 px-2.5 text-xs gap-1 shrink-0"
-                                onClick={() => {
-                                  setSelectedCollection(c);
-                                  setCollectionDetailsOpen(true);
-                                }}
+                                variant="ghost"
+                                size="icon"
+                                className="h-8 w-8 shrink-0 rounded-full text-destructive hover:bg-destructive/10"
+                                onClick={() => handleDeleteCollection(c.id)}
+                                title={t("delete")}
                               >
-                                <BookOpen className="h-3.5 w-3.5 text-primary" />
-                                <span>Receipt</span>
+                                <Trash2 className="h-3.5 w-3.5" />
                               </Button>
-                              {canModifyCollection(c) && (
-                                <Button
-                                  variant="ghost"
-                                  size="icon"
-                                  className="h-7 w-7 shrink-0 text-destructive hover:bg-destructive/10"
-                                  onClick={() => handleDeleteCollection(c.id)}
-                                  title={t("delete")}
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </Button>
-                              )}
-                            </div>
+                            )}
                           </div>
                         </div>
                       );
@@ -1816,32 +1830,43 @@ export function AccountsPage() {
                   <EmptyState icon={<TrendingDown className="h-10 w-10" />} title={t("noData")} description={expStartDate || expEndDate ? "No expenses found in selected date range" : undefined} />
                 ) : (
                   <div>
-                    {/* Mobile & Tablet Cards (< 1024px) */}
+                    {/* Mobile & Tablet Expenses Cards (< 1024px) — Nagad-style outgoing rows */}
                     <div data-mobile-card-stack="" className="block lg:hidden">
                       {filteredExpenses.map((e) => (
-                        <div key={e.id} className="p-3.5 space-y-2 bg-card/50 hover:bg-muted/30 transition-colors">
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="space-y-1 min-w-0">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <Badge variant="secondary" className="text-[10px] font-semibold">{e.category}</Badge>
-                                <span className="text-xs text-muted-foreground">{formatDate(e.expense_date)}</span>
+                        <div key={e.id} data-apk-tx-row="" className="p-3.5 space-y-2.5 bg-card/50 hover:bg-muted/30 transition-colors">
+                          <div className="flex items-start justify-between gap-2.5">
+                            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-rose-50 text-rose-600 dark:bg-rose-950/60 dark:text-rose-400 border border-rose-200/70 dark:border-rose-800/60 mt-0.5">
+                                <ArrowUpRight className="h-4 w-4" />
                               </div>
-                              <p className="text-sm font-medium text-foreground line-clamp-2">{e.description ?? "—"}</p>
+                              <div className="space-y-0.5 min-w-0 flex-1">
+                                <p className="text-[13.5px] font-semibold text-foreground leading-snug break-words">
+                                  {e.category}
+                                </p>
+                                <p className="text-xs text-muted-foreground leading-snug line-clamp-2 break-words">
+                                  {e.description ?? "—"}
+                                </p>
+                              </div>
                             </div>
                             <div className="text-right shrink-0">
-                              <span className="text-base font-bold text-rose-600">{formatBDT(e.amount)}</span>
+                              <span className="text-[15px] font-bold text-rose-600 dark:text-rose-400 tabular-nums block">
+                                - {formatBDT(e.amount, lang)}
+                              </span>
+                              <span className="text-[11px] text-muted-foreground block mt-0.5">
+                                {formatDate(e.expense_date)}
+                              </span>
                             </div>
                           </div>
 
-                          <div className="flex items-center justify-between pt-1 border-t border-border/40 text-xs">
-                            <span className="inline-flex items-center gap-1 text-muted-foreground">
-                              <User className="h-3 w-3" />
-                              {getUserName(e.recorded_by, (e as any).recorded_by_name || "Admin")}
+                          <div className="flex items-center justify-between pt-2 border-t border-border/40 text-xs">
+                            <span className="inline-flex items-center gap-1 text-muted-foreground bg-muted/60 px-2 py-0.5 rounded-full text-[11px]">
+                              <User className="h-3 w-3 shrink-0" />
+                              <span className="truncate">{getUserName(e.recorded_by, (e as any).recorded_by_name || "Admin")}</span>
                             </span>
                             <Button
                               variant="ghost"
                               size="icon"
-                              className="h-7 w-7 text-destructive hover:bg-destructive/10"
+                              className="h-8 w-8 rounded-full text-destructive hover:bg-destructive/10"
                               onClick={() => handleDeleteExpense(e.id)}
                               title={t("delete")}
                             >
@@ -1917,50 +1942,108 @@ export function AccountsPage() {
                 <EmptyState icon={<BookOpen className="h-10 w-10" />} title={t("noData")} description={cashbookStartDate || cashbookEndDate ? "No cash book entries found in selected date range" : undefined} />
               ) : (
                 <div>
-                  {/* Mobile & Tablet Cards (< 1024px) */}
-                  <div data-mobile-card-stack="" className="block lg:hidden">
-                    {filteredCashbookEntries.map((e, i) => (
-                      <div key={i} className="p-3.5 space-y-2 bg-card/50 hover:bg-muted/30 transition-colors">
-                        <div className="flex items-start justify-between gap-2">
-                          <div>
-                            <span className="text-xs font-medium text-muted-foreground">{formatDate(e.date)}</span>
-                            <p className="text-sm font-semibold text-foreground">{e.type}</p>
-                            <div className="text-xs font-mono mt-0.5">
-                              {e.collection ? (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setSelectedCollection(e.collection);
-                                    setCollectionDetailsOpen(true);
-                                  }}
-                                  className="text-blue-600 hover:text-blue-800 hover:underline font-semibold cursor-pointer text-left transition-colors"
-                                  title={`View Collection Receipt for ${e.ref}`}
-                                >
-                                  {e.ref}
-                                </button>
-                              ) : (
-                                <span className="text-muted-foreground">{e.ref}</span>
-                              )}
-                            </div>
-                          </div>
-                          <div className="text-right space-y-0.5">
-                            {e.in > 0 && (
-                              <div className="text-xs font-semibold text-emerald-600">
-                                In: +{formatBDT(e.in)}
-                              </div>
-                            )}
-                            {e.out > 0 && (
-                              <div className="text-xs font-semibold text-rose-600">
-                                Out: -{formatBDT(e.out)}
-                              </div>
-                            )}
-                            <div className="text-sm font-bold text-foreground pt-1 border-t border-border/40">
-                              Bal: {formatBDT(e.balance)}
-                            </div>
-                          </div>
-                        </div>
+                  {/* Mobile & Tablet Cash Book (< 1024px): Nagad-style ALL / IN / OUT Segmented Filter + Transaction Rows */}
+                  <div className="block lg:hidden space-y-2.5 p-3">
+                    <div data-apk-segmented-filter="" className="grid grid-cols-3 gap-2">
+                      {(
+                        [
+                          { id: "all", label: lang === "bn" ? "সব" : "ALL" },
+                          { id: "in", label: lang === "bn" ? "আয় (IN)" : "IN" },
+                          { id: "out", label: lang === "bn" ? "ব্যয় (OUT)" : "OUT" },
+                        ] as const
+                      ).map((seg) => {
+                        const active = cashbookFlowFilter === seg.id;
+                        return (
+                          <button
+                            key={seg.id}
+                            type="button"
+                            onClick={() => setCashbookFlowFilter(seg.id)}
+                            className={`min-h-[40px] rounded-xl text-xs font-bold tracking-wide transition-all border ${
+                              active
+                                ? "bg-sky-600 text-white border-sky-600 dark:bg-sky-400 dark:text-slate-950 dark:border-sky-400 shadow-xs"
+                                : "bg-white dark:bg-[#0F1829] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-sky-400/50"
+                            }`}
+                          >
+                            {seg.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {mobileCashbookEntries.length === 0 ? (
+                      <div className="py-8 text-center text-xs text-muted-foreground rounded-2xl border border-dashed border-border">
+                        {t("noData")}
                       </div>
-                    ))}
+                    ) : (
+                      <div data-mobile-card-stack="" className="!p-0 !bg-transparent">
+                        {mobileCashbookEntries.map((e, i) => {
+                          const isIn = e.in > 0;
+                          return (
+                            <div key={i} data-apk-tx-row="" className="p-3.5 space-y-2 bg-card/50 hover:bg-muted/30 transition-colors">
+                              <div className="flex items-start justify-between gap-2.5">
+                                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                                  <div
+                                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full border mt-0.5 ${
+                                      isIn
+                                        ? "bg-emerald-50 text-emerald-600 border-emerald-200/70 dark:bg-emerald-950/60 dark:text-emerald-400 dark:border-emerald-800/60"
+                                        : "bg-rose-50 text-rose-600 border-rose-200/70 dark:bg-rose-950/60 dark:text-rose-400 dark:border-rose-800/60"
+                                    }`}
+                                  >
+                                    {isIn ? <ArrowDownLeft className="h-4 w-4" /> : <ArrowUpRight className="h-4 w-4" />}
+                                  </div>
+                                  <div className="min-w-0 flex-1">
+                                    <p className="text-[13.5px] font-semibold text-foreground leading-snug break-words">
+                                      {e.type}
+                                    </p>
+                                    <div className="text-xs font-mono mt-0.5 break-all">
+                                      {e.collection ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setSelectedCollection(e.collection);
+                                            setCollectionDetailsOpen(true);
+                                          }}
+                                          className="text-sky-700 dark:text-sky-300 hover:underline font-semibold cursor-pointer text-left transition-colors"
+                                          title={`View Collection Receipt for ${e.ref}`}
+                                        >
+                                          {e.ref}
+                                        </button>
+                                      ) : (
+                                        <span className="text-muted-foreground">{e.ref || "—"}</span>
+                                      )}
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <div className="text-right shrink-0">
+                                  {isIn ? (
+                                    <div className="text-[14.5px] font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
+                                      + {formatBDT(e.in, lang)}
+                                    </div>
+                                  ) : (
+                                    <div className="text-[14.5px] font-bold text-rose-600 dark:text-rose-400 tabular-nums">
+                                      - {formatBDT(e.out, lang)}
+                                    </div>
+                                  )}
+                                  <span className="text-[11px] text-muted-foreground block mt-0.5">
+                                    {formatDate(e.date)}
+                                  </span>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center justify-between pt-2 border-t border-border/40 text-[11.5px]">
+                                <span className="text-muted-foreground">
+                                  {lang === "bn" ? "চলমান ব্যালেন্স" : "Running Balance"}
+                                </span>
+                                <span className="font-bold tabular-nums text-foreground">
+                                  {formatBDT(e.balance, lang)}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
 
                   {/* Desktop Table (screens lg+ >= 1024px) */}
@@ -2032,16 +2115,16 @@ export function AccountsPage() {
                 <EmptyState icon={<Wallet className="h-10 w-10" />} title={t("noData")} description={dueStartDate || dueEndDate ? "No customer dues found in selected date range" : "No outstanding dues"} />
               ) : (
                 <div>
-                  {/* Mobile & Tablet Cards (< 1024px) */}
+                  {/* Mobile & Tablet Customer Due Cards (< 1024px) */}
                   <div data-mobile-card-stack="" className="block lg:hidden">
                     {filteredCustomersWithDue.map(({ customer: c, due, status, opening }) => (
                       <div key={c.id} className="p-3.5 space-y-2.5 bg-card/50 hover:bg-muted/30 transition-colors">
                         <div className="flex items-start justify-between gap-2">
-                          <div className="space-y-1 min-w-0">
-                            <p className="font-semibold text-sm text-foreground leading-tight truncate">{c.outlet_name || c.name}</p>
+                          <div className="space-y-1 min-w-0 flex-1">
+                            <p className="font-semibold text-[13.5px] text-foreground leading-snug break-words">{c.outlet_name || c.name}</p>
                             <div className="flex items-center gap-1.5 flex-wrap">
-                              <Badge variant="secondary" className="text-[10px]">{t(c.customer_type.toLowerCase())}</Badge>
-                              <Badge variant={status === "Overdue" ? "destructive" : "warning"} className="text-[10px]">
+                              <Badge variant="secondary" className="text-[10px] rounded-full">{t(c.customer_type.toLowerCase())}</Badge>
+                              <Badge variant={status === "Overdue" ? "destructive" : "warning"} className="text-[10px] rounded-full">
                                 {t(status.toLowerCase())}
                               </Badge>
                             </div>
@@ -2056,16 +2139,16 @@ export function AccountsPage() {
                             )}
                           </div>
                           <div className="text-right shrink-0">
-                            <span className="text-xs text-muted-foreground block">{t("currentDue" as string) || "Due"}</span>
-                            <span className="text-base font-bold text-amber-600">{formatBDT(due)}</span>
+                            <span className="text-[11px] text-muted-foreground block">{t("currentDue" as string) || "Due"}</span>
+                            <span className="text-[15px] font-bold text-amber-600 dark:text-amber-400 tabular-nums">{formatBDT(due, lang)}</span>
                           </div>
                         </div>
 
-                        <div className="flex items-center justify-end pt-1 border-t border-border/40">
+                        <div className="flex items-center justify-end pt-1.5 border-t border-border/40">
                           <Button
                             variant="outline"
                             size="sm"
-                            className="h-8 text-xs gap-1.5 w-full sm:w-auto"
+                            className="h-8 text-xs gap-1.5 rounded-full w-full sm:w-auto"
                             onClick={() => {
                               setSelectedLedgerCustomer({
                                 ...c,
@@ -2077,7 +2160,7 @@ export function AccountsPage() {
                             }}
                           >
                             <BookOpen className="h-3.5 w-3.5 text-primary" />
-                            <span>View Ledger</span>
+                            <span>{lang === "bn" ? "লেজার দেখুন" : "View Ledger"}</span>
                           </Button>
                         </div>
                       </div>
