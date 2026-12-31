@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.35",
-  "versionCode": 155,
+  "version": "1.2.36",
+  "versionCode": 156,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• fix(auth): preserve biometric refresh token across normal mobile sign-out (873569d)",
+  "releaseNotes": "• feat(mobile): separate Home daily shortcuts and fintech Menu card-grid for <1024px (b9fd9c5)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-31T08:00:09.389Z"
+  "releasedAt": "2026-12-31T08:18:20.802Z"
 }
