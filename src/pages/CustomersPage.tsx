@@ -840,7 +840,7 @@ export function CustomersPage() {
                             <p className="text-[10px] text-muted-foreground uppercase tracking-wide">
                               {advanceDeposit > 0 ? "Advance Deposit" : "Current Due"}
                             </p>
-                            <p className={`text-sm font-bold ${advanceDeposit > 0 ? "text-emerald-600 dark:text-emerald-400" : "text-foreground"}`}>
+                            <p className={`text-sm font-bold tabular-nums ${advanceDeposit > 0 ? "text-emerald-600 dark:text-emerald-400" : "text-foreground"}`}>
                               {advanceDeposit > 0 ? formatBDT(advanceDeposit) : formatBDT(currentDue)}
                             </p>
                           </div>

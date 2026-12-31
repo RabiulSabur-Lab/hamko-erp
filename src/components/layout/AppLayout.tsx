@@ -1,9 +1,9 @@
 import { useState, useEffect, useRef, type ReactNode } from "react";
 import {
-  Menu, X, Moon, Sun, Globe, Bell, LogOut, ChevronDown,
+  Menu, X, Moon, Sun, Globe, Bell, LogOut, ChevronDown, ChevronRight,
   LayoutDashboard, Users, Package, ShoppingCart, Truck, Warehouse,
   Wallet, MapPin, BarChart3, UserCog, Download, BookOpen, Plus, ArrowLeft,
-  Fingerprint, Lock,
+  Fingerprint, Lock, ShieldCheck,
 } from "lucide-react";
 import { toast } from "sonner";
 import { supabase } from "@/lib/supabase";
@@ -22,12 +22,32 @@ import { useRouter } from "@/router";
 import { cn, initials } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { pushBackButtonModalHandler } from "@/components/ui/dialog";
 import { STORAGE_KEYS, getLocalData, ensureCrossPlatformCacheConsistency } from "@/utils/localStore";
 import { pullFreshCloudStateToLocalStore } from "@/utils/cloudSync";
 import { initRealtimeSync, isRealtimeConnected } from "@/services/realtimeSync";
 
 import { Sidebar, navItems, type NavItem } from "@/components/Sidebar";
 export type { NavItem };
+
+function getDhakaGreeting(lang: string): string {
+  let hour = new Date().getHours();
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: "Asia/Dhaka",
+      hour: "numeric",
+      hour12: false,
+    }).formatToParts(new Date());
+    const hr = Number(parts.find((p) => p.type === "hour")?.value);
+    if (Number.isFinite(hr)) hour = hr % 24;
+  } catch {
+    // Fallback to local clock
+  }
+  if (hour >= 5 && hour < 12) return lang === "bn" ? "শুভ সকাল" : "Good Morning";
+  if (hour >= 12 && hour < 17) return lang === "bn" ? "শুভ অপরাহ্ণ" : "Good Afternoon";
+  if (hour >= 17 && hour < 21) return lang === "bn" ? "শুভ সন্ধ্যা" : "Good Evening";
+  return lang === "bn" ? "শুভ রাত্রি" : "Good Night";
+}
 
 export function AppLayout({ children }: { children: ReactNode }) {
   const {
@@ -84,6 +104,23 @@ export function AppLayout({ children }: { children: ReactNode }) {
       window.removeEventListener("resize", updateViewport);
     };
   }, []);
+
+  // Register Android hardware back button handler for mobile Account Sheet & Drawer (< 1024px)
+  useEffect(() => {
+    if (!isMobileViewport || !userMenuOpen) return;
+    const unregister = pushBackButtonModalHandler(() => setUserMenuOpen(false));
+    document.body.style.overflow = "hidden";
+    return () => {
+      unregister();
+      document.body.style.overflow = "";
+    };
+  }, [isMobileViewport, userMenuOpen]);
+
+  useEffect(() => {
+    if (!isMobileViewport || !sidebarOpen) return;
+    const unregister = pushBackButtonModalHandler(() => setSidebarOpen(false));
+    return () => unregister();
+  }, [isMobileViewport, sidebarOpen]);
 
   const [unreadCount, setUnreadCount] = useState<number>(() => {
     const list = getLocalData<any>(STORAGE_KEYS.NOTIFICATIONS, []);
@@ -323,9 +360,9 @@ export function AppLayout({ children }: { children: ReactNode }) {
       {/* Main content */}
       <div className="relative z-10 lg:pl-56 xl:pl-60 min-w-0">
         {isMobileViewport ? (
-          /* Mobile & Tablet Top Header (<1024px): Uncluttered Stitch Fintech App Bar with 44dp touch targets */
-          <header data-apk-header="" className="lg:hidden sticky top-0 z-20 flex min-h-14 pt-[env(safe-area-inset-top)] items-center gap-1 sm:gap-1.5 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-950/95 text-foreground px-2.5 sm:px-3.5 backdrop-blur-md shadow-2xs">
-            {activeRoute !== "dashboard" && (
+          /* Mobile & Tablet Top Header (<1024px): bKash/Nagad-inspired Profile/Greeting Bar + Bordered Circular Utility Icons */
+          <header data-apk-header="" className="lg:hidden sticky top-0 z-20 flex min-h-14 pt-[env(safe-area-inset-top)] items-center gap-2 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-950/95 text-foreground px-3 sm:px-4 backdrop-blur-md shadow-2xs">
+            {activeRoute !== "dashboard" ? (
               <Button
                 variant="ghost"
                 size="icon"
@@ -335,186 +372,103 @@ export function AppLayout({ children }: { children: ReactNode }) {
               >
                 <ArrowLeft className="h-4 w-4" />
               </Button>
-            )}
-
-            <div className="flex-1 min-w-0 px-0.5">
-              <h1 className="text-[15px] sm:text-base font-bold leading-tight truncate text-foreground">
-                {t(navItems.find((n) => String(n.path) === String(activeRoute))?.key ?? "dashboard")}
-              </h1>
-              <p className="text-[10.5px] sm:text-[11px] font-medium text-muted-foreground leading-tight whitespace-nowrap">
-                {lang === "bn" ? "হামকো কুকওয়্যার ERP" : "HAMKO Cookware ERP"}
-              </p>
-            </div>
-
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => setLang(lang === "en" ? "bn" : "en")}
-              className="gap-1 h-10 px-2.5 rounded-full bg-slate-50 dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shrink-0"
-            >
-              <Globe className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
-              <span className="text-xs font-semibold">{lang === "en" ? "EN" : "বাং"}</span>
-            </Button>
-
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={toggleTheme}
-              className="h-10 w-10 rounded-full bg-slate-50 dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shrink-0"
-              aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-            >
-              {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-            </Button>
-
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={() => navigate("notifications")}
-              className="relative h-10 w-10 rounded-full bg-slate-50 dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shrink-0"
-            >
-              <Bell className="h-4 w-4" />
-              {unreadCount > 0 && (
-                <span className="absolute right-2 top-2 h-2 w-2 rounded-full bg-destructive ring-2 ring-background" />
-              )}
-            </Button>
-
-            <div className="relative">
+            ) : (
               <button
-                onClick={() => setUserMenuOpen(!userMenuOpen)}
-                className="relative flex items-center rounded-full p-0.5 hover:bg-accent transition-colors"
+                type="button"
+                onClick={() => setUserMenuOpen(true)}
+                aria-label={lang === "bn" ? "অ্যাকাউন্ট ও সেটিংস খুলুন" : "Open account & settings"}
+                className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-sky-500 to-blue-600 text-white text-xs font-bold shadow-sm ring-2 ring-sky-100 dark:ring-sky-900/60 active:scale-95 transition-transform"
               >
-                <div className="flex h-9 w-9 items-center justify-center rounded-full bg-sky-100 dark:bg-sky-950/70 text-sky-800 dark:text-sky-200 border border-sky-200 dark:border-sky-800/70 text-xs font-bold shadow-2xs">
-                  {initials(displayFullName)}
-                </div>
+                {initials(displayFullName)}
                 {availableUpdateVersion && (
                   <span
-                    className="absolute right-0.5 top-0.5 h-2.5 w-2.5 rounded-full bg-emerald-500 ring-2 ring-background animate-pulse"
+                    className="absolute -right-0.5 -top-0.5 h-3 w-3 rounded-full bg-emerald-500 ring-2 ring-white dark:ring-slate-950 animate-pulse"
                     title={`Update v${availableUpdateVersion} available`}
                   />
                 )}
               </button>
-              {userMenuOpen && (
+            )}
+
+            <div className="flex-1 min-w-0">
+              {activeRoute === "dashboard" ? (
+                <button
+                  type="button"
+                  onClick={() => setUserMenuOpen(true)}
+                  className="flex flex-col text-left min-w-0 w-full focus:outline-none"
+                >
+                  <span className="text-[11px] font-medium text-muted-foreground leading-tight truncate">
+                    {getDhakaGreeting(lang)}
+                  </span>
+                  <h1 className="text-[15px] font-bold leading-tight truncate text-foreground">
+                    {displayFullName}
+                  </h1>
+                </button>
+              ) : (
                 <>
-                  <div className="fixed inset-0 z-30" onClick={() => setUserMenuOpen(false)} />
-                  <div className="absolute right-0 top-full z-40 mt-2 w-60 rounded-lg border bg-popover text-popover-foreground p-1 shadow-lg">
-                    <div className="px-3 py-2 border-b mb-1">
-                      <p className="text-sm font-medium truncate">{displayFullName}</p>
-                      <p className="text-xs text-muted-foreground truncate">{displayEmail}</p>
-                      <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
-                        <Badge variant="secondary" className="text-[10px]">{displayRoleLabel}</Badge>
-                        {displayEmployeeCode && (
-                          <Badge variant="outline" className="text-[10px] font-mono">{displayEmployeeCode}</Badge>
-                        )}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setUserMenuOpen(false);
-                        window.dispatchEvent(new CustomEvent("hamko_check_app_update", { detail: { manual: true } }));
-                      }}
-                      className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-sm text-foreground hover:bg-accent transition-colors"
-                    >
-                      <Download className="h-4 w-4 text-primary" />
-                      <span className="flex-1 text-left">
-                        {lang === "bn" ? "অ্যাপ আপডেট চেক করুন" : "Check for Updates"}
-                      </span>
-                      {availableUpdateVersion && (
-                        <Badge className="text-[10px] px-1.5 py-0 bg-emerald-600 text-white">
-                          v{availableUpdateVersion}
-                        </Badge>
-                      )}
-                    </button>
-                    {biometricStatus.isNative && biometricStatus.available && (
-                      <>
-                        {biometricStatus.enrolled ? (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setUserMenuOpen(false);
-                                lockWithBiometric();
-                                navigate("/login");
-                              }}
-                              className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-sm text-foreground hover:bg-accent transition-colors"
-                            >
-                              <Lock className="h-4 w-4 text-primary" />
-                              <span className="flex-1 text-left">
-                                {lang === "bn" ? "অ্যাপ লক করুন" : "Lock App"}
-                              </span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                setUserMenuOpen(false);
-                                await disableBiometricLogin();
-                                toast.info(
-                                  lang === "bn"
-                                    ? "ফিঙ্গারপ্রিন্ট লগইন বন্ধ করা হয়েছে।"
-                                    : "Fingerprint Login disabled.",
-                                );
-                              }}
-                              className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-sm text-muted-foreground hover:bg-accent transition-colors"
-                            >
-                              <Fingerprint className="h-4 w-4" />
-                              <span className="flex-1 text-left">
-                                {lang === "bn" ? "ফিঙ্গারপ্রিন্ট বন্ধ করুন" : "Disable Fingerprint"}
-                              </span>
-                            </button>
-                          </>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              setUserMenuOpen(false);
-                              const res = await enableBiometricLogin(lang);
-                              if (res.enrolled) {
-                                toast.success(
-                                  lang === "bn"
-                                    ? "ফিঙ্গারপ্রিন্ট লগইন চালু হয়েছে!"
-                                    : "Fingerprint Login enabled!",
-                                );
-                              } else if (!res.cancelled) {
-                                toast.error(res.message || "Could not enable Fingerprint Login.");
-                              }
-                            }}
-                            className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-sm text-foreground hover:bg-accent transition-colors"
-                          >
-                            <Fingerprint className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                            <span className="flex-1 text-left">
-                              {lang === "bn" ? "ফিঙ্গারপ্রিন্ট লগইন চালু করুন" : "Enable Fingerprint Login"}
-                            </span>
-                          </button>
-                        )}
-                      </>
-                    )}
-                    <button
-                      onClick={async () => {
-                        setUserMenuOpen(false);
-                        await signOut();
-                        navigate("/login");
-                      }}
-                      className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-sm text-destructive hover:bg-destructive/10"
-                    >
-                      <LogOut className="h-4 w-4" />
-                      {t("signOut")}
-                    </button>
-                    {biometricStatus.isNative && biometricStatus.enrolled && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          setUserMenuOpen(false);
-                          await signOut({ forgetDevice: true });
-                          navigate("/login");
-                        }}
-                        className="flex w-full items-center gap-2 rounded-md px-3 py-1.5 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-colors"
-                      >
-                        <LogOut className="h-3.5 w-3.5" />
-                        <span>{lang === "bn" ? "ডিভাইস ভুলুন ও সাইন আউট" : "Sign Out & Forget Device"}</span>
-                      </button>
-                    )}
-                  </div>
+                  <h1 className="text-[15px] sm:text-base font-bold leading-tight truncate text-foreground">
+                    {t(navItems.find((n) => String(n.path) === String(activeRoute))?.key ?? "dashboard")}
+                  </h1>
+                  <p className="text-[10.5px] sm:text-[11px] font-medium text-muted-foreground leading-tight truncate">
+                    {lang === "bn" ? "হামকো কুকওয়্যার ERP" : "HAMKO Cookware ERP"}
+                  </p>
                 </>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setLang(lang === "en" ? "bn" : "en")}
+                className="gap-1 h-9 px-2.5 rounded-full bg-slate-50 dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shrink-0"
+                aria-label="Switch language"
+              >
+                <Globe className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                <span className="text-[11px] font-semibold">{lang === "en" ? "EN" : "বাং"}</span>
+              </Button>
+
+              <Button
+                variant="ghost"
+                size="icon"
+                onClick={toggleTheme}
+                className="h-9 w-9 rounded-full bg-slate-50 dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shrink-0"
+                aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+              >
+                {theme === "dark" ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4 text-slate-700" />}
+              </Button>
+
+              <Button
+                variant="ghost"
+                size="icon"
+                onClick={() => navigate("notifications")}
+                className="relative h-9 w-9 rounded-full bg-slate-50 dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shrink-0"
+                aria-label={lang === "bn" ? "নোটিফিকেশন" : "Notifications"}
+              >
+                <Bell className="h-4 w-4" />
+                {unreadCount > 0 && (
+                  <span className="absolute -right-1 -top-1 inline-flex min-w-[18px] h-[18px] items-center justify-center rounded-full bg-rose-600 px-1 text-[10px] font-bold leading-none text-white tabular-nums ring-2 ring-white dark:ring-slate-950">
+                    {unreadCount > 99 ? "99+" : unreadCount}
+                  </span>
+                )}
+              </Button>
+
+              {activeRoute !== "dashboard" && (
+                <button
+                  type="button"
+                  onClick={() => setUserMenuOpen(true)}
+                  aria-label={lang === "bn" ? "অ্যাকাউন্ট ও সেটিংস" : "Account & Settings"}
+                  className="relative flex items-center rounded-full p-0.5 hover:bg-accent transition-colors shrink-0"
+                >
+                  <div className="flex h-9 w-9 items-center justify-center rounded-full bg-sky-100 dark:bg-sky-950/70 text-sky-800 dark:text-sky-200 border border-sky-200 dark:border-sky-800/70 text-xs font-bold shadow-2xs">
+                    {initials(displayFullName)}
+                  </div>
+                  {availableUpdateVersion && (
+                    <span
+                      className="absolute right-0 top-0 h-2.5 w-2.5 rounded-full bg-emerald-500 ring-2 ring-background animate-pulse"
+                      title={`Update v${availableUpdateVersion} available`}
+                    />
+                  )}
+                </button>
               )}
             </div>
           </header>
@@ -709,31 +663,32 @@ export function AppLayout({ children }: { children: ReactNode }) {
         </main>
       </div>
 
-      {/* Fixed Mobile/Tablet Bottom Navigation Bar — STRICTLY mounted on < 1024px only */}
+      {/* Fixed Mobile/Tablet Bottom Navigation Bar — STRICTLY mounted on < 1024px only (Nagad-style Center Floating Action + Clear Active State) */}
       {isMobileViewport && (
       <nav
         data-apk-bottom-nav=""
         aria-label="Mobile quick navigation"
-        className="fixed bottom-0 inset-x-0 z-30 lg:hidden pb-[env(safe-area-inset-bottom)] border-t border-white/75 dark:border-white/12 bg-white/75 dark:bg-slate-950/75 backdrop-blur-2xl backdrop-saturate-200 shadow-[0_-4px_24px_rgba(31,38,135,0.06)] dark:shadow-[0_-4px_24px_rgba(0,0,0,0.35)] print:hidden"
+        className="fixed bottom-0 inset-x-0 z-30 lg:hidden pb-[env(safe-area-inset-bottom)] border-t border-slate-200 dark:border-slate-800 bg-white/98 dark:bg-[#0F1829]/98 backdrop-blur-xl shadow-[0_-4px_24px_rgba(15,23,42,0.08)] dark:shadow-[0_-6px_28px_rgba(0,0,0,0.5)] print:hidden"
       >
-        <div className="grid grid-cols-5 items-center h-16 px-2 max-w-lg mx-auto">
+        <div className="grid grid-cols-5 items-end h-[66px] px-1.5 pb-1 max-w-lg mx-auto">
           {/* 1. Home / Dashboard */}
           <button
             type="button"
             data-apk-nav-active={activeRoute === "dashboard" ? "true" : "false"}
             onClick={() => {
               setSidebarOpen(false);
+              setUserMenuOpen(false);
               navigate("dashboard");
             }}
             className={cn(
-              "flex flex-col items-center justify-center gap-0.5 py-1 rounded-xl transition-colors",
+              "relative flex flex-col items-center justify-center gap-0.5 py-1.5 min-h-[48px] rounded-2xl transition-all",
               activeRoute === "dashboard"
-                ? "text-primary font-bold"
-                : "text-muted-foreground hover:text-foreground",
+                ? "text-sky-700 dark:text-sky-300 font-bold"
+                : "text-slate-500 dark:text-slate-400 hover:text-foreground",
             )}
           >
-            <LayoutDashboard className="h-5 w-5" />
-            <span className="text-[10px] leading-tight">{lang === "bn" ? "হোম" : "Home"}</span>
+            <LayoutDashboard className="h-[20px] w-[20px]" />
+            <span className="text-[10.5px] leading-tight">{lang === "bn" ? "হোম" : "Home"}</span>
           </button>
 
           {/* 2. Orders */}
@@ -742,35 +697,38 @@ export function AppLayout({ children }: { children: ReactNode }) {
             data-apk-nav-active={activeRoute === "orders" && path !== "/orders/create" ? "true" : "false"}
             onClick={() => {
               setSidebarOpen(false);
+              setUserMenuOpen(false);
               navigate("orders");
             }}
             className={cn(
-              "flex flex-col items-center justify-center gap-0.5 py-1 rounded-xl transition-colors",
+              "relative flex flex-col items-center justify-center gap-0.5 py-1.5 min-h-[48px] rounded-2xl transition-all",
               activeRoute === "orders" && path !== "/orders/create"
-                ? "text-primary font-bold"
-                : "text-muted-foreground hover:text-foreground",
+                ? "text-sky-700 dark:text-sky-300 font-bold"
+                : "text-slate-500 dark:text-slate-400 hover:text-foreground",
             )}
           >
-            <ShoppingCart className="h-5 w-5" />
-            <span className="text-[10px] leading-tight">{lang === "bn" ? "অর্ডার" : "Orders"}</span>
+            <ShoppingCart className="h-[20px] w-[20px]" />
+            <span className="text-[10.5px] leading-tight">{lang === "bn" ? "অর্ডার" : "Orders"}</span>
           </button>
 
-          {/* 3. Center Floating Brand Action: + New Order */}
-          <div className="flex flex-col items-center justify-center">
+          {/* 3. Center Elevated Floating Action Trigger: + New Order */}
+          <div className="flex flex-col items-center justify-end pb-0.5">
             <button
               type="button"
               data-apk-fab=""
               onClick={() => {
                 setSidebarOpen(false);
+                setUserMenuOpen(false);
                 navigate("orders/create");
               }}
-              className="-mt-5 flex h-12 w-12 items-center justify-center rounded-full bg-gradient-to-br from-sky-500 via-primary to-blue-600 text-white shadow-lg shadow-primary/30 ring-4 ring-white/90 dark:ring-slate-950/90 active:scale-95 transition-transform"
+              aria-label={lang === "bn" ? "নতুন অর্ডার তৈরি করুন" : "Create New Order"}
+              className="-mt-6 flex h-14 w-14 items-center justify-center rounded-full bg-gradient-to-br from-sky-500 via-sky-600 to-blue-700 text-white shadow-lg shadow-sky-600/35 ring-4 ring-[#F4F6FA] dark:ring-[#070D19] active:scale-95 transition-transform"
               title={lang === "bn" ? "+ নতুন অর্ডার" : "+ New Order"}
             >
-              <Plus className="h-6 w-6" />
+              <Plus className="h-6 w-6 stroke-[2.5]" />
             </button>
-            <span className="text-[10px] font-bold text-primary leading-tight mt-0.5">
-              {lang === "bn" ? "+ নতুন" : "+ New"}
+            <span className="text-[10px] font-bold text-sky-700 dark:text-sky-300 leading-tight mt-0.5">
+              {lang === "bn" ? "নতুন" : "New"}
             </span>
           </div>
 
@@ -780,36 +738,397 @@ export function AppLayout({ children }: { children: ReactNode }) {
             data-apk-nav-active={activeRoute === "customers" ? "true" : "false"}
             onClick={() => {
               setSidebarOpen(false);
+              setUserMenuOpen(false);
               navigate("customers");
             }}
             className={cn(
-              "flex flex-col items-center justify-center gap-0.5 py-1 rounded-xl transition-colors",
+              "relative flex flex-col items-center justify-center gap-0.5 py-1.5 min-h-[48px] rounded-2xl transition-all",
               activeRoute === "customers"
-                ? "text-primary font-bold"
-                : "text-muted-foreground hover:text-foreground",
+                ? "text-sky-700 dark:text-sky-300 font-bold"
+                : "text-slate-500 dark:text-slate-400 hover:text-foreground",
             )}
           >
-            <Users className="h-5 w-5" />
-            <span className="text-[10px] leading-tight">{lang === "bn" ? "কাস্টমার" : "Customers"}</span>
+            <Users className="h-[20px] w-[20px]" />
+            <span className="text-[10.5px] leading-tight">{lang === "bn" ? "কাস্টমার" : "Customers"}</span>
           </button>
 
-          {/* 5. Menu / More Drawer */}
+          {/* 5. Menu / Modules Drawer */}
           <button
             type="button"
             data-apk-nav-active={sidebarOpen ? "true" : "false"}
-            onClick={() => setSidebarOpen((prev) => !prev)}
+            onClick={() => {
+              setUserMenuOpen(false);
+              setSidebarOpen((prev) => !prev);
+            }}
             className={cn(
-              "flex flex-col items-center justify-center gap-0.5 py-1 rounded-xl transition-colors",
+              "relative flex flex-col items-center justify-center gap-0.5 py-1.5 min-h-[48px] rounded-2xl transition-all",
               sidebarOpen
-                ? "text-primary font-bold"
-                : "text-muted-foreground hover:text-foreground",
+                ? "text-sky-700 dark:text-sky-300 font-bold"
+                : "text-slate-500 dark:text-slate-400 hover:text-foreground",
             )}
           >
-            <Menu className="h-5 w-5" />
-            <span className="text-[10px] leading-tight">{lang === "bn" ? "মেনু" : "Menu"}</span>
+            <Menu className="h-[20px] w-[20px]" />
+            <span className="text-[10.5px] leading-tight">{lang === "bn" ? "মেনু" : "Menu"}</span>
           </button>
         </div>
       </nav>
+      )}
+
+      {/* Nagad-Style Grouped Mobile Account & Settings Sheet (< 1024px ONLY — mounted outside backdrop-filter header) */}
+      {isMobileViewport && userMenuOpen && (
+        <div
+          className="fixed inset-0 z-50 lg:hidden flex flex-col justify-end sm:items-center sm:justify-center bg-slate-950/55 backdrop-blur-xs animate-in fade-in duration-150 print:hidden"
+          onClick={() => setUserMenuOpen(false)}
+        >
+          <div
+            data-apk-account-sheet=""
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md max-h-[88dvh] overflow-y-auto rounded-t-3xl sm:rounded-3xl bg-[#F4F6FA] dark:bg-[#070D19] border-t sm:border border-slate-200 dark:border-slate-800 shadow-2xl pb-[max(1.25rem,env(safe-area-inset-bottom))]"
+          >
+            {/* Sheet Header */}
+            <div className="sticky top-0 z-10 flex items-center justify-between px-4 pt-3.5 pb-2.5 bg-[#F4F6FA]/95 dark:bg-[#070D19]/95 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800/80">
+              <span className="text-sm font-bold text-foreground">
+                {lang === "bn" ? "আমার অ্যাকাউন্ট ও সেটিংস" : "My Account & Settings"}
+              </span>
+              <button
+                type="button"
+                onClick={() => setUserMenuOpen(false)}
+                aria-label="Close account settings"
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-white dark:bg-[#0F1829] border border-slate-200 dark:border-slate-800 text-muted-foreground hover:text-foreground active:scale-95 transition-transform"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-4">
+              {/* 1. Profile Identity Card */}
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1829] p-4 shadow-2xs space-y-3">
+                <div className="flex items-center gap-3">
+                  <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-sky-500 to-blue-600 text-white text-base font-bold shadow-sm">
+                    {initials(displayFullName)}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[15px] font-bold text-foreground truncate">{displayFullName}</p>
+                    <p className="text-xs text-muted-foreground truncate mt-0.5">{displayEmail}</p>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 rounded-xl bg-slate-50 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 px-3 py-2.5">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <ShieldCheck className="h-4 w-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-[10.5px] font-medium text-muted-foreground leading-none">
+                        {lang === "bn" ? "পদবি ও স্টাফ আইডি" : "Role & Staff ID"}
+                      </p>
+                      <p className="text-xs font-bold text-foreground truncate mt-1">
+                        {displayRoleLabel}
+                      </p>
+                    </div>
+                  </div>
+                  {displayEmployeeCode && (
+                    <span className="font-mono text-xs font-bold text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/70 border border-sky-200/80 dark:border-sky-800/70 rounded-lg px-2.5 py-1 shrink-0">
+                      {displayEmployeeCode}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* 2. Grouped "General" Settings Card with Pill Toggles */}
+              <div data-apk-settings-group="" className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1829] shadow-2xs overflow-hidden">
+                <div className="px-4 pt-3 pb-1.5">
+                  <p className="text-xs font-bold text-foreground tracking-wide">
+                    {lang === "bn" ? "সাধারণ সেটিংস" : "General"}
+                  </p>
+                </div>
+                <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                  {/* Language Pill Toggle */}
+                  <div className="flex items-center justify-between gap-3 px-4 py-3 min-h-[52px]">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300">
+                        <Globe className="h-4 w-4" />
+                      </span>
+                      <span className="text-[13.5px] font-medium text-foreground truncate">
+                        {lang === "bn" ? "ভাষা" : "Language"}
+                      </span>
+                    </div>
+                    <div data-apk-pill-toggle="" className="inline-flex items-center rounded-full border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-900 p-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setLang("bn")}
+                        className={cn(
+                          "px-3 py-1 rounded-full text-[11px] font-semibold transition-all",
+                          lang === "bn"
+                            ? "bg-sky-600 text-white dark:bg-sky-400 dark:text-slate-950 shadow-2xs"
+                            : "text-slate-600 dark:text-slate-400",
+                        )}
+                      >
+                        বাংলা
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLang("en")}
+                        className={cn(
+                          "px-3 py-1 rounded-full text-[11px] font-semibold transition-all",
+                          lang === "en"
+                            ? "bg-sky-600 text-white dark:bg-sky-400 dark:text-slate-950 shadow-2xs"
+                            : "text-slate-600 dark:text-slate-400",
+                        )}
+                      >
+                        ENG
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Theme Pill Toggle */}
+                  <div className="flex items-center justify-between gap-3 px-4 py-3 min-h-[52px]">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-300">
+                        {theme === "dark" ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
+                      </span>
+                      <span className="text-[13.5px] font-medium text-foreground truncate">
+                        {lang === "bn" ? "অ্যাপ থিম" : "Appearance"}
+                      </span>
+                    </div>
+                    <div data-apk-pill-toggle="" className="inline-flex items-center rounded-full border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-900 p-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (theme === "dark") toggleTheme();
+                        }}
+                        className={cn(
+                          "px-3 py-1 rounded-full text-[11px] font-semibold transition-all",
+                          theme !== "dark"
+                            ? "bg-sky-600 text-white shadow-2xs"
+                            : "text-slate-600 dark:text-slate-400",
+                        )}
+                      >
+                        {lang === "bn" ? "লাইট" : "Light"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (theme !== "dark") toggleTheme();
+                        }}
+                        className={cn(
+                          "px-3 py-1 rounded-full text-[11px] font-semibold transition-all",
+                          theme === "dark"
+                            ? "bg-sky-400 text-slate-950 shadow-2xs"
+                            : "text-slate-600 dark:text-slate-400",
+                        )}
+                      >
+                        {lang === "bn" ? "ডার্ক" : "Dark"}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Biometric Login Pill Toggle (Native Android only) */}
+                  {biometricStatus.isNative && biometricStatus.available && (
+                    <div className="flex items-center justify-between gap-3 px-4 py-3 min-h-[52px]">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">
+                          <Fingerprint className="h-4 w-4" />
+                        </span>
+                        <span className="text-[13.5px] font-medium text-foreground truncate">
+                          {lang === "bn" ? "ফিঙ্গারপ্রিন্ট লগইন" : "Biometric Login"}
+                        </span>
+                      </div>
+                      <div data-apk-pill-toggle="" className="inline-flex items-center rounded-full border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-900 p-0.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (!biometricStatus.enrolled) return;
+                            await disableBiometricLogin();
+                            toast.info(
+                              lang === "bn"
+                                ? "ফিঙ্গারপ্রিন্ট লগইন বন্ধ করা হয়েছে।"
+                                : "Fingerprint Login disabled.",
+                            );
+                          }}
+                          className={cn(
+                            "px-3 py-1 rounded-full text-[11px] font-semibold transition-all",
+                            !biometricStatus.enrolled
+                              ? "bg-slate-700 text-white dark:bg-slate-300 dark:text-slate-950 shadow-2xs"
+                              : "text-slate-600 dark:text-slate-400",
+                          )}
+                        >
+                          OFF
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (biometricStatus.enrolled) return;
+                            const res = await enableBiometricLogin(lang);
+                            if (res.enrolled) {
+                              toast.success(
+                                lang === "bn"
+                                  ? "ফিঙ্গারপ্রিন্ট লগইন চালু হয়েছে!"
+                                  : "Fingerprint Login enabled!",
+                              );
+                            } else if (!res.cancelled) {
+                              toast.error(res.message || "Could not enable Fingerprint Login.");
+                            }
+                          }}
+                          className={cn(
+                            "px-3 py-1 rounded-full text-[11px] font-semibold transition-all",
+                            biometricStatus.enrolled
+                              ? "bg-sky-600 text-white dark:bg-sky-400 dark:text-slate-950 shadow-2xs"
+                              : "text-slate-600 dark:text-slate-400",
+                          )}
+                        >
+                          ON
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Lock App Chevron Row */}
+                  {biometricStatus.isNative && biometricStatus.available && biometricStatus.enrolled && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        lockWithBiometric();
+                        navigate("/login");
+                      }}
+                      className="flex w-full items-center justify-between gap-3 px-4 py-3 min-h-[50px] hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300">
+                          <Lock className="h-4 w-4" />
+                        </span>
+                        <span className="text-[13.5px] font-medium text-foreground truncate">
+                          {lang === "bn" ? "অ্যাপ লক করুন" : "Lock App"}
+                        </span>
+                      </div>
+                      <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* 3. Grouped "More Information & Security" Card with Clean Chevron Rows */}
+              <div data-apk-settings-group="" className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1829] shadow-2xs overflow-hidden">
+                <div className="px-4 pt-3 pb-1.5">
+                  <p className="text-xs font-bold text-foreground tracking-wide">
+                    {lang === "bn" ? "আরও তথ্য ও নিরাপত্তা" : "More Information"}
+                  </p>
+                </div>
+                <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUserMenuOpen(false);
+                      navigate("notifications");
+                    }}
+                    className="flex w-full items-center justify-between gap-3 px-4 py-3 min-h-[50px] hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                        <Bell className="h-4 w-4" />
+                      </span>
+                      <span className="text-[13.5px] font-medium text-foreground truncate">
+                        {lang === "bn" ? "নোটিফিকেশন ইনবক্স" : "Notifications"}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {unreadCount > 0 && (
+                        <span className="rounded-full bg-rose-600 px-2 py-0.5 text-[10px] font-bold text-white tabular-nums">
+                          {unreadCount}
+                        </span>
+                      )}
+                      <ChevronRight className="h-4 w-4 text-muted-foreground" />
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUserMenuOpen(false);
+                      window.dispatchEvent(new CustomEvent("hamko_check_app_update", { detail: { manual: true } }));
+                    }}
+                    className="flex w-full items-center justify-between gap-3 px-4 py-3 min-h-[50px] hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300">
+                        <Download className="h-4 w-4" />
+                      </span>
+                      <span className="text-[13.5px] font-medium text-foreground truncate">
+                        {lang === "bn" ? "অ্যাপ আপডেট চেক করুন" : "Check for Updates"}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {availableUpdateVersion && (
+                        <Badge className="text-[10px] px-1.5 py-0 bg-emerald-600 text-white">
+                          v{availableUpdateVersion}
+                        </Badge>
+                      )}
+                      <ChevronRight className="h-4 w-4 text-muted-foreground" />
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUserMenuOpen(false);
+                      navigate("manual");
+                    }}
+                    className="flex w-full items-center justify-between gap-3 px-4 py-3 min-h-[50px] hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300">
+                        <BookOpen className="h-4 w-4" />
+                      </span>
+                      <span className="text-[13.5px] font-medium text-foreground truncate">
+                        {lang === "bn" ? "Info Desk গাইড ও ম্যানুয়াল" : "Info Desk & User Manual"}
+                      </span>
+                    </div>
+                    <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setUserMenuOpen(false);
+                      await signOut();
+                      navigate("/login");
+                    }}
+                    className="flex w-full items-center justify-between gap-3 px-4 py-3 min-h-[50px] text-rose-600 dark:text-rose-400 hover:bg-rose-50/70 dark:hover:bg-rose-950/30 transition-colors"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400">
+                        <LogOut className="h-4 w-4" />
+                      </span>
+                      <span className="text-[13.5px] font-semibold truncate">{t("signOut")}</span>
+                    </div>
+                    <ChevronRight className="h-4 w-4 opacity-70 shrink-0" />
+                  </button>
+
+                  {biometricStatus.isNative && biometricStatus.enrolled && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setUserMenuOpen(false);
+                        await signOut({ forgetDevice: true });
+                        navigate("/login");
+                      }}
+                      className="flex w-full items-center justify-between gap-3 px-4 py-2.5 min-h-[46px] text-muted-foreground hover:text-rose-600 hover:bg-rose-50/50 dark:hover:bg-rose-950/20 transition-colors"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-slate-100 dark:bg-slate-800 text-muted-foreground">
+                          <LogOut className="h-3.5 w-3.5" />
+                        </span>
+                        <span className="text-xs font-medium truncate">
+                          {lang === "bn" ? "ডিভাইস ভুলুন ও সাইন আউট" : "Sign Out & Forget Device"}
+                        </span>
+                      </div>
+                      <ChevronRight className="h-4 w-4 opacity-60 shrink-0" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

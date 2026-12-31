@@ -1,7 +1,7 @@
 import { type FC } from "react";
 import {
   LayoutDashboard, Users, Package, ShoppingCart, Truck, Warehouse,
-  Wallet, MapPin, BarChart3, UserCog, Bell, BookOpen, X,
+  Wallet, MapPin, BarChart3, UserCog, Bell, BookOpen, X, ChevronRight,
 } from "lucide-react";
 import { useAuth, resolveVerifiedRole } from "@/lib/auth";
 import { useI18n } from "@/lib/i18n";
@@ -113,6 +113,12 @@ export const Sidebar: FC<SidebarProps> = ({ open, onClose, unreadCount = 0 }) =>
                   {unreadCount}
                 </Badge>
               )}
+              <ChevronRight
+                className={cn(
+                  "h-4 w-4 shrink-0 lg:hidden",
+                  active ? "text-white/80" : "text-muted-foreground/60",
+                )}
+              />
             </button>
           );
         })}
