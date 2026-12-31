@@ -443,6 +443,9 @@ export async function ensureValidSession(forceRefresh = false): Promise<EnsureSe
           postRefreshCheck.user && postRefreshCheck.user !== nextSess.user
             ? { ...nextSess, user: postRefreshCheck.user }
             : nextSess;
+        if (verifiedNext.refresh_token) {
+          void rotateBiometricRefreshToken(verifiedNext).catch(() => false);
+        }
         return { session: verifiedNext, offline: false, error: null };
       }
 
@@ -1491,6 +1494,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
 
         syncCachedAccessToken(authSession.access_token, authSession.expires_at);
+        void supabase.auth.startAutoRefresh?.().catch(() => {});
         lastServerVerifiedToken = authSession.access_token;
         lastServerVerifiedUser = authSession.user;
         lastServerVerifiedAtMs = Date.now();
@@ -1664,6 +1668,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
 
         syncCachedAccessToken(restoredSession.access_token, restoredSession.expires_at);
+        void supabase.auth.startAutoRefresh?.().catch(() => {});
         lastServerVerifiedToken = restoredSession.access_token;
         lastServerVerifiedUser = restoredSession.user;
         lastServerVerifiedAtMs = Date.now();
@@ -1832,9 +1837,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     // Nagad/bKash-style persistent biometric binding:
     // On normal user sign-out when hardware biometric login is enrolled on this Android device,
-    // clear active WebView tokens/caches locally while preserving the hardware-encrypted AndroidKeyStore
-    // vault so the user can unlock with Fingerprint next time. Only wipe the biometric vault when
-    // explicitly forgetting the device (or on server revocation / disabled account).
+    // sync the latest refresh token into the AndroidKeyStore vault and clear active WebView tokens/caches
+    // strictly client-side (WITHOUT calling `supabase.auth.signOut({ scope: "local" })`, which sends
+    // `POST /auth/v1/logout?scope=local` and revokes the vault's refresh token on Supabase Auth).
+    // Only revoke server sessions and wipe the biometric vault on explicit `Forget Device` or admin revocation.
     const preserveBiometricOnSignOut = Boolean(
       !options?.forgetDevice &&
         isBiometricNativeSupported() &&
@@ -1843,6 +1849,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     );
 
     if (preserveBiometricOnSignOut) {
+      // Pause GoTrue background auto-refresh before reading & clearing local WebView storage
+      try {
+        await supabase.auth.stopAutoRefresh?.();
+      } catch {
+        // ignore
+      }
+      // Persist the freshest active refresh token into AndroidKeyStore before removing WebView storage
+      let latestSession: Session | null = sessionRef.current;
+      try {
+        const { data: liveSessData } = await withQueryTimeout(
+          supabase.auth.getSession(),
+          3000,
+          "Sync biometric token before sign-out",
+        );
+        if (liveSessData?.session?.refresh_token) {
+          latestSession = liveSessData.session;
+        }
+      } catch {
+        // Fall back to in-memory sessionRef if storage read times out
+      }
+      if (latestSession?.refresh_token) {
+        await rotateBiometricRefreshToken(latestSession).catch(() => false);
+      }
       biometricLockedRef.current = true;
       setBiometricStatus((prev) => ({ ...prev, enrolled: true, locked: true }));
     } else {
@@ -1896,20 +1925,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           }
         });
       }
-      // Use local sign-out when preserving hardware-bound biometric unlock so the encrypted refresh token
-      // remains valid until next fingerprint verification (or server revocation via admin_revoke_user_sessions).
-      await withQueryTimeout(
-        preserveBiometricOnSignOut
-          ? supabase.auth.signOut({ scope: "local" })
-          : supabase.auth.signOut(),
-        5000,
-        "Sign out",
-      );
+      if (!preserveBiometricOnSignOut) {
+        // Explicit Forget Device or non-biometric sign-out: revoke session server-side via Supabase GoTrue
+        await withQueryTimeout(
+          options?.forgetDevice
+            ? supabase.auth.signOut({ scope: "global" })
+            : supabase.auth.signOut(),
+          5000,
+          "Sign out",
+        );
+      }
     } catch (err) {
       console.warn("Sign out notice:", err);
     } finally {
       try {
         await Promise.resolve(capacitorAuthStorage.removeItem(SUPABASE_AUTH_STORAGE_KEY));
+        await Promise.resolve(capacitorAuthStorage.removeItem(`${SUPABASE_AUTH_STORAGE_KEY}-code-verifier`));
       } catch {
         // ignore storage cleanup errors
       }
