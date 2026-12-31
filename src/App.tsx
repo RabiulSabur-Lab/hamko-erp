@@ -576,6 +576,24 @@ export function App() {
           </ErrorBoundary>
         );
       }
+      const isExplicitLandingRoute =
+        !isRoot &&
+        (route === "landing" ||
+          cleanPath === "/landing" ||
+          route === "about" ||
+          cleanPath === "/about" ||
+          route === "welcome" ||
+          cleanPath === "/welcome");
+
+      if (isExplicitLandingRoute) {
+        return (
+          <ErrorBoundary name="LandingPage">
+            <Suspense fallback={<RouteLoadingFallback />}>
+              <LandingPage />
+            </Suspense>
+          </ErrorBoundary>
+        );
+      }
       if (biometricStatus.locked) {
         return (
           <ErrorBoundary name="AuthPage:BiometricLock">
@@ -585,7 +603,7 @@ export function App() {
           </ErrorBoundary>
         );
       }
-      if (isRoot || route === "landing" || cleanPath === "/landing" || route === "about" || cleanPath === "/about" || route === "welcome" || cleanPath === "/welcome") {
+      if (isRoot) {
         return (
           <ErrorBoundary name="LandingPage">
             <Suspense fallback={<RouteLoadingFallback />}>

@@ -637,17 +637,27 @@ export function AuthPage() {
       </div>
 
       {/* Right form panel — crisp Nagad/bKash-grade mobile-first lock/login card, half-width on md+ */}
-      <div className="flex-1 flex items-center justify-center p-4 sm:p-6 lg:p-12 bg-gradient-to-b from-sky-50/70 via-background to-background dark:from-slate-950 dark:via-background dark:to-background md:bg-none min-h-screen md:min-h-0">
+      <div
+        data-apk-auth-panel=""
+        className="flex-1 flex items-center justify-center p-4 sm:p-6 lg:p-12 bg-gradient-to-b from-sky-50/70 via-background to-background dark:from-slate-950 dark:via-background dark:to-background md:bg-none min-h-screen md:min-h-0"
+      >
         <div className="w-full max-w-sm">
-          <div className="flex justify-between gap-2 mb-4">
-            <Button variant="ghost" size="sm" onClick={() => navigate("/")} className="gap-1.5 h-8 px-2">
+          <div data-apk-auth-topbar="" className="flex justify-between gap-2 mb-4">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              data-apk-auth-home=""
+              onClick={() => navigate(Capacitor.isNativePlatform() || biometricStatus.locked ? "/landing" : "/")}
+              className="gap-1.5 h-8 px-2"
+            >
               <ArrowLeft className="h-4 w-4" /> {lang === "bn" ? "হোম" : "Home"}
             </Button>
             <div className="flex gap-1.5">
-              <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => setLang(lang === "en" ? "bn" : "en")}>
+              <Button type="button" variant="ghost" size="icon" className="h-8 w-8" onClick={() => setLang(lang === "en" ? "bn" : "en")}>
                 <Globe className="h-4 w-4" />
               </Button>
-              <Button variant="ghost" size="icon" className="h-8 w-8" onClick={toggleTheme}>
+              <Button type="button" variant="ghost" size="icon" className="h-8 w-8" onClick={toggleTheme}>
                 {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
               </Button>
             </div>
