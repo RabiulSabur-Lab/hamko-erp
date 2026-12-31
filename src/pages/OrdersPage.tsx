@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
-import { Dialog } from "@/components/ui/dialog";
+import { Dialog, pushBackButtonModalHandler } from "@/components/ui/dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { EmptyState } from "@/components/ui/empty";
 import { formatBDT, formatCurrency, formatDate, cn, getDhakaDateKey, getDhakaTodayDateKey } from "@/lib/utils";
@@ -31,6 +31,9 @@ import {
   FileText,
   User,
   RefreshCw,
+  SlidersHorizontal,
+  X,
+  MapPin,
 } from "lucide-react";
 import { useRouter } from "@/router";
 import { useAutoSync } from "@/hooks/useAutoSync";
@@ -257,7 +260,7 @@ export function cleanCorruptedStoredOrders(): Order[] {
 
 export function OrdersPage() {
   const isMountedRef = useRef(true);
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const { profile, user } = useAuth();
   const { query, navigate } = useRouter();
 
@@ -286,6 +289,7 @@ export function OrdersPage() {
   const { getUserName, getSalesOfficerById, salesOfficers: contextOfficers } = useUsers();
   const [salesOfficers, setSalesOfficers] = useState<ManagedUser[]>([]);
   const [officerFilter, setOfficerFilter] = useState("");
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [viewOpen, setViewOpen] = useState(false);
   const [viewing, setViewing] = useState<Order | null>(null);
@@ -306,6 +310,41 @@ export function OrdersPage() {
 
   // Globally accessible User Lookup Map in state, populated synchronously on mount
   const [usersMap, setUsersMap] = useState<Record<string, UserLookupInfo>>(() => buildUserLookupMap(profile));
+
+  // Android hardware back button closes mobile Orders Filters sheet cleanly (< 1024px)
+  useEffect(() => {
+    if (!mobileFiltersOpen) return;
+    const unregister = pushBackButtonModalHandler(() => setMobileFiltersOpen(false));
+    document.body.style.overflow = "hidden";
+    return () => {
+      unregister();
+      document.body.style.overflow = "";
+    };
+  }, [mobileFiltersOpen]);
+
+  const activeFilterCount =
+    (statusFilter ? 1 : 0) + (areaFilter ? 1 : 0) + (officerFilter ? 1 : 0);
+
+  const officerOptions = useMemo(
+    () => (contextOfficers && contextOfficers.length > 0 ? contextOfficers : salesOfficers),
+    [contextOfficers, salesOfficers],
+  );
+
+  const selectedOfficerLabel = useMemo(() => {
+    if (!officerFilter) return "";
+    const match = officerOptions.find((so) => String(so.id) === String(officerFilter));
+    return match ? match.full_name || match.email : "";
+  }, [officerFilter, officerOptions]);
+
+  const statusCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const s of statuses) counts[s] = 0;
+    for (let i = 0; i < orders.length; i++) {
+      const st = orders[i]?.status;
+      if (st && st in counts) counts[st] += 1;
+    }
+    return counts;
+  }, [orders]);
 
   // Sync usersMap whenever authenticated user profile changes
   useEffect(() => {
@@ -2181,8 +2220,183 @@ export function OrdersPage() {
 
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
+    <div className="space-y-3.5 lg:space-y-4">
+      {/* Mobile & Tablet (< 1024px) Decluttered Search, Filter Sheet Trigger, Horizontal Status Strip & Secondary Actions */}
+      <div className="lg:hidden space-y-2.5">
+        {/* Row 1: Full-Width Search Input + Compact Filters Sheet Trigger */}
+        <div className="flex items-center gap-2">
+          <div className="relative flex-1 min-w-0">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground pointer-events-none" />
+            <Input
+              placeholder={t("search")}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="pl-9 pr-8 h-10 rounded-xl bg-white dark:bg-[#0F1829] border-slate-200 dark:border-slate-800"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch("")}
+                aria-label="Clear search"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-muted-foreground hover:text-foreground"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setMobileFiltersOpen(true)}
+            className={cn(
+              "h-10 shrink-0 rounded-xl px-3 gap-1.5 bg-white dark:bg-[#0F1829] border-slate-200 dark:border-slate-800",
+              activeFilterCount > 0 && "border-sky-500/60 bg-sky-50/70 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300",
+            )}
+          >
+            <SlidersHorizontal className="h-4 w-4 shrink-0" />
+            <span className="text-xs font-semibold">{lang === "bn" ? "ফিল্টার" : "Filters"}</span>
+            {activeFilterCount > 0 && (
+              <span className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-sky-600 px-1 text-[10px] font-bold text-white tabular-nums">
+                {activeFilterCount}
+              </span>
+            )}
+          </Button>
+        </div>
+
+        {/* Row 2: Compact Horizontal Scrollable Status Strip (No orphan 5th card pushing list below fold) */}
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 -mx-0.5 px-0.5">
+          <button
+            type="button"
+            onClick={() => setStatusFilter("")}
+            className={cn(
+              "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-all active:scale-95",
+              statusFilter === ""
+                ? "bg-sky-600 text-white border-sky-600 dark:bg-sky-400 dark:text-slate-950 dark:border-sky-400 shadow-2xs"
+                : "bg-white dark:bg-[#0F1829] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800",
+            )}
+          >
+            <span>{lang === "bn" ? "সব" : "All"}</span>
+            <span
+              className={cn(
+                "rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums leading-none",
+                statusFilter === ""
+                  ? "bg-white/20 text-white dark:bg-slate-950/15 dark:text-slate-950"
+                  : "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300",
+              )}
+            >
+              {orders.length}
+            </span>
+          </button>
+
+          {statuses.map((s) => {
+            const count = statusCounts[s] ?? 0;
+            const config = getOrderStatusConfig(s);
+            const isSelected = statusFilter === s;
+            return (
+              <button
+                key={s}
+                type="button"
+                onClick={() => setStatusFilter(isSelected ? "" : s)}
+                className={cn(
+                  "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-all active:scale-95",
+                  isSelected
+                    ? "bg-sky-600 text-white border-sky-600 dark:bg-sky-400 dark:text-slate-950 dark:border-sky-400 shadow-2xs"
+                    : "bg-white dark:bg-[#0F1829] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800",
+                )}
+              >
+                <span className={cn("h-2 w-2 rounded-full shrink-0", isSelected ? "bg-white dark:bg-slate-950" : config.dot)} />
+                <span>{t(s.toLowerCase()) || s}</span>
+                <span
+                  className={cn(
+                    "rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums leading-none",
+                    isSelected
+                      ? "bg-white/20 text-white dark:bg-slate-950/15 dark:text-slate-950"
+                      : "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300",
+                  )}
+                >
+                  {count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Active Area / Officer Chips (1-tap clear without reopening Filters sheet) */}
+        {(areaFilter || officerFilter) && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {areaFilter && (
+              <button
+                type="button"
+                onClick={() => setAreaFilter("")}
+                className="inline-flex items-center gap-1 rounded-full bg-sky-50 dark:bg-sky-950/60 border border-sky-200/80 dark:border-sky-800/70 px-2.5 py-1 text-[11px] font-semibold text-sky-800 dark:text-sky-200"
+              >
+                <MapPin className="h-3 w-3 shrink-0" />
+                <span className="truncate max-w-[150px]">{areaFilter}</span>
+                <X className="h-3 w-3 shrink-0" />
+              </button>
+            )}
+            {officerFilter && (
+              <button
+                type="button"
+                onClick={() => setOfficerFilter("")}
+                className="inline-flex items-center gap-1 rounded-full bg-sky-50 dark:bg-sky-950/60 border border-sky-200/80 dark:border-sky-800/70 px-2.5 py-1 text-[11px] font-semibold text-sky-800 dark:text-sky-200"
+              >
+                <User className="h-3 w-3 shrink-0" />
+                <span className="truncate max-w-[160px]">{selectedOfficerLabel || "Officer"}</span>
+                <X className="h-3 w-3 shrink-0" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setStatusFilter("");
+                setAreaFilter("");
+                setOfficerFilter("");
+              }}
+              className="text-[11px] font-semibold text-muted-foreground hover:text-foreground px-1.5 py-1"
+            >
+              {lang === "bn" ? "সব মুছুন" : "Clear all"}
+            </button>
+          </div>
+        )}
+
+        {/* Row 3: Balanced Secondary Utility Row (Refresh + Export Excel; primary order creation stays on mobile + New flow) */}
+        <div className="grid grid-cols-2 gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => load(true)}
+            disabled={loading}
+            className="h-10 rounded-xl gap-1.5 bg-white dark:bg-[#0F1829] border-slate-200 dark:border-slate-800 text-xs font-semibold"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin text-primary" : ""}`} />
+            <span>{loading ? (lang === "bn" ? "সিঙ্ক হচ্ছে..." : "Syncing...") : (lang === "bn" ? "রিফ্রেশ" : "Refresh")}</span>
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={handleExport}
+            className="h-10 rounded-xl gap-1.5 bg-white dark:bg-[#0F1829] border-slate-200 dark:border-slate-800 text-xs font-semibold"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span className="truncate">{t("exportExcel")}</span>
+          </Button>
+        </div>
+
+        {isOfflineMode && (
+          <Badge variant="outline" className="gap-1 border-amber-500/40 bg-amber-50 text-amber-700 dark:bg-amber-950/30 dark:text-amber-400">
+            <span className="h-1.5 w-1.5 rounded-full bg-amber-500 animate-pulse" />
+            Offline Mode
+          </Badge>
+        )}
+      </div>
+
+      {/* Desktop Filter & Action Bar (>= 1024px — 100% unchanged) */}
+      <div className="hidden lg:flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-1 flex-wrap gap-2 items-center min-w-0">
           <div className="relative flex-1 min-w-[200px] sm:max-w-xs">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
@@ -2202,7 +2416,7 @@ export function OrdersPage() {
           </Select>
           <Select value={officerFilter} onChange={(e) => setOfficerFilter(e.target.value)} className="w-full sm:w-36 h-9">
             <option value="">All Officers</option>
-            {(contextOfficers && contextOfficers.length > 0 ? contextOfficers : salesOfficers).map((so) => (
+            {officerOptions.map((so) => (
               <option key={so.id} value={so.id}>
                 {so.full_name || so.email}
               </option>
@@ -2225,9 +2439,10 @@ export function OrdersPage() {
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+      {/* Desktop 5-Column Status Summary Cards (>= 1024px — 100% unchanged) */}
+      <div className="hidden lg:grid lg:grid-cols-5 gap-3">
         {statuses.map((s) => {
-          const count = orders.filter((o) => o.status === s).length;
+          const count = statusCounts[s] ?? 0;
           const config = getOrderStatusConfig(s);
           const Icon = config.icon;
           const isSelected = statusFilter === s;
@@ -2265,6 +2480,109 @@ export function OrdersPage() {
         })}
       </div>
 
+      {/* Mobile Filters Bottom Sheet (< 1024px ONLY — full-width labeled selectors with zero truncation) */}
+      {mobileFiltersOpen && (
+        <div
+          className="fixed inset-0 z-50 lg:hidden flex flex-col justify-end bg-slate-950/55 backdrop-blur-xs animate-in fade-in duration-150 print:hidden"
+          onClick={() => setMobileFiltersOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={lang === "bn" ? "অর্ডার ফিল্টার" : "Filter Orders"}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-h-[82dvh] overflow-y-auto overscroll-contain rounded-t-3xl bg-[#F4F6FA] dark:bg-[#070D19] border-t border-slate-200 dark:border-slate-800 shadow-[0_-12px_40px_rgba(15,23,42,0.22)] dark:shadow-[0_-14px_44px_rgba(0,0,0,0.68)] pb-[max(1.25rem,calc(env(safe-area-inset-bottom)+0.75rem))] animate-in slide-in-from-bottom-4 duration-200"
+          >
+            <div className="flex items-center justify-between gap-3 px-4 pt-3.5 pb-3 border-b border-slate-200/80 dark:border-slate-800/80 bg-white/95 dark:bg-[#0F1829]/95 rounded-t-3xl">
+              <div>
+                <h2 className="text-sm font-bold text-foreground leading-tight">
+                  {lang === "bn" ? "অর্ডার ফিল্টার" : "Filter Orders"}
+                </h2>
+                <p className="text-[11px] text-muted-foreground leading-tight mt-0.5">
+                  {lang === "bn" ? "স্ট্যাটাস, এরিয়া ও অফিসার নির্বাচন করুন" : "Filter by status, area, or sales officer"}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileFiltersOpen(false)}
+                aria-label="Close filters"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 text-muted-foreground hover:text-foreground"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-4">
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1829] p-3.5 space-y-3.5">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-semibold text-foreground block">
+                    {lang === "bn" ? "অর্ডার স্ট্যাটাস" : "Order Status"}
+                  </label>
+                  <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="w-full h-11">
+                    <option value="">{lang === "bn" ? "সকল স্ট্যাটাস" : "All Statuses"}</option>
+                    {statuses.map((s) => (
+                      <option key={s} value={s}>
+                        {t(s.toLowerCase()) || s} ({statusCounts[s] ?? 0})
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-semibold text-foreground block">
+                    {lang === "bn" ? "এরিয়া / এলাকা" : "Area / Territory"}
+                  </label>
+                  <Select value={areaFilter} onChange={(e) => setAreaFilter(e.target.value)} className="w-full h-11">
+                    <option value="">{lang === "bn" ? "সকল এরিয়া" : "All Areas"}</option>
+                    {areas.map((ar) => (
+                      <option key={ar.id} value={ar.name}>
+                        {ar.name}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-semibold text-foreground block">
+                    {lang === "bn" ? "সেলস অফিসার" : "Sales Officer"}
+                  </label>
+                  <Select value={officerFilter} onChange={(e) => setOfficerFilter(e.target.value)} className="w-full h-11">
+                    <option value="">{lang === "bn" ? "সকল অফিসার" : "All Officers"}</option>
+                    {officerOptions.map((so) => (
+                      <option key={so.id} value={so.id}>
+                        {so.full_name || so.email}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => {
+                    setStatusFilter("");
+                    setAreaFilter("");
+                    setOfficerFilter("");
+                  }}
+                  className="h-11 rounded-xl font-semibold"
+                >
+                  {lang === "bn" ? "রিসেট করুন" : "Reset All"}
+                </Button>
+                <Button
+                  type="button"
+                  onClick={() => setMobileFiltersOpen(false)}
+                  className="h-11 rounded-xl font-semibold"
+                >
+                  {lang === "bn" ? `ফলাফল দেখুন (${filtered.length})` : `Show Results (${filtered.length})`}
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Orders List: Mobile Cards + Desktop Table */}
       <Card>
         <CardContent className="p-0 relative max-w-full">
@@ -2274,13 +2592,13 @@ export function OrdersPage() {
             <EmptyState icon={<ShoppingCart className="h-10 w-10" />} title={t("noData")} />
           ) : (
             <div>
-              {/* Mobile Order Cards (screens < 768px) */}
+              {/* Mobile Order Cards (< 1024px) */}
               <div data-mobile-card-stack="" className="block lg:hidden">
                 {filtered.map((o) => (
-                  <div key={o.id} className="p-4 space-y-3 bg-transparent hover:bg-white/40 dark:hover:bg-white/[0.04] transition-colors">
-                    {/* Header: Order Number + Status Dropdown */}
+                  <div key={o.id} className="p-3.5 space-y-2.5 bg-transparent hover:bg-white/40 dark:hover:bg-white/[0.04] transition-colors">
+                    {/* Header: Order Number + Date + Status */}
                     <div className="flex items-start justify-between gap-2">
-                      <div>
+                      <div className="min-w-0">
                         <button
                           type="button"
                           onClick={() => view(o)}
@@ -2288,7 +2606,7 @@ export function OrdersPage() {
                         >
                           {o.order_number}
                         </button>
-                        <p className="text-xs text-muted-foreground mt-0.5">{formatDate(o.order_date)}</p>
+                        <p className="text-[11px] text-muted-foreground mt-0.5">{formatDate(o.order_date)}</p>
                       </div>
 
                       {canModifyOrder(o) ? (
@@ -2296,7 +2614,7 @@ export function OrdersPage() {
                           value={o.status}
                           onChange={(e) => updateStatus(o, e.target.value)}
                           className={cn(
-                            "h-7 w-auto min-w-[96px] text-xs font-semibold rounded-full border px-2.5 py-0.5 shadow-2xs",
+                            "h-7 w-auto min-w-[100px] shrink-0 text-xs font-semibold rounded-full border px-2.5 py-0.5 shadow-2xs",
                             getOrderStatusBadgeClass(o.status)
                           )}
                         >
@@ -2309,7 +2627,7 @@ export function OrdersPage() {
                       ) : (
                         <span
                           className={cn(
-                            "inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border opacity-80",
+                            "inline-flex items-center shrink-0 px-2.5 py-0.5 rounded-full text-xs font-semibold border opacity-80",
                             getOrderStatusBadgeClass(o.status)
                           )}
                         >
@@ -2320,8 +2638,8 @@ export function OrdersPage() {
 
                     {/* Customer & Sales Officer */}
                     <div className="space-y-1 text-xs">
-                      <div className="flex items-center gap-1.5 font-medium text-foreground">
-                        <span className="text-muted-foreground">Outlet:</span>
+                      <div className="flex items-baseline gap-1.5 font-semibold text-foreground min-w-0">
+                        <span className="text-muted-foreground font-normal shrink-0">Outlet:</span>
                         <button
                           type="button"
                           onClick={() => {
@@ -2338,15 +2656,15 @@ export function OrdersPage() {
                             setSelectedLedgerCustomer(target);
                             setLedgerOpen(true);
                           }}
-                          className="hover:text-primary hover:underline transition-colors text-left"
+                          className="hover:text-primary hover:underline transition-colors text-left break-words min-w-0"
                         >
                           {o.customer?.name ?? "—"}
                         </button>
                       </div>
-                      <div className="flex items-center gap-1.5 text-muted-foreground">
-                        <User className="h-3 w-3" />
-                        <span>
-                          Officer: {getUserName(
+                      <div className="flex items-center gap-1.5 text-muted-foreground min-w-0">
+                        <User className="h-3 w-3 shrink-0" />
+                        <span className="truncate">
+                          {getUserName(
                             o.sales_rep_id,
                             o.sales_rep?.full_name || o.sales_rep_name || (o as any).created_by_name
                           )}
@@ -2354,46 +2672,52 @@ export function OrdersPage() {
                       </div>
                     </div>
 
-                    {/* Financial Summary: Total & Due */}
-                    <div className="flex items-center justify-between pt-2 border-t border-border/40 text-xs">
-                      <div>
-                        <span className="text-muted-foreground block text-[10px] uppercase tracking-wide">Total Amount</span>
-                        <span className="font-mono text-sm font-bold tabular-nums text-foreground">{formatBDT(o.total_amount)}</span>
+                    {/* Financial Summary Strip: Total & Due (tabular-nums) */}
+                    <div className="grid grid-cols-2 gap-2 rounded-xl bg-slate-50/90 dark:bg-slate-900/70 border border-slate-200/75 dark:border-slate-800/80 px-3 py-2 text-xs">
+                      <div className="min-w-0">
+                        <span className="text-muted-foreground block text-[10px] font-medium uppercase tracking-wide">
+                          {lang === "bn" ? "মোট বিল" : "Total Amount"}
+                        </span>
+                        <span className="font-mono text-sm font-bold tabular-nums text-foreground block truncate mt-0.5">
+                          {formatBDT(o.total_amount)}
+                        </span>
                       </div>
-                      <div className="text-right">
-                        <span className="text-muted-foreground block text-[10px] uppercase tracking-wide">Due Amount</span>
-                        <span className={`font-mono text-sm font-bold tabular-nums ${o.due_amount > 0 ? "text-amber-600 dark:text-amber-400" : "text-emerald-600 dark:text-emerald-400"}`}>
-                          {o.due_amount > 0 ? formatBDT(o.due_amount) : "Paid in Full"}
+                      <div className="text-right min-w-0">
+                        <span className="text-muted-foreground block text-[10px] font-medium uppercase tracking-wide">
+                          {lang === "bn" ? "বকেয়া" : "Due Amount"}
+                        </span>
+                        <span className={`font-mono text-sm font-bold tabular-nums block truncate mt-0.5 ${o.due_amount > 0 ? "text-amber-600 dark:text-amber-400" : "text-emerald-600 dark:text-emerald-400"}`}>
+                          {o.due_amount > 0 ? formatBDT(o.due_amount) : (lang === "bn" ? "পরিশোধিত" : "Paid in Full")}
                         </span>
                       </div>
                     </div>
 
                     {/* Actions Toolbar */}
-                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-border/40">
+                    <div className="flex items-center gap-2 pt-0.5">
                       <Button
                         variant="outline"
                         size="sm"
-                        className="h-8 text-xs flex-1 gap-1.5"
+                        className="h-9 text-xs flex-1 gap-1.5 rounded-xl font-semibold"
                         onClick={() => view(o)}
                       >
-                        <Eye className="h-3.5 w-3.5 text-primary" />
-                        <span>Invoice / Details</span>
+                        <Eye className="h-3.5 w-3.5 text-primary shrink-0" />
+                        <span>{lang === "bn" ? "ইনভয়েস / বিস্তারিত" : "Invoice / Details"}</span>
                       </Button>
                       {canModifyOrder(o) && (
-                        <div className="flex items-center gap-1">
+                        <div className="flex items-center gap-1 shrink-0">
                           <Button
-                            variant="ghost"
+                            variant="outline"
                             size="icon"
-                            className="h-8 w-8"
+                            className="h-9 w-9 rounded-xl"
                             onClick={() => openEdit(o)}
                             title={t("edit")}
                           >
                             <Pencil className="h-3.5 w-3.5" />
                           </Button>
                           <Button
-                            variant="ghost"
+                            variant="outline"
                             size="icon"
-                            className="h-8 w-8 text-destructive hover:bg-destructive/10"
+                            className="h-9 w-9 rounded-xl text-destructive border-destructive/25 hover:bg-destructive/10"
                             onClick={() => handleDeleteOrder(o.id)}
                             title={t("delete")}
                           >
