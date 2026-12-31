@@ -418,27 +418,6 @@ export function AppLayout({ children }: { children: ReactNode }) {
             <div className="flex items-center gap-1.5 shrink-0">
               <Button
                 variant="ghost"
-                size="sm"
-                onClick={() => setLang(lang === "en" ? "bn" : "en")}
-                className="gap-1 h-9 px-2.5 rounded-full bg-slate-50 dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shrink-0"
-                aria-label="Switch language"
-              >
-                <Globe className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
-                <span className="text-[11px] font-semibold">{lang === "en" ? "EN" : "বাং"}</span>
-              </Button>
-
-              <Button
-                variant="ghost"
-                size="icon"
-                onClick={toggleTheme}
-                className="h-9 w-9 rounded-full bg-slate-50 dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shrink-0"
-                aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-              >
-                {theme === "dark" ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4 text-slate-700" />}
-              </Button>
-
-              <Button
-                variant="ghost"
                 size="icon"
                 onClick={() => navigate("notifications")}
                 className="relative h-9 w-9 rounded-full bg-slate-50 dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shrink-0"
