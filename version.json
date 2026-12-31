@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.37",
-  "versionCode": 157,
+  "version": "1.2.38",
+  "versionCode": 158,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• fix(mobile): remove duplicate Create Order back arrow and add + New quick-action sheet (5c57e29)",
+  "releaseNotes": "• fix(mobile): hide duplicate top Cancel/Create Order bar below 1024px (4a3d01c)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-31T09:27:50.026Z"
+  "releasedAt": "2026-12-31T10:35:36.544Z"
 }
