@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.31",
-  "versionCode": 151,
+  "version": "1.2.32",
+  "versionCode": 152,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• feat(mobile): upgrade <1024px & APK UI with Stitch tokens and bKash/Nagad patterns (ac0923c)",
+  "releaseNotes": "• fix(mobile): remove balance masking so dashboard KPIs stay always visible (51a7e4c)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-31T06:26:34.498Z"
+  "releasedAt": "2026-12-31T06:42:01.970Z"
 }
