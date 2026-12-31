@@ -3,7 +3,7 @@ import {
   Menu, X, Moon, Sun, Globe, Bell, LogOut, ChevronDown, ChevronRight,
   LayoutDashboard, Users, Package, ShoppingCart, Truck, Warehouse,
   Wallet, MapPin, BarChart3, UserCog, Download, BookOpen, Plus, ArrowLeft,
-  Fingerprint, Lock, ShieldCheck, UserX,
+  Fingerprint, Lock, ShieldCheck, UserX, ClipboardList,
 } from "lucide-react";
 import { toast } from "sonner";
 import { supabase } from "@/lib/supabase";
@@ -69,6 +69,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
   const { path, navigate } = useRouter();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [quickNewOpen, setQuickNewOpen] = useState(false);
   const [availableUpdateVersion, setAvailableUpdateVersion] = useState<string | null>(() => {
     if (typeof window === "undefined") return null;
     const existing = (window as any).__HAMKO_AVAILABLE_UPDATE__;
@@ -121,6 +122,16 @@ export function AppLayout({ children }: { children: ReactNode }) {
     const unregister = pushBackButtonModalHandler(() => setSidebarOpen(false));
     return () => unregister();
   }, [isMobileViewport, sidebarOpen]);
+
+  useEffect(() => {
+    if (!isMobileViewport || !quickNewOpen) return;
+    const unregister = pushBackButtonModalHandler(() => setQuickNewOpen(false));
+    document.body.style.overflow = "hidden";
+    return () => {
+      unregister();
+      document.body.style.overflow = "";
+    };
+  }, [isMobileViewport, quickNewOpen]);
 
   const [unreadCount, setUnreadCount] = useState<number>(() => {
     const list = getLocalData<any>(STORAGE_KEYS.NOTIFICATIONS, []);
@@ -302,11 +313,34 @@ export function AppLayout({ children }: { children: ReactNode }) {
     };
   }, [userId, sessionVerified]);
 
-  const activeRoute = path === "/" ? "dashboard" : path.replace(/^\//, "").split("/")[0];
+  const cleanMobilePath = (path || "/").split("?")[0].split("#")[0];
+  const activeRoute = cleanMobilePath === "/" ? "dashboard" : cleanMobilePath.replace(/^\//, "").split("/")[0];
+  const isCreateOrderRoute =
+    cleanMobilePath === "/orders/create" ||
+    cleanMobilePath.startsWith("/orders/create") ||
+    activeRoute === "order-create" ||
+    activeRoute === "create-order" ||
+    cleanMobilePath === "/sales/entry" ||
+    cleanMobilePath === "/sales-entry" ||
+    cleanMobilePath === "/sales/new" ||
+    cleanMobilePath === "/sales-order";
+  const isCreateProcurementRoute =
+    cleanMobilePath === "/procurement/new" ||
+    cleanMobilePath === "/procurement/entry" ||
+    cleanMobilePath === "/procurement-entry" ||
+    cleanMobilePath === "/purchases/new" ||
+    cleanMobilePath === "/purchase-invoice";
 
   // Strictly validate displayed user identity against the authenticated Supabase session user
   const verifiedProfile = doesProfileMatchAuthUser(profile, user) ? profile : null;
   const verifiedRole = resolveVerifiedRole(verifiedProfile, user);
+  const canAccessAccounts =
+    verifiedRole.isSuperAdmin ||
+    verifiedRole.isManagerOrAdmin ||
+    verifiedRole.isSalesOfficer ||
+    verifiedRole.normalizedRole.includes("accountant");
+  const canAccessSfa =
+    verifiedRole.isSuperAdmin || verifiedRole.isManagerOrAdmin || verifiedRole.isSalesOfficer;
   const displayEmail = user?.email || verifiedProfile?.email || "";
   const displayFullName =
     (verifiedProfile?.full_name || "").trim() ||
@@ -367,8 +401,24 @@ export function AppLayout({ children }: { children: ReactNode }) {
                 variant="ghost"
                 size="icon"
                 className="h-10 w-10 rounded-full bg-slate-50 dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shrink-0"
-                onClick={() => navigate("dashboard")}
-                title={lang === "bn" ? "ড্যাশবোর্ডে ফিরুন" : "Back to Dashboard"}
+                onClick={() => {
+                  if (isCreateOrderRoute) {
+                    navigate("/orders");
+                  } else if (isCreateProcurementRoute) {
+                    navigate("/procurement");
+                  } else {
+                    navigate("/dashboard");
+                  }
+                }}
+                title={
+                  isCreateOrderRoute
+                    ? lang === "bn"
+                      ? "অর্ডার তালিকায় ফিরুন"
+                      : "Back to Orders"
+                    : lang === "bn"
+                      ? "ড্যাশবোর্ডে ফিরুন"
+                      : "Back to Dashboard"
+                }
               >
                 <ArrowLeft className="h-4 w-4" />
               </Button>
@@ -653,15 +703,16 @@ export function AppLayout({ children }: { children: ReactNode }) {
           {/* 1. Home / Dashboard */}
           <button
             type="button"
-            data-apk-nav-active={activeRoute === "dashboard" ? "true" : "false"}
+            data-apk-nav-active={activeRoute === "dashboard" && !quickNewOpen && !sidebarOpen ? "true" : "false"}
             onClick={() => {
               setSidebarOpen(false);
               setUserMenuOpen(false);
-              navigate("dashboard");
+              setQuickNewOpen(false);
+              navigate("/dashboard");
             }}
             className={cn(
               "relative flex flex-col items-center justify-center gap-0.5 py-1.5 min-h-[48px] rounded-2xl transition-all",
-              activeRoute === "dashboard"
+              activeRoute === "dashboard" && !quickNewOpen && !sidebarOpen
                 ? "text-sky-700 dark:text-sky-300 font-bold"
                 : "text-slate-500 dark:text-slate-400 hover:text-foreground",
             )}
@@ -670,41 +721,43 @@ export function AppLayout({ children }: { children: ReactNode }) {
             <span className="text-[10.5px] leading-tight">{lang === "bn" ? "হোম" : "Home"}</span>
           </button>
 
-          {/* 2. Orders */}
+          {/* 2. Orders List / History */}
           <button
             type="button"
-            data-apk-nav-active={activeRoute === "orders" && path !== "/orders/create" ? "true" : "false"}
+            data-apk-nav-active={activeRoute === "orders" && !isCreateOrderRoute && !quickNewOpen && !sidebarOpen ? "true" : "false"}
             onClick={() => {
               setSidebarOpen(false);
               setUserMenuOpen(false);
-              navigate("orders");
+              setQuickNewOpen(false);
+              navigate("/orders");
             }}
             className={cn(
               "relative flex flex-col items-center justify-center gap-0.5 py-1.5 min-h-[48px] rounded-2xl transition-all",
-              activeRoute === "orders" && path !== "/orders/create"
+              activeRoute === "orders" && !isCreateOrderRoute && !quickNewOpen && !sidebarOpen
                 ? "text-sky-700 dark:text-sky-300 font-bold"
                 : "text-slate-500 dark:text-slate-400 hover:text-foreground",
             )}
           >
-            <ShoppingCart className="h-[20px] w-[20px]" />
+            <ClipboardList className="h-[20px] w-[20px]" />
             <span className="text-[10.5px] leading-tight">{lang === "bn" ? "অর্ডার" : "Orders"}</span>
           </button>
 
-          {/* 3. Center Elevated Floating Action Trigger: + New Order */}
+          {/* 3. Center Elevated Floating Action Trigger: Quick Create Sheet (+ New) */}
           <div className="flex flex-col items-center justify-end pb-0.5">
             <button
               type="button"
               data-apk-fab=""
+              aria-expanded={quickNewOpen}
               onClick={() => {
                 setSidebarOpen(false);
                 setUserMenuOpen(false);
-                navigate("orders/create");
+                setQuickNewOpen((prev) => !prev);
               }}
-              aria-label={lang === "bn" ? "নতুন অর্ডার তৈরি করুন" : "Create New Order"}
+              aria-label={lang === "bn" ? "দ্রুত নতুন তৈরি করুন" : "Quick Create Actions"}
               className="-mt-6 flex h-14 w-14 items-center justify-center rounded-full bg-gradient-to-br from-sky-500 via-sky-600 to-blue-700 text-white shadow-lg shadow-sky-600/35 ring-4 ring-[#F4F6FA] dark:ring-[#070D19] active:scale-95 transition-transform"
-              title={lang === "bn" ? "+ নতুন অর্ডার" : "+ New Order"}
+              title={lang === "bn" ? "দ্রুত নতুন তৈরি করুন" : "Quick Create"}
             >
-              <Plus className="h-6 w-6 stroke-[2.5]" />
+              <Plus className={cn("h-6 w-6 stroke-[2.5] transition-transform duration-200", quickNewOpen && "rotate-45")} />
             </button>
             <span className="text-[10px] font-bold text-sky-700 dark:text-sky-300 leading-tight mt-0.5">
               {lang === "bn" ? "নতুন" : "New"}
@@ -714,15 +767,16 @@ export function AppLayout({ children }: { children: ReactNode }) {
           {/* 4. Customers (CRM) */}
           <button
             type="button"
-            data-apk-nav-active={activeRoute === "customers" ? "true" : "false"}
+            data-apk-nav-active={activeRoute === "customers" && !quickNewOpen && !sidebarOpen ? "true" : "false"}
             onClick={() => {
               setSidebarOpen(false);
               setUserMenuOpen(false);
-              navigate("customers");
+              setQuickNewOpen(false);
+              navigate("/customers");
             }}
             className={cn(
               "relative flex flex-col items-center justify-center gap-0.5 py-1.5 min-h-[48px] rounded-2xl transition-all",
-              activeRoute === "customers"
+              activeRoute === "customers" && !quickNewOpen && !sidebarOpen
                 ? "text-sky-700 dark:text-sky-300 font-bold"
                 : "text-slate-500 dark:text-slate-400 hover:text-foreground",
             )}
@@ -737,6 +791,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
             data-apk-nav-active={sidebarOpen ? "true" : "false"}
             onClick={() => {
               setUserMenuOpen(false);
+              setQuickNewOpen(false);
               setSidebarOpen((prev) => !prev);
             }}
             className={cn(
@@ -751,6 +806,142 @@ export function AppLayout({ children }: { children: ReactNode }) {
           </button>
         </div>
       </nav>
+      )}
+
+      {/* Mobile Quick-Action Creation Sheet (< 1024px ONLY — triggered by Center + New FAB) */}
+      {isMobileViewport && quickNewOpen && (
+        <div
+          className="fixed inset-0 z-50 lg:hidden flex flex-col justify-end bg-slate-950/55 backdrop-blur-xs animate-in fade-in duration-150 print:hidden"
+          onClick={() => setQuickNewOpen(false)}
+        >
+          <div
+            data-apk-quick-new-sheet=""
+            role="dialog"
+            aria-modal="true"
+            aria-label={lang === "bn" ? "দ্রুত নতুন তৈরি করুন" : "Quick Create"}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-h-[82dvh] overflow-y-auto overscroll-contain rounded-t-3xl bg-[#F4F6FA] dark:bg-[#070D19] border-t border-slate-200 dark:border-slate-800 shadow-[0_-12px_40px_rgba(15,23,42,0.22)] dark:shadow-[0_-14px_44px_rgba(0,0,0,0.68)] pb-[max(1.5rem,calc(env(safe-area-inset-bottom)+1rem))] animate-in slide-in-from-bottom-4 duration-200"
+          >
+            <div className="flex items-center justify-between gap-3 px-4 pt-3.5 pb-3 border-b border-slate-200/80 dark:border-slate-800/80 bg-white/95 dark:bg-[#0F1829]/95 rounded-t-3xl">
+              <div>
+                <h2 className="text-sm font-bold text-foreground leading-tight">
+                  {lang === "bn" ? "দ্রুত নতুন তৈরি করুন" : "Quick Create"}
+                </h2>
+                <p className="text-[11px] text-muted-foreground leading-tight mt-0.5">
+                  {lang === "bn" ? "পছন্দের অ্যাকশনটি নির্বাচন করুন" : "Choose a creation flow"}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQuickNewOpen(false)}
+                aria-label={lang === "bn" ? "বন্ধ করুন" : "Close quick create"}
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 text-muted-foreground hover:text-foreground active:scale-95 transition-transform"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-2.5">
+              {/* 1. New Order */}
+              <button
+                type="button"
+                onClick={() => {
+                  setQuickNewOpen(false);
+                  navigate("/orders/create");
+                }}
+                className="flex w-full items-center gap-3.5 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#0F1829] p-3.5 text-left shadow-2xs hover:border-sky-400/60 active:scale-[0.98] transition-all"
+              >
+                <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border bg-sky-50 text-sky-700 border-sky-200/80 dark:bg-sky-500/15 dark:text-sky-300 dark:border-sky-500/25">
+                  <ShoppingCart className="h-5 w-5" />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="text-[14px] font-bold text-foreground leading-snug">
+                    {lang === "bn" ? "নতুন অর্ডার" : "New Order"}
+                  </p>
+                  <p className="text-xs text-muted-foreground leading-snug mt-0.5">
+                    {lang === "bn" ? "সেলস ইনভয়েস ও পণ্য যুক্ত করুন" : "Create sales invoice & line items"}
+                  </p>
+                </div>
+                <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0" />
+              </button>
+
+              {/* 2. Cash Collection */}
+              {canAccessAccounts && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuickNewOpen(false);
+                    navigate("/accounts?tab=collections&action=new");
+                  }}
+                  className="flex w-full items-center gap-3.5 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#0F1829] p-3.5 text-left shadow-2xs hover:border-emerald-400/60 active:scale-[0.98] transition-all"
+                >
+                  <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border bg-emerald-50 text-emerald-700 border-emerald-200/80 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/25">
+                    <Wallet className="h-5 w-5" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[14px] font-bold text-foreground leading-snug">
+                      {lang === "bn" ? "নগদ কালেকশন" : "Cash Collection"}
+                    </p>
+                    <p className="text-xs text-muted-foreground leading-snug mt-0.5">
+                      {lang === "bn" ? "কাস্টমারের বকেয়া ও নগদ আদায় এন্ট্রি" : "Record customer payment & receipt"}
+                    </p>
+                  </div>
+                  <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0" />
+                </button>
+              )}
+
+              {/* 3. Field Visit */}
+              {canAccessSfa && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuickNewOpen(false);
+                    navigate("/sfa");
+                  }}
+                  className="flex w-full items-center gap-3.5 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#0F1829] p-3.5 text-left shadow-2xs hover:border-teal-400/60 active:scale-[0.98] transition-all"
+                >
+                  <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border bg-teal-50 text-teal-700 border-teal-200/80 dark:bg-teal-500/15 dark:text-teal-300 dark:border-teal-500/25">
+                    <MapPin className="h-5 w-5" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[14px] font-bold text-foreground leading-snug">
+                      {lang === "bn" ? "ফিল্ড ভিজিট" : "Field Visit"}
+                    </p>
+                    <p className="text-xs text-muted-foreground leading-snug mt-0.5">
+                      {lang === "bn" ? "দোকান ভিজিট ও জিপিএস চেক-ইন" : "Log outlet check-in & daily route"}
+                    </p>
+                  </div>
+                  <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0" />
+                </button>
+              )}
+
+              {/* 4. Purchase Chalan (Financial Auditor / Admin only) */}
+              {verifiedRole.isFinancialAuditor && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuickNewOpen(false);
+                    navigate("/procurement/new");
+                  }}
+                  className="flex w-full items-center gap-3.5 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#0F1829] p-3.5 text-left shadow-2xs hover:border-cyan-400/60 active:scale-[0.98] transition-all"
+                >
+                  <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border bg-cyan-50 text-cyan-700 border-cyan-200/80 dark:bg-cyan-500/15 dark:text-cyan-300 dark:border-cyan-500/25">
+                    <Truck className="h-5 w-5" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[14px] font-bold text-foreground leading-snug">
+                      {lang === "bn" ? "পারচেজ চালান" : "Purchase Chalan"}
+                    </p>
+                    <p className="text-xs text-muted-foreground leading-snug mt-0.5">
+                      {lang === "bn" ? "ফ্যাক্টরি পারচেজ ও স্টক ইন এন্ট্রি" : "Record supplier purchase & stock in"}
+                    </p>
+                  </div>
+                  <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0" />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Nagad-Style Grouped Mobile Account & Settings Sheet (< 1024px ONLY — mounted outside backdrop-filter header) */}
