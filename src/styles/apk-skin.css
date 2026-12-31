@@ -337,6 +337,27 @@
     box-shadow: 0 8px 20px -4px rgba(2, 132, 199, 0.48);
   }
 
+  /* Auth / Biometric screen safe-area & thumb-friendly Home button (Capacitor APK only) */
+  html.apk-native-ui [data-apk-auth-panel] {
+    align-items: flex-start;
+    padding-top: max(1.25rem, calc(env(safe-area-inset-top) + 0.75rem));
+    padding-bottom: max(1.5rem, calc(env(safe-area-inset-bottom) + 1rem));
+  }
+
+  html.apk-native-ui [data-apk-auth-topbar] {
+    position: relative;
+    z-index: 20;
+    align-items: center;
+  }
+
+  html.apk-native-ui [data-apk-auth-home] {
+    position: relative;
+    z-index: 21;
+    min-height: 2.5rem;
+    padding-inline: 0.75rem;
+    touch-action: manipulation;
+  }
+
   /* =========================================================================
    * PART B: Cohesive Mobile & Tablet (< 1024px) Stitch Fintech Card-View System
    * Applies strictly on mobile/tablet viewports (< 1024px) AND Capacitor APK.
@@ -612,6 +633,18 @@
     .dark [data-apk-bottom-nav] [data-apk-nav-active="true"] {
       background-color: rgba(56, 189, 248, 0.16);
       color: #38bdf8;
+    }
+
+    /* 5. Auth / Biometric Screen Safe-Area Top Clearance (< 1024px) */
+    [data-apk-auth-panel] {
+      padding-top: max(1rem, calc(env(safe-area-inset-top) + 0.5rem));
+      padding-bottom: max(1.25rem, calc(env(safe-area-inset-bottom) + 0.75rem));
+    }
+
+    [data-apk-auth-topbar] {
+      position: relative;
+      z-index: 20;
+      align-items: center;
     }
   }
 }
