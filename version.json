@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.39",
-  "versionCode": 159,
+  "version": "1.2.40",
+  "versionCode": 160,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• feat(mobile): add compact Hamko brand pill beside Enterprise Live in hero card (a530e61)",
+  "releaseNotes": "• feat(mobile): declutter Orders filters, status strip, and cards below 1024px (f60f6d2)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-31T11:06:55.323Z"
+  "releasedAt": "2026-12-31T11:17:25.069Z"
 }
