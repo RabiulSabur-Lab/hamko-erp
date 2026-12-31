@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.34",
-  "versionCode": 154,
+  "version": "1.2.35",
+  "versionCode": 155,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• fix(mobile): declutter Sign Out and Forget Device actions in Account sheet (94d105a)",
+  "releaseNotes": "• fix(auth): preserve biometric refresh token across normal mobile sign-out (873569d)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-31T07:40:41.064Z"
+  "releasedAt": "2026-12-31T08:00:09.389Z"
 }
