@@ -8,7 +8,7 @@ import {
   TrendingUp, TrendingDown, DollarSign, AlertTriangle,
   Users, ArrowUpRight, ArrowDownLeft, RefreshCw, ShoppingCart, Wallet,
   Truck, Warehouse, MapPin, BookOpen, ClipboardList, BarChart3, UserCog, Bell,
-  Package, Calendar, Clock, CheckCircle2, Eye, EyeOff, Plus, ChevronDown, ChevronUp,
+  Package, Calendar, Clock, CheckCircle2, Plus, ChevronDown, ChevronUp,
 } from "lucide-react";
 import {
   AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip,
@@ -164,7 +164,6 @@ export function DashboardPage() {
   const { isFinancialAuditor, isSuperAdmin } = resolveVerifiedRole(profile, user);
   const { navigate } = useRouter();
   const [mobileTab, setMobileTab] = useState<"dashboard" | "timeline">("dashboard");
-  const [hideBalances, setHideBalances] = useState<boolean>(true);
   const [showMoreModules, setShowMoreModules] = useState<boolean>(false);
   const [mobileTimelineFilter, setMobileTimelineFilter] = useState<"all" | "in" | "out">("all");
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
@@ -726,9 +725,9 @@ export function DashboardPage() {
           </div>
         )}
 
-        {/* 1. bKash/Nagad-Inspired Hero Balance Card with Interactive "Tap for Balance" Pill (Hamko Sky-Cobalt) */}
+        {/* 1. Always-Visible Mobile Hero Balance & Operations Card (Hamko Sky-Cobalt) */}
         <Card className="overflow-hidden border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1829] shadow-sm">
-          {/* Branded Top Band: Live Status + Interactive Tap-for-Balance Pill + Sync Icon */}
+          {/* Branded Top Band: Live Status + Sync + Always-Visible Today's Collection Highlight */}
           <div className="bg-gradient-to-br from-sky-600 via-sky-700 to-blue-700 dark:from-sky-900/90 dark:via-slate-900 dark:to-slate-900 px-3.5 pt-3.5 pb-4 text-white space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-2.5 py-1 text-[11px] font-semibold backdrop-blur-xs">
@@ -757,35 +756,29 @@ export function DashboardPage() {
               </button>
             </div>
 
-            {/* Signature Compact "Tap for Balance" Masked KPI Pill */}
+            {/* Always-Visible Today's Collection Live Summary Bar */}
             <button
               type="button"
-              data-apk-balance-pill=""
-              onClick={() => setHideBalances((prev) => !prev)}
-              aria-pressed={!hideBalances}
-              className="flex w-full min-h-[46px] items-center justify-between gap-2.5 rounded-full bg-white dark:bg-[#0F1829] px-2 py-1.5 pr-3.5 text-slate-900 dark:text-slate-100 shadow-sm border border-white/80 dark:border-sky-500/30 active:scale-[0.99] transition-all"
+              onClick={() => navigate("accounts")}
+              className="flex w-full min-h-[50px] items-center justify-between gap-2.5 rounded-2xl bg-white dark:bg-[#0F1829] px-3 py-2 text-slate-900 dark:text-slate-100 shadow-sm border border-white/80 dark:border-sky-500/30 active:scale-[0.99] transition-all text-left"
             >
               <div className="flex items-center gap-2.5 min-w-0">
                 <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-sky-600 dark:bg-sky-400 text-white dark:text-slate-950 font-bold text-base shadow-2xs">
                   ৳
                 </span>
-                {hideBalances ? (
-                  <span className="text-[13.5px] font-bold text-slate-700 dark:text-slate-200 truncate">
-                    {lang === "bn" ? "ব্যালেন্স দেখতে ট্যাপ করুন" : "Tap for Balance"}
+                <div className="min-w-0">
+                  <span className="block text-[11px] font-semibold text-muted-foreground leading-tight truncate">
+                    {t("todaysCollection") || (lang === "bn" ? "আজকের কালেকশন" : "Today's Collection")}
                   </span>
-                ) : (
-                  <div className="flex items-baseline gap-2 min-w-0">
-                    <span className="text-[15px] font-extrabold tabular-nums text-sky-700 dark:text-sky-300 truncate">
-                      {formatBDT(kpi.todayCollection, lang)}
-                    </span>
-                    <span className="text-[10.5px] font-semibold text-emerald-700 dark:text-emerald-400 shrink-0">
-                      {lang === "bn" ? "আজকের আদায়" : "Today's In"}
-                    </span>
-                  </div>
-                )}
+                  <span className="block text-[10.5px] font-medium text-emerald-700 dark:text-emerald-400 leading-tight mt-0.5 truncate">
+                    {lang === "bn"
+                      ? `আজ ${toBnDigit(kpi.todayCollectionCount)}টি রিসিট`
+                      : `${kpi.todayCollectionCount} ${kpi.todayCollectionCount === 1 ? "receipt" : "receipts"} today`}
+                  </span>
+                </div>
               </div>
-              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                {hideBalances ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+              <span className="text-[16px] font-extrabold tabular-nums text-sky-700 dark:text-sky-300 shrink-0">
+                {formatBDT(kpi.todayCollection, lang)}
               </span>
             </button>
           </div>
@@ -802,7 +795,7 @@ export function DashboardPage() {
                   {lang === "bn" ? "আজকের বিক্রি" : "Today's Sales"}
                 </span>
                 <span className="text-[13px] sm:text-sm font-bold tabular-nums text-foreground mt-1 truncate">
-                  {hideBalances ? "৳ ••••••" : formatBDT(kpi.todaySales, lang)}
+                  {formatBDT(kpi.todaySales, lang)}
                 </span>
               </button>
               <button
@@ -814,7 +807,7 @@ export function DashboardPage() {
                   {lang === "bn" ? "মাসের আদায়" : "Collection"}
                 </span>
                 <span className="text-[13px] sm:text-sm font-bold tabular-nums text-emerald-700 dark:text-emerald-400 mt-1 truncate">
-                  {hideBalances ? "৳ ••••••" : formatBDT(kpi.collection, lang)}
+                  {formatBDT(kpi.collection, lang)}
                 </span>
               </button>
               <button
@@ -826,7 +819,7 @@ export function DashboardPage() {
                   {lang === "bn" ? "মার্কেট বকেয়া" : "Market Due"}
                 </span>
                 <span className="text-[13px] sm:text-sm font-bold tabular-nums text-amber-700 dark:text-amber-400 mt-1 truncate">
-                  {hideBalances ? "৳ ••••••" : formatBDT(kpi.outstandingDue, lang)}
+                  {formatBDT(kpi.outstandingDue, lang)}
                 </span>
               </button>
             </div>
@@ -990,7 +983,7 @@ export function DashboardPage() {
                     </div>
                     <p className="text-[11px] font-medium text-muted-foreground mt-2.5 leading-snug line-clamp-2">{card.label}</p>
                     <p className="text-sm sm:text-base font-bold tabular-nums text-foreground mt-1 truncate">
-                      {hideBalances && String(card.value).includes("৳") ? "৳ ••••••" : card.value}
+                      {card.value}
                     </p>
                   </Card>
                 );
@@ -1098,9 +1091,7 @@ export function DashboardPage() {
                                 : "text-foreground"
                             }`}
                           >
-                            {hideBalances
-                              ? "৳ •••••"
-                              : `${isIncoming ? "+ " : ""}${formatBDT(item.amount, lang)}`}
+                            {`${isIncoming ? "+ " : ""}${formatBDT(item.amount, lang)}`}
                           </p>
                           <p className="text-[10.5px] text-muted-foreground mt-0.5">{formattedDate}</p>
                         </div>
