@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.40",
-  "versionCode": 160,
+  "version": "1.2.41",
+  "versionCode": 161,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• feat(mobile): declutter Orders filters, status strip, and cards below 1024px (f60f6d2)",
+  "releaseNotes": "• fix(mobile): portal Filter Orders sheet above bottom nav with safe-area scroll bounds (4b9b2f8)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-31T11:17:25.069Z"
+  "releasedAt": "2026-12-31T11:31:22.276Z"
 }
