@@ -1426,7 +1426,12 @@ export function OrderCreate() {
       {/* Top Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div className="flex items-center gap-3">
-          <Button variant="ghost" size="icon" onClick={() => navigate("/orders")}>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="hidden lg:inline-flex"
+            onClick={() => navigate("/orders")}
+          >
             <ArrowLeft className="h-5 w-5" />
           </Button>
           <div>
