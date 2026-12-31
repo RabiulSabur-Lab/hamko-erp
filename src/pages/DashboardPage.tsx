@@ -705,19 +705,28 @@ export function DashboardPage() {
         <Card className="overflow-hidden border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1829] shadow-sm">
           {/* Branded Top Band: Live Status + Sync + Always-Visible Today's Collection Highlight */}
           <div className="bg-gradient-to-br from-sky-600 via-sky-700 to-blue-700 dark:from-sky-900/90 dark:via-slate-900 dark:to-slate-900 px-3.5 pt-3.5 pb-4 text-white space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-2.5 py-1 text-[11px] font-semibold backdrop-blur-xs">
-                <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
-                <span>{lang === "bn" ? "লাইভ ইআরপি" : "Enterprise Live"}</span>
-                {lastSynced && (
-                  <span className="text-white/75 font-normal">
-                    •{" "}
-                    {lastSynced.toLocaleTimeString(lang === "bn" ? "bn-BD" : "en", {
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    })}
-                  </span>
-                )}
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="inline-flex h-7 shrink-0 items-center justify-center rounded-full bg-white/95 dark:bg-white/92 px-2 shadow-2xs ring-1 ring-white/40">
+                  <img
+                    src="/Hamko.png"
+                    alt="Hamko Cookware"
+                    className="h-[18px] max-h-5 w-auto object-contain select-none"
+                  />
+                </span>
+                <div className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-2.5 py-1 text-[10.5px] sm:text-[11px] font-semibold backdrop-blur-xs whitespace-nowrap min-w-0">
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400 animate-pulse" />
+                  <span className="truncate">{lang === "bn" ? "লাইভ ইআরপি" : "Enterprise Live"}</span>
+                  {lastSynced && (
+                    <span className="hidden min-[410px]:inline text-white/75 font-normal shrink-0">
+                      •{" "}
+                      {lastSynced.toLocaleTimeString(lang === "bn" ? "bn-BD" : "en", {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}
+                    </span>
+                  )}
+                </div>
               </div>
 
               <button
@@ -725,7 +734,7 @@ export function DashboardPage() {
                 onClick={() => void refresh(true)}
                 disabled={refreshing}
                 aria-label={lang === "bn" ? "ডাটা সিঙ্ক করুন" : "Sync data"}
-                className="inline-flex h-9 items-center gap-1.5 rounded-full bg-white/15 hover:bg-white/25 border border-white/25 px-3 text-xs font-semibold text-white active:scale-95 transition-all disabled:opacity-60"
+                className="inline-flex h-8 sm:h-9 shrink-0 items-center gap-1.5 rounded-full bg-white/15 hover:bg-white/25 border border-white/25 px-2.5 sm:px-3 text-xs font-semibold text-white active:scale-95 transition-all disabled:opacity-60"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
                 <span>{refreshing ? (lang === "bn" ? "সিঙ্ক..." : "Sync...") : (lang === "bn" ? "সিঙ্ক" : "Sync")}</span>
