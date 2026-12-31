@@ -1441,7 +1441,7 @@ export function OrderCreate() {
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="hidden lg:flex items-center gap-2">
           <Button variant="outline" onClick={() => navigate("/orders")} disabled={saving}>
             Cancel
           </Button>
