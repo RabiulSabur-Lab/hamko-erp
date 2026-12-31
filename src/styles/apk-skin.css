@@ -337,14 +337,6 @@
     box-shadow: 0 10px 24px -4px rgba(2, 132, 199, 0.52);
   }
 
-  html.apk-native-ui [data-apk-balance-pill] {
-    box-shadow: 0 4px 14px -4px rgba(15, 23, 42, 0.16);
-  }
-
-  html.apk-native-ui.dark [data-apk-balance-pill] {
-    box-shadow: 0 6px 18px -4px rgba(0, 0, 0, 0.55);
-  }
-
   /* Auth / Biometric screen safe-area & thumb-friendly Home button (Capacitor APK only) */
   html.apk-native-ui [data-apk-auth-panel] {
     align-items: flex-start;
