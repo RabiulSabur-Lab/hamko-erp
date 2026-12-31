@@ -612,6 +612,10 @@
       font-variant-numeric: tabular-nums;
     }
 
+    [data-apk-menu-card] {
+      touch-action: manipulation;
+    }
+
     [data-apk-sidebar-header] {
       padding-top: max(0.75rem, env(safe-area-inset-top));
       min-height: calc(3.5rem + env(safe-area-inset-top));

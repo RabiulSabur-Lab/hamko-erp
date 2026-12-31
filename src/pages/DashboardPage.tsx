@@ -7,8 +7,8 @@ import { formatBDT, toBnDigit, getDhakaDateKey, getDhakaTodayDateKey, shiftDateK
 import {
   TrendingUp, TrendingDown, DollarSign, AlertTriangle,
   Users, ArrowUpRight, ArrowDownLeft, RefreshCw, ShoppingCart, Wallet,
-  Truck, Warehouse, MapPin, BookOpen, ClipboardList, BarChart3, UserCog, Bell,
-  Package, Calendar, Clock, CheckCircle2, Plus, ChevronDown, ChevronUp,
+  Warehouse, MapPin, BookOpen, ClipboardList, BarChart3,
+  Package, Calendar, Clock, Plus,
 } from "lucide-react";
 import {
   AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip,
@@ -161,10 +161,11 @@ function KpiSkeleton() {
 export function DashboardPage() {
   const { t, lang } = useI18n();
   const { profile, user } = useAuth();
-  const { isFinancialAuditor, isSuperAdmin } = resolveVerifiedRole(profile, user);
+  const { normalizedRole, isSuperAdmin, isSalesOfficer } = resolveVerifiedRole(profile, user);
+  const canAccessAccounts =
+    isSuperAdmin || isSalesOfficer || normalizedRole.includes("accountant") || normalizedRole.includes("manager");
   const { navigate } = useRouter();
   const [mobileTab, setMobileTab] = useState<"dashboard" | "timeline">("dashboard");
-  const [showMoreModules, setShowMoreModules] = useState<boolean>(false);
   const [mobileTimelineFilter, setMobileTimelineFilter] = useState<"all" | "in" | "out">("all");
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.innerWidth < 1024 : false,
@@ -535,7 +536,7 @@ export function DashboardPage() {
     [lang],
   );
 
-  // ── 4-Column Core Service Tiles & Secondary Operations Tiles (bKash/Nagad Pattern — Strictly < 1024px Only) ──
+  // ── 4x2 Daily Field-Sales Core Services (Strictly < 1024px Home; Secondary/Admin Modules live in Menu tab) ──
   const mobileCoreModules = useMemo(
     () => [
       {
@@ -545,13 +546,21 @@ export function DashboardPage() {
         iconStyle: "bg-sky-50 text-sky-700 dark:bg-sky-500/15 dark:text-sky-300 border-sky-200/80 dark:border-sky-500/25",
         onClick: () => navigate("orders/create"),
       },
-      {
-        key: "cash-collection",
-        label: lang === "bn" ? "কালেকশন" : "Collection",
-        icon: Wallet,
-        iconStyle: "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300 border-emerald-200/80 dark:border-emerald-500/25",
-        onClick: () => navigate("accounts"),
-      },
+      canAccessAccounts
+        ? {
+            key: "cash-collection",
+            label: lang === "bn" ? "কালেকশন" : "Collection",
+            icon: Wallet,
+            iconStyle: "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300 border-emerald-200/80 dark:border-emerald-500/25",
+            onClick: () => navigate("accounts"),
+          }
+        : {
+            key: "warehouse-inv",
+            label: lang === "bn" ? "গোডাউন স্টক" : "Inventory",
+            icon: Warehouse,
+            iconStyle: "bg-cyan-50 text-cyan-700 dark:bg-cyan-500/15 dark:text-cyan-300 border-cyan-200/80 dark:border-cyan-500/25",
+            onClick: () => navigate("inventory"),
+          },
       {
         key: "products-stock",
         label: lang === "bn" ? "পণ্য ও দর" : "Products",
@@ -565,13 +574,6 @@ export function DashboardPage() {
         icon: Users,
         iconStyle: "bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300 border-indigo-200/80 dark:border-indigo-500/25",
         onClick: () => navigate("customers"),
-      },
-      {
-        key: "warehouse-inv",
-        label: lang === "bn" ? "গোডাউন স্টক" : "Warehouse",
-        icon: Warehouse,
-        iconStyle: "bg-cyan-50 text-cyan-700 dark:bg-cyan-500/15 dark:text-cyan-300 border-cyan-200/80 dark:border-cyan-500/25",
-        onClick: () => navigate("inventory"),
       },
       {
         key: "field-visit",
@@ -594,57 +596,31 @@ export function DashboardPage() {
         iconStyle: "bg-slate-100 text-slate-700 dark:bg-slate-500/15 dark:text-slate-300 border-slate-200 dark:border-slate-500/25",
         onClick: () => navigate("orders"),
       },
-    ],
-    [lang, navigate],
-  );
-
-  const mobileMoreModules = useMemo(
-    () => [
-      ...(isFinancialAuditor
-        ? [
-            {
-              key: "purchase-chalan",
-              label: lang === "bn" ? "পারচেজ চালান" : "Procurement",
-              icon: Truck,
+      isSuperAdmin
+        ? {
+            key: "reports",
+            label: lang === "bn" ? "রিপোর্ট" : "Reports",
+            icon: BarChart3,
+            iconStyle: "bg-violet-50 text-violet-700 dark:bg-violet-500/15 dark:text-violet-300 border-violet-200/80 dark:border-violet-500/25",
+            onClick: () => navigate("reports"),
+          }
+        : canAccessAccounts
+          ? {
+              key: "accounts-cashbook",
+              label: lang === "bn" ? "হিসাব খাতা" : "Accounts",
+              icon: BookOpen,
               iconStyle: "bg-cyan-50 text-cyan-700 dark:bg-cyan-500/15 dark:text-cyan-300 border-cyan-200/80 dark:border-cyan-500/25",
-              onClick: () => navigate("procurement"),
+              onClick: () => navigate("accounts?tab=cashbook"),
+            }
+          : {
+              key: "info-desk",
+              label: lang === "bn" ? "গাইড বই" : "User Manual",
+              icon: BookOpen,
+              iconStyle: "bg-blue-50 text-blue-800 dark:bg-blue-400/15 dark:text-blue-300 border-blue-200/80 dark:border-blue-400/25",
+              onClick: () => navigate("manual"),
             },
-          ]
-        : []),
-      ...(isSuperAdmin
-        ? [
-            {
-              key: "reports",
-              label: lang === "bn" ? "আর্থিক রিপোর্ট" : "Reports",
-              icon: BarChart3,
-              iconStyle: "bg-violet-50 text-violet-700 dark:bg-violet-500/15 dark:text-violet-300 border-violet-200/80 dark:border-violet-500/25",
-              onClick: () => navigate("reports"),
-            },
-            {
-              key: "users",
-              label: lang === "bn" ? "ইউজার লিস্ট" : "Staff Users",
-              icon: UserCog,
-              iconStyle: "bg-sky-50 text-sky-700 dark:bg-sky-500/15 dark:text-sky-300 border-sky-200/80 dark:border-sky-500/25",
-              onClick: () => navigate("users"),
-            },
-          ]
-        : []),
-      {
-        key: "notifications",
-        label: lang === "bn" ? "অ্যালার্ট" : "Inbox Alerts",
-        icon: Bell,
-        iconStyle: "bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300 border-rose-200/80 dark:border-rose-500/25",
-        onClick: () => navigate("notifications"),
-      },
-      {
-        key: "info-desk",
-        label: lang === "bn" ? "Info Desk গাইড" : "Info Desk",
-        icon: BookOpen,
-        iconStyle: "bg-blue-50 text-blue-800 dark:bg-blue-400/15 dark:text-blue-300 border-blue-200/80 dark:border-blue-400/25",
-        onClick: () => navigate("manual"),
-      },
     ],
-    [lang, navigate, isFinancialAuditor, isSuperAdmin],
+    [lang, navigate, canAccessAccounts, isSuperAdmin],
   );
 
   // Unified Recent Activity Feed for Mobile Timeline (`ALL / IN / OUT` style)
@@ -872,16 +848,16 @@ export function DashboardPage() {
           </button>
         </div>
 
-        {/* 2A. Mobile Tab 1: Clean 4-Column Service/Module Grid + Collapsible More + Balanced 2-Col KPI Cards */}
+        {/* 2A. Mobile Tab 1: Clean 4x2 Daily Field-Sales Core Services Grid + Balanced 2-Col KPI Cards */}
         {mobileTab === "dashboard" ? (
           <>
             <Card className="p-3 space-y-3 border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1829]">
               <div className="flex items-center justify-between px-0.5">
                 <span className="text-xs font-bold text-foreground tracking-wide">
-                  {lang === "bn" ? "মূল মডিউলসমূহ" : "Core Services"}
+                  {lang === "bn" ? "দৈনিক মূল সার্ভিস" : "Core Services"}
                 </span>
                 <span className="text-[11px] font-medium text-muted-foreground">
-                  {lang === "bn" ? "ট্যাপ করে খুলুন" : "Tap to open"}
+                  {lang === "bn" ? "আরও মডিউল: নিচে মেনু" : "More in Menu"}
                 </span>
               </div>
 
@@ -909,56 +885,6 @@ export function DashboardPage() {
                   );
                 })}
               </div>
-
-              {/* Secondary "More Services" 4-Column Section (Nagad Services/Others + bKash See More/Close Pill) */}
-              {mobileMoreModules.length > 0 && (
-                <div className="pt-1 border-t border-slate-100 dark:border-slate-800/80 space-y-2.5">
-                  {showMoreModules && (
-                    <div data-apk-tile-grid-4="" className="grid grid-cols-4 gap-2 pt-1.5">
-                      {mobileMoreModules.map((mod) => {
-                        const ModIcon = mod.icon;
-                        return (
-                          <button
-                            key={mod.key}
-                            type="button"
-                            data-apk-module-tile=""
-                            onClick={mod.onClick}
-                            className="group flex flex-col items-center justify-start rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#0F1829] hover:border-sky-400/60 px-1 py-2.5 text-center shadow-2xs transition-all active:scale-95 focus:outline-none min-w-0"
-                          >
-                            <div
-                              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border ${mod.iconStyle}`}
-                            >
-                              <ModIcon className="h-[19px] w-[19px]" />
-                            </div>
-                            <span className="mt-1.5 text-[10.5px] sm:text-[11px] font-semibold text-foreground leading-[1.24] text-center break-words line-clamp-2 w-full">
-                              {mod.label}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  <div className="flex justify-center">
-                    <button
-                      type="button"
-                      onClick={() => setShowMoreModules((prev) => !prev)}
-                      className="inline-flex min-h-[34px] items-center gap-1 rounded-full border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-4 py-1 text-[11.5px] font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-50 dark:hover:bg-sky-950/60 active:scale-95 transition-all"
-                    >
-                      <span>
-                        {showMoreModules
-                          ? lang === "bn"
-                            ? "কম দেখুন"
-                            : "Close"
-                          : lang === "bn"
-                            ? `আরও সেবা (${toBnDigit(mobileMoreModules.length)})`
-                            : `More Services (${mobileMoreModules.length})`}
-                      </span>
-                      {showMoreModules ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-                    </button>
-                  </div>
-                </div>
-              )}
             </Card>
 
             {/* Secondary Balanced 2-Column Mobile KPI Cards */}
