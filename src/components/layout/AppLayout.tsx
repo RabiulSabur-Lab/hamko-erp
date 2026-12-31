@@ -3,7 +3,7 @@ import {
   Menu, X, Moon, Sun, Globe, Bell, LogOut, ChevronDown, ChevronRight,
   LayoutDashboard, Users, Package, ShoppingCart, Truck, Warehouse,
   Wallet, MapPin, BarChart3, UserCog, Download, BookOpen, Plus, ArrowLeft,
-  Fingerprint, Lock, ShieldCheck,
+  Fingerprint, Lock, ShieldCheck, UserX,
 } from "lucide-react";
 import { toast } from "sonner";
 import { supabase } from "@/lib/supabase";
@@ -1081,30 +1081,25 @@ export function AppLayout({ children }: { children: ReactNode }) {
                     </div>
                     <ChevronRight className="h-4 w-4 opacity-70 shrink-0" />
                   </button>
-
-                  {biometricStatus.isNative && biometricStatus.enrolled && (
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        setUserMenuOpen(false);
-                        await signOut({ forgetDevice: true });
-                        navigate("/login");
-                      }}
-                      className="flex w-full items-center justify-between gap-3 px-4 py-2.5 min-h-[46px] text-muted-foreground hover:text-rose-600 hover:bg-rose-50/50 dark:hover:bg-rose-950/20 transition-colors"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-slate-100 dark:bg-slate-800 text-muted-foreground">
-                          <LogOut className="h-3.5 w-3.5" />
-                        </span>
-                        <span className="text-xs font-medium truncate">
-                          {lang === "bn" ? "ডিভাইস ভুলুন ও সাইন আউট" : "Sign Out & Forget Device"}
-                        </span>
-                      </div>
-                      <ChevronRight className="h-4 w-4 opacity-60 shrink-0" />
-                    </button>
-                  )}
                 </div>
               </div>
+
+              {biometricStatus.isNative && biometricStatus.enrolled && (
+                <div className="flex justify-center pt-0.5">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setUserMenuOpen(false);
+                      await signOut({ forgetDevice: true });
+                      navigate("/login");
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-medium text-muted-foreground hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50/70 dark:hover:bg-rose-950/30 transition-colors"
+                  >
+                    <UserX className="h-3.5 w-3.5 shrink-0" />
+                    <span>{lang === "bn" ? "ডিভাইস থেকে অ্যাকাউন্ট মুছুন" : "Forget this device"}</span>
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>
