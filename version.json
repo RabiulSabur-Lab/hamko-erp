@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.38",
-  "versionCode": 158,
+  "version": "1.2.39",
+  "versionCode": 159,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• fix(mobile): hide duplicate top Cancel/Create Order bar below 1024px (4a3d01c)",
+  "releaseNotes": "• feat(mobile): add compact Hamko brand pill beside Enterprise Live in hero card (a530e61)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-31T10:35:36.544Z"
+  "releasedAt": "2026-12-31T11:06:55.323Z"
 }
