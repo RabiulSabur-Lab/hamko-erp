@@ -1,12 +1,12 @@
 {
   "platform": "android",
-  "version": "1.2.29",
-  "versionCode": 149,
+  "version": "1.2.30",
+  "versionCode": 150,
   "minSupportedVersion": "1.0.0",
   "forceUpdate": false,
   "apkUrl": "https://github.com/RabiulSabur-Lab/hamko-erp/releases/latest/download/Hamko.Erp.apk",
-  "releaseNotes": "• feat(mobile-ui): apply Stitch & bKash/Nagad fintech mobile/APK visual upgrade (<1024px) (35dc15f)",
+  "releaseNotes": "• fix(apk): allow Auth/Biometric Home button to navigate to landing page (eee4049)",
   "developer": "Rabiul Sabur",
   "developerBn": "রবিউল সবুর",
-  "releasedAt": "2026-12-30T18:11:43.629Z"
+  "releasedAt": "2026-12-31T05:55:10.868Z"
 }
